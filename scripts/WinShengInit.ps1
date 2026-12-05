@@ -131,6 +131,13 @@ if (($probDevs.Count -gt 0) -and (Test-Path 'C:\WinSheng\drivers')) {
     Write-Host "[DRV] All PnP devices already healthy (0 problem devices); skipped redundant pnputil reinstall."
 }
 
+# 4b. Harden WCN7850 PCIe0 / qcwlan power management (disable ASPM, D3Cold, DirectedPower, WoWLAN D3, FLR, IdlePowerDown)
+Write-Ckpt "STEP5C_WCN7850_PM"
+if (Test-Path 'C:\WinSheng\FixWcn7850PciePm.ps1') {
+    & 'C:\WinSheng\FixWcn7850PciePm.ps1'
+    Write-Host "[WIFI] Applied FixWcn7850PciePm.ps1"
+}
+
 # 5. Collect full PnP, GPU, Audio, Input, and Perf telemetry
 Write-Ckpt "STEP6_TELEMETRY"
 Get-PnpDevice | Select-Object Status, Class, FriendlyName, InstanceId, Problem | Export-Csv "$LogDir\pnp_devices.csv" -NoTypeInformation
@@ -149,7 +156,8 @@ Write-Ckpt "STEP8_COPYLOGS"
 foreach ($lf in @(
     'adreno740.log','adreno740_d3d12.log','gpu_verify.log','sm8550_perf.log','qcom_audio.log',
     'winsheng_kbd.log','winsheng_touch.log','winsheng_sensors.log','winsheng_usb.log',
-    'winsheng_iris.log','winsheng_cam.log','winsheng_bt.log','winsheng_keys.log','winsheng_pwr.log'
+    'winsheng_iris.log','winsheng_cam.log','winsheng_bt.log','winsheng_keys.log','winsheng_pwr.log',
+    'wcn7850_pm_fix.log'
 )) {
     $srcLog = Join-Path 'C:\Users\Public' $lf
     if (Test-Path $srcLog) { Copy-Item $srcLog (Join-Path $LogDir $lf) -Force -ErrorAction SilentlyContinue }

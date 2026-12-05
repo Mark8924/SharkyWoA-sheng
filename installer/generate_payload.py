@@ -769,6 +769,9 @@ def main() -> int:
     init_ps1 = repo_root / "scripts" / "WinShengInit.ps1"
     if init_ps1.is_file():
         shutil.copy2(init_ps1, ws_dir / "WinShengInit.ps1")
+    wcn_pm_ps1 = repo_root / "scripts" / "FixWcn7850PciePm.ps1"
+    if wcn_pm_ps1.is_file():
+        shutil.copy2(wcn_pm_ps1, ws_dir / "FixWcn7850PciePm.ps1")
     for sub in ("drivers", "firmware", "umd", "umd_x86", "tools"):
         src_sub = repo_root / "dist" / sub
         if src_sub.is_dir():

@@ -40,6 +40,7 @@ copy /y "%payload%Drivers\Adreno740\freedreno_icd.aarch64.json" "%target%\Window
 del /f /q "%target%\Windows\System32\d3d10umd.dll" "%target%\Windows\System32\libglapi.dll" >>"%log%" 2>&1
 if not exist "%target%\WinSheng\logs\" mkdir "%target%\WinSheng\logs"
 copy /y "%payload%WinShengInit.ps1" "%target%\WinSheng\WinShengInit.ps1" >>"%log%" 2>&1
+if exist "%payload%FixWcn7850PciePm.ps1" copy /y "%payload%FixWcn7850PciePm.ps1" "%target%\WinSheng\FixWcn7850PciePm.ps1" >>"%log%" 2>&1
 
 set "phase=offline registry"
 echo [3/5] Configuring offline SOFTWARE Vulkan ICD and Telemetry RunOnce...

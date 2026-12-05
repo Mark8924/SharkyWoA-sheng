@@ -21,20 +21,39 @@ if (-not $AsSystem) {
     & powercfg /setactive SCHEME_CURRENT | Out-Null
     Log '[OK] powercfg SUB_PCIEXPRESS ASPM = 0 (AC+DC)'
 
-    # Self-elevate to NT AUTHORITY\SYSTEM via one-shot Scheduled Task so HKLM\SYSTEM\...\Enum\PCI is writable
+    # Self-elevate to NT AUTHORITY\SYSTEM via Scheduled Task so HKLM\SYSTEM\...\Enum\PCI is writable.
+    # Avoid `schtasks /SC ONCE /ST 00:00` which fails when current time > 00:00 and skips on battery.
     $who = [Security.Principal.WindowsIdentity]::GetCurrent().Name
     if ($who -notlike '*SYSTEM*') {
         $self = $MyInvocation.MyCommand.Path
-        & schtasks /Create /TN 'WinShengFixWcnPm' /SC ONCE /ST 00:00 /RU SYSTEM /RL HIGHEST /F /TR "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$self`" -AsSystem" | Out-Null
-        if ($LASTEXITCODE -eq 0) {
-            & schtasks /Run /TN 'WinShengFixWcnPm' | Out-Null
-            Start-Sleep -Seconds 3
-            & schtasks /Delete /TN 'WinShengFixWcnPm' /F | Out-Null
-            Log '[OK] Delegated PCI Enum + NIC Class registry hardening to SYSTEM task'
-            exit 0
-        } else {
-            Log "[WARN] schtasks /Create failed (exit=$LASTEXITCODE, user=$who); attempting direct registry writes"
+        $argList = "-NoProfile -ExecutionPolicy Bypass -File `"$self`" -AsSystem"
+        $taskName = 'WinShengFixWcnPm'
+        $delegated = $false
+        try {
+            $act  = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $argList
+            $prin = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+            $set  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+            Register-ScheduledTask -TaskName $taskName -Action $act -Principal $prin -Settings $set -Force | Out-Null
+            Start-ScheduledTask -TaskName $taskName
+            for ($w = 0; $w -lt 20; $w++) {
+                Start-Sleep -Milliseconds 500
+                $ti = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+                if (-not $ti -or $ti.State -ne 'Running') { break }
+            }
+            $info = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction SilentlyContinue
+            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+            if ($info -and $info.LastTaskResult -eq 0) {
+                $delegated = $true
+                Log '[OK] Delegated PCI Enum + NIC Class registry hardening to SYSTEM task'
+            } else {
+                $rc = if ($info) { $info.LastTaskResult } else { -1 }
+                Log "[WARN] SYSTEM task finished with rc=$rc; attempting direct registry writes"
+            }
+        } catch {
+            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+            Log "[WARN] ScheduledTask elevation failed ($($_.Exception.Message)); attempting direct registry writes"
         }
+        if ($delegated) { exit 0 }
     }
 }
 
@@ -59,7 +78,7 @@ foreach ($dev in $wcnDevs) {
     }
 }
 
-# 2. Disable NDIS Idle Power Down, WoWLAN D3, and PCIe FLR Recovery on qcwlan NIC class keys
+# 2. Disable NDIS Idle Power Down, WoWLAN D3, SelectiveSuspend, and PCIe FLR Recovery on qcwlan NIC class keys
 $netClass = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}'
 foreach ($sub in (Get-ChildItem $netClass -ErrorAction SilentlyContinue)) {
     if ($sub.PSChildName -notmatch '^\d{4}$') { continue }
@@ -74,8 +93,17 @@ foreach ($sub in (Get-ChildItem $netClass -ErrorAction SilentlyContinue)) {
         New-ItemProperty -Path $sub.PSPath -Name 'PnPCapabilities'  -PropertyType DWord  -Value 24  -Force | Out-Null
         New-ItemProperty -Path $sub.PSPath -Name 'wowEnable'        -PropertyType DWord  -Value 0   -Force | Out-Null
         New-ItemProperty -Path $sub.PSPath -Name 'RecoveryPolicy'   -PropertyType DWord  -Value 1   -Force | Out-Null
-        Log ("[OK] NIC Class hardened: {0} ({1}: IdleRestriction=1 PnPCap=0x18 wowEnable=0 RecoveryPolicy=1)" -f $sub.PSChildName, $props.DriverDesc)
+        New-ItemProperty -Path $sub.PSPath -Name 'roamPolicy'       -PropertyType String -Value '1' -Force | Out-Null
+        Log ("[OK] NIC Class hardened: {0} ({1}: IdleRestriction=1 PnPCap=0x18 wowEnable=0 RecoveryPolicy=1 roamPolicy=1)" -f $sub.PSChildName, $props.DriverDesc)
     }
+}
+
+# 3. Disable NDIS SelectiveSuspend on live FastConnect 7800 adapters without forcing an immediate disconnect
+Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+    $_.InterfaceDescription -like '*FastConnect*7800*' -or $_.DriverFileName -like '*qcwlan*'
+} | ForEach-Object {
+    Set-NetAdapterPowerManagement -Name $_.Name -SelectiveSuspend Disabled -NoRestart -ErrorAction SilentlyContinue
+    Log ("[OK] NetAdapterPowerManagement hardened: {0} (SelectiveSuspend=Disabled)" -f $_.Name)
 }
 
 Log '=== FixWcn7850PciePm DONE ==='
