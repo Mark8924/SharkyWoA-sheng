@@ -131,6 +131,13 @@ jobs:
             $objs += $obj
           }
 
+          $rcExe = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\rc.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+          if ($rcExe -and (Test-Path 'drivers\adreno740\kmd\src\adreno740.rc')) {
+            & $rcExe.FullName /nologo /fo "$outDir\adreno740.res" drivers\adreno740\kmd\src\adreno740.rc
+            if ($LASTEXITCODE -ne 0) { throw "rc.exe failed on adreno740.rc" }
+            $objs += "$outDir\adreno740.res"
+          }
+
           & $link /nologo /DRIVER /SUBSYSTEM:NATIVE,10.00 /ENTRY:DriverEntry /NODEFAULTLIB /INTEGRITYCHECK /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA `
             "/LIBPATH:$kmLib\km\arm64" "/LIBPATH:$msvcLib" `
             /OUT:"$outDir\Adreno740.sys" $objs ntoskrnl.lib hal.lib displib.lib libcntpr.lib ntstrsafe.lib BufferOverflowFastFailK.lib
