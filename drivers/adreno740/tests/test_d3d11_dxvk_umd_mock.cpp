@@ -102,6 +102,42 @@ HRESULT DXVK_ReadBufferBytes(
     return E_NOTIMPL;
 }
 
+HRESULT DXVK_ImportVideoBuffer(
+    ID3D11Device1 *device, VkBuffer vkBuf, uint64_t size, void **ppDxvkBuf)
+{
+    (void)device; (void)vkBuf; (void)size;
+    if (ppDxvkBuf) *ppDxvkBuf = nullptr;
+    return E_NOTIMPL;
+}
+
+void DXVK_ReleaseVideoBuffer(void *pDxvkBuf) { (void)pDxvkBuf; }
+
+HRESULT DXVK_CopyVideoBufferToTexture2D(
+    ID3D11DeviceContext1 *ctx, ID3D11Resource *dstRes,
+    UINT mipSlice, UINT arraySlice,
+    void *pSrcDxvkBuf, uint32_t srcStride, uint32_t srcHeight,
+    uint32_t dstWidth, uint32_t dstHeight,
+    uint64_t *outSeqNum)
+{
+    (void)ctx; (void)dstRes; (void)mipSlice; (void)arraySlice;
+    (void)pSrcDxvkBuf; (void)srcStride; (void)srcHeight; (void)dstWidth; (void)dstHeight;
+    if (outSeqNum) *outSeqNum = 0u;
+    return E_NOTIMPL;
+}
+
+BOOL DXVK_IsVideoBufferInUse(
+    ID3D11DeviceContext1 *ctx, void *pDxvkBuf, uint64_t seqNum)
+{
+    (void)ctx; (void)pDxvkBuf; (void)seqNum;
+    return FALSE;
+}
+
+void DXVK_WaitVideoBuffer(
+    ID3D11DeviceContext1 *ctx, void *pDxvkBuf, uint64_t seqNum)
+{
+    (void)ctx; (void)pDxvkBuf; (void)seqNum;
+}
+
 HRESULT DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(ID3D11Device1 *device)
 {
     (void)device;
