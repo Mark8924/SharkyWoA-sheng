@@ -403,6 +403,27 @@ static void test_video_subobject_and_ddi_state_machine(void) {
         CHECK((sup & D3D11_1DDI_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT) != 0u);
     }
 
+    /* Verify WDDM 2.0 format/colorspace conversion checks (HDR10 PQ/HLG -> SDR, SDR -> PQ rejected) */
+    D3DWDDM2_0DDI_CHECK_VIDEO_PROCESSOR_FORMAT_CONVERSION conv;
+    memset(&conv, 0, sizeof(conv));
+    conv.InputFormat      = DXGI_FORMAT_P010;
+    conv.InputColorSpace  = D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020;
+    conv.OutputFormat     = DXGI_FORMAT_B8G8R8A8_UNORM;
+    conv.OutputColorSpace = D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    vf20.pfnCheckVideoProcessorFormatConversion(hDev, hVpe, &conv);
+    CHECK(conv.Supported == TRUE);
+
+    conv.InputColorSpace  = D3DDDI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020;
+    vf20.pfnCheckVideoProcessorFormatConversion(hDev, hVpe, &conv);
+    CHECK(conv.Supported == TRUE);
+
+    conv.InputFormat      = DXGI_FORMAT_NV12;
+    conv.InputColorSpace  = D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
+    conv.OutputFormat     = DXGI_FORMAT_R10G10B10A2_UNORM;
+    conv.OutputColorSpace = D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    vf20.pfnCheckVideoProcessorFormatConversion(hDev, hVpe, &conv);
+    CHECK(conv.Supported == FALSE);
+
     D3D11_1DDIARG_CREATEVIDEOPROCESSOR cvp;
     memset(&cvp, 0, sizeof(cvp));
     cvp.hVideoProcessorEnum = hVpe;
