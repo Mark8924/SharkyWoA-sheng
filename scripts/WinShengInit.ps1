@@ -20,6 +20,9 @@ function Write-Ckpt([string]$Msg) {
 }
 
 Write-Ckpt 'STEP0_START'
+# Immediately disarm the one-shot LocalSystem boot service & legacy RunOnce so update-drivers can never loop
+reg delete "HKLM\SYSTEM\CurrentControlSet\Services\WinShengInit" /f 2>$null | Out-Null
+Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce' -Name '!WinShengDriverUpdate','WinShengDriverUpdate','!WinShengTelemetry' -ErrorAction SilentlyContinue
 Start-Transcript -Path $InitLog -Append
 
 Write-Host "=== WinSheng Unattended Init (Xiaomi Pad 6S Pro / SM8550) ==="

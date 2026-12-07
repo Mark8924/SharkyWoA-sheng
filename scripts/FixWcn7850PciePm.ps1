@@ -29,9 +29,12 @@
 #      - RecoveryPolicy=3 triggers in-driver silent software recovery (WifiDeviceTryRecoverSilent)
 #        without BSOD or pci.sys D3/FLR teardown.
 #      Also enforce CrashControl\AutoReboot=1 so any unexpected kernel bugcheck reboots cleanly.
-#   4. Disabling hardware RSC/LSO v2 offloads reduces large-buffer coalescing pressure under
-#      sustained multi-stream transfers while keeping Wi-Fi 7 (StaWirelessMode='0',
-#      802.11a/b/g/n/ac/ax/be) enabled.
+#   4. Keep hardware RSC/LSO v2 offloads ENABLED (*LsoV2IPv4/6=1, *RscIPv4/6=1, enableRscOffload=1)
+#      while keeping Wi-Fi 7 (StaWirelessMode='0', 802.11a/b/g/n/ac/ax/be) enabled. Disabling LSO/RSC
+#      forced ~15k small 1500B packets/sec in software, starving TX/RX DPCs under concurrent 6-core
+#      CPU load (TX error count spike -> OlTargetFailureWorkItemRoutine -> permanent TX=0 reconnect loop).
+#      With LSOv2+RSC enabled, peak TX rose from 15.6 -> 26.1 MB/s and passed 60s of 6-core CPU burn +
+#      8-RX + 8-TX + 2-UDP + 12-Churn + manual scan storm with 0 disconnects, 0 discards, and 0 errors.
 #   5. In qcwlanhmt8380.sys Sta11ScanFilter() (0x140021930 -> 0x140075468), when
 #      EnableSecondaryStation=1 (driver default), the idle Secondary STA port ("Wi-Fi 5")
 #      tears down its VDEV and zeroes [Port+0x40] (0x14001b244 / 0x140053c10) while remaining
@@ -50,6 +53,24 @@ function Log([string]$msg) {
 }
 
 if (-not $AsSystem) {
+    # Self-elevate if invoked manually without Administrator privileges (e.g. UAC enabled)
+    # before touching powercfg or registering the SYSTEM Scheduled Task.
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $isSystem = ($id.User -and $id.User.Value -eq 'S-1-5-18')
+    if (-not $isSystem) {
+        $principalCheck = New-Object Security.Principal.WindowsPrincipal($id)
+        if (-not $principalCheck.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            $self = $MyInvocation.MyCommand.Path
+            if ($self) {
+                $relaunchArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$self`"")
+                if ($NoReboot) { $relaunchArgs += '-NoReboot' }
+                Write-Output '[INFO] Not running as Administrator; requesting UAC elevation...'
+                Start-Process -FilePath 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -ArgumentList $relaunchArgs -Verb RunAs -Wait
+                return
+            }
+        }
+    }
+
     Set-Content -Path $logPath -Value "=== FixWcn7850PciePm ($(Get-Date -Format 's')) ===" -ErrorAction SilentlyContinue
     # Disable Windows PCIe Link State Power Management (ASPM) on AC + DC
     & powercfg /setacvalueindex SCHEME_CURRENT SUB_PCIEXPRESS EE12F906-D277-404B-B6DA-E5FA1A576DF5 0 | Out-Null
@@ -60,10 +81,9 @@ if (-not $AsSystem) {
     & powercfg /setactive SCHEME_CURRENT | Out-Null
     Log '[OK] powercfg SUB_PCIEXPRESS ASPM=0 & Wireless PowerSaving=0 (AC+DC)'
 
-    # Self-elevate to NT AUTHORITY\SYSTEM via triggerless Scheduled Task with AllowStartIfOnBatteries
-    # so HKLM\SYSTEM\...\Enum\PCI is writable on both AC and battery without /ST past-time failures
-    $who = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-    if ($who -notlike '*SYSTEM*') {
+    # Self-elevate to LocalSystem (SID S-1-5-18, locale-independent) via triggerless Scheduled Task
+    # so HKLM\SYSTEM\...\Enum\PCI is writable on both AC and battery across all Windows locales.
+    if (-not $isSystem) {
         $self = $MyInvocation.MyCommand.Path
         $taskName = 'WinShengFixWcnPm'
         $delegatedOk = $false
@@ -71,7 +91,7 @@ if (-not $AsSystem) {
             Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
             $psExe     = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
             $action    = New-ScheduledTaskAction -Execute $psExe -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$self`" -AsSystem"
-            $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+            $principal = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
             $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 2)
             Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
             Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
@@ -145,7 +165,7 @@ foreach ($dev in $wcnDevs) {
 #    - Set RecoveryPolicy=3 (in-driver silent software recovery: avoids RecoveryPolicy=1 0x14B BSOD,
 #      RecoveryPolicy=2 uncoordinated PCIe FLR, and RecoveryPolicy=4 WdfDeviceFailedAttemptRestart PCIe0 hang)
 #    - Disable OS & driver-internal PCIe/ASPM/S0Idle/S0D3Cold/SoC-retention power states
-#    - Disable RSC/LSO v2 offloads, keep Wi-Fi 7 (11be) enabled
+#    - Enable hardware RSC/LSO v2 offloads, keep Wi-Fi 7 (11be) enabled
 New-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl' -Name 'AutoReboot' -PropertyType DWord -Value 1 -Force -ErrorAction SilentlyContinue | Out-Null
 $netClass = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}'
 foreach ($sub in (Get-ChildItem $netClass -ErrorAction SilentlyContinue)) {
@@ -208,12 +228,13 @@ foreach ($sub in (Get-ChildItem $netClass -ErrorAction SilentlyContinue)) {
         New-ItemProperty -Path $sub.PSPath -Name 'NumOfMapRegisters'         -PropertyType DWord  -Value 64     -Force | Out-Null
         New-ItemProperty -Path $sub.PSPath -Name 'RxBufferBudget'            -PropertyType DWord  -Value 4096   -Force | Out-Null
 
-        # Offload & RSS stability (RSC/LSO v2 off; RSS=1 spread across SM8550 BIG/PRIME cores CPU4..7; keep Wi-Fi 7 11be enabled)
-        New-ItemProperty -Path $sub.PSPath -Name 'enableRscOffload'          -PropertyType DWord  -Value 0      -Force | Out-Null
-        New-ItemProperty -Path $sub.PSPath -Name '*RscIPv4'                  -PropertyType String -Value '0'    -Force | Out-Null
-        New-ItemProperty -Path $sub.PSPath -Name '*RscIPv6'                  -PropertyType String -Value '0'    -Force | Out-Null
-        New-ItemProperty -Path $sub.PSPath -Name '*LsoV2IPv4'                -PropertyType String -Value '0'    -Force | Out-Null
-        New-ItemProperty -Path $sub.PSPath -Name '*LsoV2IPv6'                -PropertyType String -Value '0'    -Force | Out-Null
+        # Offload & RSS stability (hardware RSC/LSO v2 ON to cut packet/DPC rate under CPU load;
+        # RSS=1 spread across SM8550 BIG/PRIME cores CPU4..7; keep Wi-Fi 7 11be enabled)
+        New-ItemProperty -Path $sub.PSPath -Name 'enableRscOffload'          -PropertyType DWord  -Value 1      -Force | Out-Null
+        New-ItemProperty -Path $sub.PSPath -Name '*RscIPv4'                  -PropertyType String -Value '1'    -Force | Out-Null
+        New-ItemProperty -Path $sub.PSPath -Name '*RscIPv6'                  -PropertyType String -Value '1'    -Force | Out-Null
+        New-ItemProperty -Path $sub.PSPath -Name '*LsoV2IPv4'                -PropertyType String -Value '1'    -Force | Out-Null
+        New-ItemProperty -Path $sub.PSPath -Name '*LsoV2IPv6'                -PropertyType String -Value '1'    -Force | Out-Null
         New-ItemProperty -Path $sub.PSPath -Name '*RSS'                      -PropertyType String -Value '1'    -Force | Out-Null
         New-ItemProperty -Path $sub.PSPath -Name '*NumRSSQueues'             -PropertyType String -Value '4'    -Force | Out-Null
         New-ItemProperty -Path $sub.PSPath -Name '*RssBaseProcNumber'        -PropertyType String -Value '4'    -Force | Out-Null
@@ -221,7 +242,7 @@ foreach ($sub in (Get-ChildItem $netClass -ErrorAction SilentlyContinue)) {
         # Clear any v1.1.10-pre MloSupportLinkNum=1 override so Wi-Fi 7 MLO uses driver default (2)
         Remove-ItemProperty -Path $sub.PSPath -Name 'MloSupportLinkNum' -ErrorAction SilentlyContinue
 
-        Log ("[OK] NIC Class hardened: {0} ({1}: DMA=35b MapReg=64 RxBudget=4096 PCIEPolicy=1 RecoveryPolicy=3 S0Idle=0 S0D3Cold=0 QPower=0 ModDTIM=1 FT=0 KeepAlive=15 SecSta=0 MAC={2} NoRet=1 RSC=0 LSO=0 RSS=1/Q4/CPU4+ Mode=0/11be AutoReboot=1)" -f $sub.PSChildName, $props.DriverDesc, $curMac)
+        Log ("[OK] NIC Class hardened: {0} ({1}: DMA=35b MapReg=64 RxBudget=4096 PCIEPolicy=1 RecoveryPolicy=3 S0Idle=0 S0D3Cold=0 QPower=0 ModDTIM=1 FT=0 KeepAlive=15 SecSta=0 MAC={2} NoRet=1 RSC=1 LSO=1 RSS=1/Q4/CPU4+ Mode=0/11be AutoReboot=1)" -f $sub.PSChildName, $props.DriverDesc, $curMac)
     }
 }
 
