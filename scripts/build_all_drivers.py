@@ -17,11 +17,17 @@ DIST = ROOT / "dist" / "drivers"
 DRIVERS = [
     ("SM8550Perf",      ["src/SM8550Perf.c"], []),
     ("NovatekTouch",    ["src/NovatekTouch.c", "src/NvtTouchCore.c", "src/NvtProtocol.c", "src/GeniSpi.c"], ["hidclass.sys:HidRegisterMinidriver"]),
-    ("NanosicKeyboard", ["src/NanosicKeyboard.c", "src/GeniI2c.c", "src/QcomRpmh.c", "src/Wn8030.c", "src/QcomDevAuth.c"], ["hidclass.sys:HidRegisterMinidriver"]),
+    ("NanosicKeyboard", ["src/NanosicKeyboard.c", "src/GeniI2c.c", "src/QcomRpmh.c", "src/Wn8030.c", "src/QcomDevAuth.c"], ["ntoskrnl.exe:IoInvalidateDeviceRelations,ObfReferenceObject,IoGetDeviceInterfaces"]),
     ("QcomPower",       ["src/QcomPower.c", "src/QcomSmem.c", "src/QcomGlink.c", "src/ShengBattmgr.c"], ["battc.sys:BatteryClassInitializeDevice,BatteryClassIoctl,BatteryClassStatusNotify,BatteryClassSystemControl,BatteryClassQueryWmiDataBlock,BatteryClassUnload", "wmilib.sys:WmiCompleteRequest"]),
     ("QcomWcn7850",     ["src/QcomWcn7850.c", "src/QcomRpmh.c", "src/MhiBoot.c"], []),
     ("QcomUsb",         ["src/QcomUsb.c"], []),
 ]
+
+COMPANION_SYS = {
+    "NanosicKeyboard": [
+        ("NanosicKeyboardHid", ["src/NanosicKeyboardHid.c"], ["hidclass.sys:HidRegisterMinidriver", "ntoskrnl.exe:IoBuildDeviceIoControlRequest"]),
+    ],
+}
 
 def main() -> int:
     manifest = tomllib.loads((ROOT / "components.toml").read_text())
@@ -30,12 +36,27 @@ def main() -> int:
     for name, srcs, imports in DRIVERS:
         sub_dir = ROOT / "drivers" / name
         drv_dir = sub_dir if (sub_dir / "src").exists() else (WORKSPACE / name)
+        out_dir = drv_dir / "out"
+        if out_dir.exists():
+            shutil.rmtree(out_dir)
+        for comp_name, comp_srcs, comp_imports in COMPANION_SYS.get(name, []):
+            ccmd = [
+                sys.executable, str(KIT / "tools" / "win_arm64_build.py"),
+                "--name", comp_name,
+                "--include", str(drv_dir / "src"),
+                "--out-dir", str(out_dir),
+            ]
+            for s in comp_srcs:
+                ccmd += ["--src", str(drv_dir / s)]
+            for imp in comp_imports:
+                ccmd += ["--import-lib", imp]
+            subprocess.check_call(ccmd)
         cmd = [
             sys.executable, str(KIT / "tools" / "win_arm64_build.py"),
             "--name", name,
             "--include", str(drv_dir / "src"),
             "--inf", str(drv_dir / f"{name}.inf"),
-            "--out-dir", str(drv_dir / "out"),
+            "--out-dir", str(out_dir),
         ]
         for s in srcs:
             cmd += ["--src", str(drv_dir / s)]
@@ -45,7 +66,7 @@ def main() -> int:
         target = DIST / name
         if target.exists():
             shutil.rmtree(target)
-        shutil.copytree(drv_dir / "out" / "pkg", target)
+        shutil.copytree(out_dir / "pkg", target)
     print(f"\n[OK] Packaged modular drivers into {DIST}")
     return 0
 
