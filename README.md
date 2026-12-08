@@ -27,12 +27,16 @@ git clone --recurse-submodules https://github.com/SharkyWoA/SharkyWoA-sheng.git
 
 The interactive installer first prompts you to choose an operation:
 1. **全新安装 / Fresh Install**:
-   - **Dual-Boot**: preserves Android / HyperOS (`super`, shrunk `userdata`, stock `boot_a`/`boot_b`), native Fastboot `partition:0` GPT generation, custom Windows partition size (GB), and **Sharky Boot Menu** dual-boot selection.
+   - **Dual-Boot**: preserves Android / HyperOS (`super`, shrunk `userdata`, stock `boot_a`/`boot_b`), native Fastboot `partition:0` GPT generation, custom Windows partition size (GB), and **Single-Slot Multi-OS Sharky Boot Menu** (`--flash-uefi dualboot`): patches your active HyperOS `boot_<slot>` in-place inside WinPE with `BootShim.Dualboot.bin` + `SILICIUM_UEFI*.fd` (zero slot switching; supports **Windows**, **HyperOS** via one-shot `PSCI SYSTEM_RESET2` warm reboot in the same slot, auto-detected **Linux** ARM64 EFI loaders, and safe misc BCB **Fastboot**).
    - **Single-Boot**: installs full-disk Windows 11 on `userdata` + `rescue` ESP.
-   - Configures Windows username/password, extracts & splits `install.wim` into FAT32-safe `.swm` chunks, injects WinPE automation + `WinShengGptFix` + `WinShengRebootFastboot` + all 12 signed drivers/UMDs/firmware + S4 Hibernate fix, and installs Windows 11 26H2 unattended.
+   - Configures Windows username/password, extracts & splits `install.wim` into FAT32-safe `.swm` chunks, injects WinPE automation + `WinShengGptFix` + `WinShengUefiFlash` + `WinShengRebootFastboot` + all 12 signed drivers/UMDs/firmware + S4 Hibernate fix, and installs Windows 11 26H2 unattended.
 2. **更新所有驱动 + UEFI / Update All Drivers + UEFI** (`./installer/install.sh --update-drivers`):
    - Preserves your existing Windows 11 installation, user data, and Android/HyperOS partitions (no repartitioning, no formatting `WIN11`, no `install.wim` extraction).
-   - Boots a lightweight WinPE image (~1.4 GiB 4K-sector FAT32) to update all 12 signed SM8550 ARM64 drivers, Mesa/DXVK/vkd3d UMDs, ADSP/GPU/Wi-Fi firmware, trust certificates, and S4 Hibernate/power configuration offline, **automatically detects your existing UEFI boot slot (`boot_a`/`boot_b`) and updates UEFI in-place with 100% readback verification without ever touching HyperOS**, then reboots cleanly back into Windows 11.
+   - Boots a lightweight WinPE image (~1.4 GiB 4K-sector FAT32) to update all 12 signed SM8550 ARM64 drivers, Mesa/DXVK/vkd3d UMDs, ADSP/GPU/Wi-Fi firmware, trust certificates, and S4 Hibernate/power configuration offline, **automatically detects Single-Slot Dualboot (`EDK2-MSM`) or legacy 2-slot UEFI on `boot_a`/`boot_b` and updates in-place with 100% readback verification while preserving your stock HyperOS kernel**, then reboots cleanly back into Windows 11.
+3. **离线单槽位 `boot.img` 修补工具 / Offline Single-Slot `boot.img` Patcher**:
+   - `python3 installer/patch_dualboot.py inspect <boot.img>`
+   - `python3 installer/patch_dualboot.py patch --boot <stock_boot.img> --shim dist/BootShim.Dualboot.bin --fd dist/SILICIUM_UEFI.fd --out boot_dualboot.img`
+   - `python3 installer/patch_dualboot.py unpatch --boot boot_dualboot.img --out boot_stock.img`
 
 ## Multi-Repository Architecture (`components.toml`)
 

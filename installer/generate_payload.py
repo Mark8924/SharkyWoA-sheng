@@ -315,6 +315,14 @@ bcdedit /store %ESP%\\EFI\\Microsoft\\Boot\\BCD /set {{default}} bootdebug off >
 bcdedit /store %ESP%\\EFI\\Microsoft\\Boot\\BCD /set {{bootmgr}} timeout 3 >> "%LOG%" 2>&1
 xcopy /E /I /H /Y "%ESP%\\EFI" "W:\\WinSheng\\esp_backup\\EFI" >> "%LOG%" 2>&1
 
+if exist "%SRC%\\WinSheng\\BootShim.Dualboot.bin" if exist "%SRC%\\WinSheng\\UEFI-update.fd" if exist X:\\Windows\\System32\\WinShengUefiFlash.exe (
+    echo [5b/6] Installing Single-Slot Multi-OS Sharky Boot Menu in-place (preserving stock HyperOS kernel)...
+    if exist "%SRC%\\WinSheng\\UEFI-update.img" (
+        X:\\Windows\\System32\\WinShengUefiFlash.exe --dualboot "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd" --uefi-bridge "%SRC%\\WinSheng\\UEFI-update.img" >> "%LOG%" 2>&1
+    ) else (
+        X:\\Windows\\System32\\WinShengUefiFlash.exe --dualboot "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd" >> "%LOG%" 2>&1
+    )
+)
 if exist "%SRC%\\WinSheng\\tools\\WinShengGptFix.exe" (
     copy /Y "%SRC%\\WinSheng\\tools\\WinShengGptFix.exe" "W:\\Windows\\System32\\WinShengGptFix.exe" >> "%LOG%" 2>&1
 )
@@ -366,12 +374,33 @@ def generate_pe_update_drivers_cmd(
     win_part: int,
     cert_sha1: str = "",
     cert_blob_hex: str = "",
+    flash_uefi: str = "auto",
 ) -> str:
     """Generate unattended WinPE offline driver+UEFI update script that updates all drivers,
-    firmware, 64/32-bit UMDs, S4/Hibernate fixes, and existing UEFI boot slot in-place
-    WITHOUT wiping Windows, user data, or HyperOS."""
+    firmware, 64/32-bit UMDs, S4/Hibernate fixes, and existing UEFI / single-slot Dualboot
+    in-place WITHOUT wiping Windows, user data, or HyperOS."""
     mode_label = "DUAL-BOOT" if mode == "dual" else "SINGLE-BOOT"
     single_uefi_flag = " --single" if mode == "single" else ""
+    if flash_uefi == "dualboot":
+        uefi_step_cmd = (
+            'if exist "%SRC%\\WinSheng\\BootShim.Dualboot.bin" if exist "%SRC%\\WinSheng\\UEFI-update.fd" if exist X:\\Windows\\System32\\WinShengUefiFlash.exe (\n'
+            '    if exist "%SRC%\\WinSheng\\UEFI-update.img" (\n'
+            '        X:\\Windows\\System32\\WinShengUefiFlash.exe --dualboot "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd" --uefi-bridge "%SRC%\\WinSheng\\UEFI-update.img" >> "%LOG%" 2>&1\n'
+            '    ) else (\n'
+            '        X:\\Windows\\System32\\WinShengUefiFlash.exe --dualboot "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd" >> "%LOG%" 2>&1\n'
+            '    )\n'
+            ')'
+        )
+    else:
+        uefi_step_cmd = (
+            'if exist X:\\Windows\\System32\\WinShengUefiFlash.exe (\n'
+            '    if exist "%SRC%\\WinSheng\\UEFI-update.img" if exist "%SRC%\\WinSheng\\BootShim.Dualboot.bin" if exist "%SRC%\\WinSheng\\UEFI-update.fd" (\n'
+            f'        X:\\Windows\\System32\\WinShengUefiFlash.exe --auto "%SRC%\\WinSheng\\UEFI-update.img" "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd"{single_uefi_flag} >> "%LOG%" 2>&1\n'
+            '    ) else if exist "%SRC%\\WinSheng\\UEFI-update.img" (\n'
+            f'        X:\\Windows\\System32\\WinShengUefiFlash.exe "%SRC%\\WinSheng\\UEFI-update.img"{single_uefi_flag} >> "%LOG%" 2>&1\n'
+            '    )\n'
+            ')'
+        )
     esp_format_cmd = (
         "  echo format fs=fat32 quick label=WINESP\n"
         if mode == "dual"
@@ -562,10 +591,8 @@ if exist "S:\\" (
     bcdedit /store S:\\EFI\\Microsoft\\Boot\\BCD /set {{bootmgr}} timeout 3 >> "%LOG%" 2>&1
 )
 
-echo [5/7] Updating existing UEFI boot slot in-place (auto-detecting boot_a/boot_b, preserving HyperOS)...
-if exist "%SRC%\\WinSheng\\UEFI-update.img" if exist X:\\Windows\\System32\\WinShengUefiFlash.exe (
-    X:\\Windows\\System32\\WinShengUefiFlash.exe "%SRC%\\WinSheng\\UEFI-update.img"{single_uefi_flag} >> "%LOG%" 2>&1
-)
+echo [5/7] Updating UEFI / Single-Slot Multi-OS boot slot in-place (auto-detecting boot_a/boot_b, preserving HyperOS)...
+{uefi_step_cmd}
 
 echo [6/7] Disabling WinPE auto-boot, running GPT guard, and saving logs...
 del /F /Q "%SRC%\\WinShengPeDrivers.id" >> "%LOG%" 2>&1
@@ -963,7 +990,10 @@ def main() -> int:
     ap.add_argument("--index", type=int, default=0, help="WIM image index (0=auto-detect Pro / IoT Enterprise LTSC from ISO)")
     ap.add_argument("--non-interactive", action="store_true", help="Auto-pick recommended edition without interactive prompt")
     ap.add_argument("--iso", type=Path, default=None, help="Path to Windows 11 26H2 ARM64 ISO")
-    ap.add_argument("--uefi-img", type=Path, default=None, help="Optional UEFI image to bundle for safe in-place UEFI boot slot update inside WinPE")
+    ap.add_argument("--flash-uefi", choices=["no", "auto", "dualboot", "legacy-slot", "yes"], default="", help="UEFI flash mode (dualboot=single-slot multi-OS, auto=in-place update, legacy-slot=2-slot, no=temp boot)")
+    ap.add_argument("--uefi-img", type=Path, default=None, help="Optional standalone UEFI-sheng*.img for legacy/auto in-place update inside WinPE")
+    ap.add_argument("--dualboot-shim", type=Path, default=None, help="Optional BootShim.Dualboot.bin for single-slot multi-OS patching inside WinPE")
+    ap.add_argument("--uefi-fd", type=Path, default=None, help="Optional SILICIUM_UEFI*.fd for single-slot multi-OS patching inside WinPE")
     ap.add_argument("--out", type=Path, required=True, help="Output payload directory")
     ap.add_argument("--skip-iso", action="store_true", help="Only generate scripts/unattend/driver bundle (dry-run or pre-extracted ISO)")
     ap.add_argument("--build-stage-img", type=Path, default=None, help="Optional path to build FAT32 winstage.img for fastboot flash")
@@ -991,17 +1021,23 @@ def main() -> int:
         cert_sha1, cert_blob_hex = _build_windows_cert_reg_blob(cert_candidates[0])
         print(f"[OK] Offline cert trust prepared: {cert_candidates[0].name} (SHA1={cert_sha1})")
 
+    flash_uefi = args.flash_uefi
+    if flash_uefi == "yes":
+        flash_uefi = "dualboot"
+    if not flash_uefi:
+        flash_uefi = "auto" if args.action == "update-drivers" else ("dualboot" if (args.dualboot_shim and args.uefi_fd) else "no")
+
     # 2b. Prepare winpeshl.ini and initial WinShengPeInstall.cmd (updated with effective WIM index after ISO inspection)
     pe_cmd_path = out_dir / "WinShengPeInstall.cmd"
     effective_index = args.index if args.index > 0 else 3
     if args.action == "update-drivers":
         pe_cmd_path.write_bytes(
             generate_pe_update_drivers_cmd(
-                args.mode, esp_part, stage_part, win_part, cert_sha1, cert_blob_hex
+                args.mode, esp_part, stage_part, win_part, cert_sha1, cert_blob_hex, flash_uefi=flash_uefi
             ).encode("ascii")
         )
         (out_dir / "WinShengPeDrivers.id").write_text("update-drivers\n", encoding="ascii")
-        print(f"[OK] Generated {pe_cmd_path} (action=update-drivers, mode={args.mode}, ESP=part{esp_part}, STAGE=part{stage_part}, WIN=part{win_part})")
+        print(f"[OK] Generated {pe_cmd_path} (action=update-drivers, mode={args.mode}, flash_uefi={flash_uefi}, ESP=part{esp_part}, STAGE=part{stage_part}, WIN=part{win_part})")
     elif args.skip_iso:
         pe_cmd_path.write_bytes(
             generate_pe_install_cmd(
@@ -1028,11 +1064,22 @@ def main() -> int:
         if src_sub.is_dir():
             shutil.copytree(src_sub, ws_dir / sub, dirs_exist_ok=True, ignore=_ignore_macos_junk)
             print(f"[OK] Bundled {sub}/ from {src_sub}")
-    if args.action == "update-drivers" and args.uefi_img:
-        if not args.uefi_img.is_file():
-            raise FileNotFoundError(f"UEFI image not found: {args.uefi_img}")
-        shutil.copy2(args.uefi_img, ws_dir / "UEFI-update.img")
-        print(f"[OK] Bundled UEFI-update.img from {args.uefi_img} (in-place UEFI slot update enabled)")
+    if flash_uefi in ("auto", "dualboot"):
+        if args.uefi_img:
+            if not args.uefi_img.is_file():
+                raise FileNotFoundError(f"UEFI image not found: {args.uefi_img}")
+            shutil.copy2(args.uefi_img, ws_dir / "UEFI-update.img")
+            print(f"[OK] Bundled UEFI-update.img from {args.uefi_img} (in-place UEFI slot update enabled)")
+        if args.dualboot_shim and args.uefi_fd:
+            if not args.dualboot_shim.is_file():
+                raise FileNotFoundError(f"BootShim.Dualboot.bin not found: {args.dualboot_shim}")
+            if not args.uefi_fd.is_file():
+                raise FileNotFoundError(f"UEFI FD not found: {args.uefi_fd}")
+            shutil.copy2(args.dualboot_shim, ws_dir / "BootShim.Dualboot.bin")
+            shutil.copy2(args.uefi_fd, ws_dir / "UEFI-update.fd")
+            print(f"[OK] Bundled BootShim.Dualboot.bin + {args.uefi_fd.name} (single-slot multi-OS Sharky Boot Menu enabled)")
+        elif flash_uefi == "dualboot":
+            raise FileNotFoundError("--flash-uefi dualboot requires both --dualboot-shim and --uefi-fd!")
     stress_ps1 = repo_root / "scripts" / "WinShengStress.ps1"
     if stress_ps1.is_file():
         shutil.copy2(stress_ps1, ws_dir / "WinShengStress.ps1")
@@ -1068,7 +1115,7 @@ def main() -> int:
             pe_cmd_path,
             winpeshl_path,
             gptfix_exe,
-            uefiflash_exe if args.action == "update-drivers" else None,
+            uefiflash_exe if (flash_uefi in ("auto", "dualboot") or args.action == "update-drivers") else None,
         )
 
     if args.build_stage_img:

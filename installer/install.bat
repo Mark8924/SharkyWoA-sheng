@@ -168,7 +168,7 @@ echo   --iso ^<path\to\win11.iso^> Path to local Windows 11 ARM64 ISO
 echo   --download-iso            Auto-download official en-US Windows 11 ARM64 ISO from Microsoft CDN
 echo   --index ^<N^>               WIM/ESD edition index for fresh install ^(default: auto-detect Pro / IoT Enterprise LTSC^)
 echo   --uefi ^<path\to\uefi.img^> Override UEFI image ^(default: dist\UEFI-sheng.img or dist\UEFI-sheng-12gb.img^)
-echo   --flash-uefi auto^|yes^|no  auto=in-place UEFI update ^(update-drivers default^), yes=flash inactive slot, no=temp boot
+echo   --flash-uefi dualboot^|auto^|legacy-slot^|no  dualboot=single-slot multi-OS ^(alias: yes^), auto=in-place update, legacy-slot=2-slot, no=temp boot
 echo   --non-interactive         Do not prompt or pause ^(use CLI flags / defaults^)
 echo   --dry-run                 Generate payload and winstage.img only; do not touch tablet
 exit /b 0
@@ -340,6 +340,12 @@ if defined UEFI_IMG_OVERRIDE (
     )
 )
 for %%F in ("%UEFI_IMG%") do set "UEFI_BASENAME=%%~nxF"
+set "DUALBOOT_SHIM=%REPO_ROOT%\dist\BootShim.Dualboot.bin"
+if "%RAM_GB%"=="12" (
+    set "UEFI_FD=%REPO_ROOT%\dist\SILICIUM_UEFI_12GB.fd"
+) else (
+    set "UEFI_FD=%REPO_ROOT%\dist\SILICIUM_UEFI.fd"
+)
 
 if "%NON_INTERACTIVE%"=="0" (
     if not defined MODE (
@@ -419,17 +425,19 @@ if not defined FLASH_UEFI (
     echo.
     if "%ACTION%"=="update-drivers" (
         echo Select UEFI update method:
-        echo   1^) Auto in-place UEFI update ^(default: WinPE detects boot_a/boot_b and updates UEFI in-place, NEVER overwrites HyperOS^)
-        echo   2^) First-time flash to inactive boot slot ^& set active ^(only if UEFI was never flashed and current slot is HyperOS^)
+        echo   1^) Auto in-place update ^(default: WinPE auto-detects Single-Slot Dualboot or legacy UEFI and updates in-place, NEVER overwrites HyperOS^)
+        echo   2^) Install or migrate from legacy 2-slot to Single-Slot Multi-OS Sharky Boot Menu ^(patches HyperOS slot in-place; auto-switches from legacy 2-slot^)
         echo   3^) Temporary fastboot boot only ^(do not modify any boot partition^)
+        echo   4^) Legacy 2-slot flash inactive boot slot ^& set active
         set "FLASH_UEFI_CHOICE="
-        set /p "FLASH_UEFI_CHOICE=Enter choice [1/2/3] (default 1): "
+        set /p "FLASH_UEFI_CHOICE=Enter choice [1/2/3/4] (default 1): "
     ) else (
         echo Select UEFI boot method:
-        echo   1^) Temporary fastboot boot ^(default, does not modify boot_a/boot_b^)
-        echo   2^) Flash UEFI to inactive boot slot ^& set active ^(preserves stock HyperOS on current slot; boots Sharky Boot Menu^)
+        echo   1^) Single-Slot Multi-OS Sharky Boot Menu ^(recommended: patches active HyperOS boot slot in-place, supports Windows/HyperOS/Linux/Fastboot^)
+        echo   2^) Temporary fastboot boot only ^(does not modify boot_a/boot_b^)
+        echo   3^) Legacy 2-slot ^(flash UEFI to inactive boot slot ^& set active^)
         set "FLASH_UEFI_CHOICE="
-        set /p "FLASH_UEFI_CHOICE=Enter choice [1/2] (default 1): "
+        set /p "FLASH_UEFI_CHOICE=Enter choice [1/2/3] (default 1): "
     )
     call :resolve_flash_uefi_choice
     if errorlevel 1 (
@@ -462,15 +470,29 @@ if not defined FLASH_UEFI (
         set "FLASH_UEFI=no"
     )
 )
-if /i not "%FLASH_UEFI%"=="auto" if /i not "%FLASH_UEFI%"=="yes" if /i not "%FLASH_UEFI%"=="no" (
-    echo [ERROR] Invalid --flash-uefi value "%FLASH_UEFI%". Expected "auto", "yes", or "no".
+if /i "%FLASH_UEFI%"=="yes" set "FLASH_UEFI=dualboot"
+if /i not "%FLASH_UEFI%"=="auto" if /i not "%FLASH_UEFI%"=="dualboot" if /i not "%FLASH_UEFI%"=="legacy-slot" if /i not "%FLASH_UEFI%"=="no" (
+    echo [ERROR] Invalid --flash-uefi value "%FLASH_UEFI%". Expected "dualboot", "auto", "legacy-slot", or "no".
     call :maybe_pause
     exit /b 1
 )
 if /i "%FLASH_UEFI%"=="auto" set "FLASH_UEFI=auto"
-if /i "%FLASH_UEFI%"=="yes" set "FLASH_UEFI=yes"
+if /i "%FLASH_UEFI%"=="dualboot" set "FLASH_UEFI=dualboot"
+if /i "%FLASH_UEFI%"=="legacy-slot" set "FLASH_UEFI=legacy-slot"
 if /i "%FLASH_UEFI%"=="no" set "FLASH_UEFI=no"
 if "%ACTION%"=="install" if "%FLASH_UEFI%"=="auto" set "FLASH_UEFI=no"
+if "%FLASH_UEFI%"=="dualboot" (
+    if not exist "%DUALBOOT_SHIM%" (
+        echo [ERROR] Single-slot Dualboot requires "%DUALBOOT_SHIM%"!
+        call :maybe_pause
+        exit /b 1
+    )
+    if not exist "%UEFI_FD%" (
+        echo [ERROR] Single-slot Dualboot requires "%UEFI_FD%"!
+        call :maybe_pause
+        exit /b 1
+    )
+)
 if /i "%WIPE_USERDATA%"=="yes" (set "WIPE_USERDATA=yes") else (set "WIPE_USERDATA=no")
 
 if not defined WIN_GB set "WIN_GB=64"
@@ -558,10 +580,12 @@ if "%ACTION%"=="update-drivers" (
 )
 if defined UEFI_IMG_OVERRIDE echo   RAM / UEFI  : custom ^("%UEFI_BASENAME%"^)
 if not defined UEFI_IMG_OVERRIDE echo   RAM / UEFI  : %RAM_GB%GB ^("%UEFI_BASENAME%"^)
-if "%FLASH_UEFI%"=="auto" (
-    echo   UEFI Flash  : Auto in-place update of existing UEFI boot slot inside WinPE ^(HyperOS untouched^)
-) else if "%FLASH_UEFI%"=="yes" (
-    echo   UEFI Flash  : Flash to inactive boot slot ^& switch active ^(keeps Android intact^)
+if "%FLASH_UEFI%"=="dualboot" (
+    echo   UEFI Flash  : Single-slot Multi-OS Sharky Boot Menu ^(in-place patch of active HyperOS boot slot inside WinPE^)
+) else if "%FLASH_UEFI%"=="auto" (
+    echo   UEFI Flash  : Auto in-place update of existing Single-slot Dualboot or legacy UEFI slot inside WinPE ^(HyperOS untouched^)
+) else if "%FLASH_UEFI%"=="legacy-slot" (
+    echo   UEFI Flash  : Legacy 2-slot: flash to inactive boot slot ^& switch active ^(keeps Android intact^)
 ) else (
     echo   UEFI Flash  : Temporary fastboot boot only
 )
@@ -624,16 +648,24 @@ if "%ACTION%"=="install" echo [OK] Effective WIM index for WinPE: %EFFECTIVE_IND
 :step2_payload
 REM --- Step 2/5: Generate WinPE scripts, optional unattend.xml, and driver/firmware/Wi-Fi PM bundle ---
 echo [2/5] Generating WinPE scripts and driver/firmware bundle ^(action=%ACTION%^)...
-set "GEN_UEFI_ARG="
-if "%ACTION%"=="update-drivers" if not "%FLASH_UEFI%"=="no" if "%HAS_PAYLOAD_UEFI%"=="1" if exist "%UEFI_IMG%" set "GEN_UEFI_ARG=1"
 set "GEN_NONINT_ARG="
 if "%NON_INTERACTIVE%"=="1" if "%HAS_PAYLOAD_NONINT%"=="1" set "GEN_NONINT_ARG=--non-interactive"
+set "GEN_DUALBOOT_ARGS=--flash-uefi %FLASH_UEFI%"
+if "%FLASH_UEFI%"=="dualboot" goto :set_gen_dualboot
+if "%FLASH_UEFI%"=="auto" goto :set_gen_auto
+goto :run_gen_payload
+:set_gen_dualboot
+if not exist "%DUALBOOT_SHIM%" goto :run_gen_payload
+if not exist "%UEFI_FD%" goto :run_gen_payload
+if exist "%UEFI_IMG%" set "GEN_DUALBOOT_ARGS=--flash-uefi dualboot --uefi-img "%UEFI_IMG%" --dualboot-shim "%DUALBOOT_SHIM%" --uefi-fd "%UEFI_FD%""
+if not exist "%UEFI_IMG%" set "GEN_DUALBOOT_ARGS=--flash-uefi dualboot --dualboot-shim "%DUALBOOT_SHIM%" --uefi-fd "%UEFI_FD%""
+goto :run_gen_payload
+:set_gen_auto
+if exist "%UEFI_IMG%" set "GEN_DUALBOOT_ARGS=--flash-uefi auto --uefi-img "%UEFI_IMG%""
+if exist "%UEFI_IMG%" if exist "%DUALBOOT_SHIM%" if exist "%UEFI_FD%" set "GEN_DUALBOOT_ARGS=--flash-uefi auto --uefi-img "%UEFI_IMG%" --dualboot-shim "%DUALBOOT_SHIM%" --uefi-fd "%UEFI_FD%""
+:run_gen_payload
 if "%HAS_PAYLOAD_ACTION%"=="1" (
-    if defined GEN_UEFI_ARG (
-        "%PYTHON_EXE%" %PYTHON_ARG% "%INSTALLER_DIR%\generate_payload.py" --action "%ACTION%" --mode "%MODE%" --win-gb %WIN_GB% --esp-part %ESP_PART% --stage-part %STAGE_PART_NUM% --win-part %WIN_PART% --username "%WIN_USER%" --password "%WIN_PASS%" --index %EFFECTIVE_INDEX% %GEN_NONINT_ARG% --uefi-img "%UEFI_IMG%" --out "%PAYLOAD_DIR%" --skip-iso
-    ) else (
-        "%PYTHON_EXE%" %PYTHON_ARG% "%INSTALLER_DIR%\generate_payload.py" --action "%ACTION%" --mode "%MODE%" --win-gb %WIN_GB% --esp-part %ESP_PART% --stage-part %STAGE_PART_NUM% --win-part %WIN_PART% --username "%WIN_USER%" --password "%WIN_PASS%" --index %EFFECTIVE_INDEX% %GEN_NONINT_ARG% --out "%PAYLOAD_DIR%" --skip-iso
-    )
+    "%PYTHON_EXE%" %PYTHON_ARG% "%INSTALLER_DIR%\generate_payload.py" --action "%ACTION%" --mode "%MODE%" --win-gb %WIN_GB% --esp-part %ESP_PART% --stage-part %STAGE_PART_NUM% --win-part %WIN_PART% --username "%WIN_USER%" --password "%WIN_PASS%" --index %EFFECTIVE_INDEX% %GEN_NONINT_ARG% %GEN_DUALBOOT_ARGS% --out "%PAYLOAD_DIR%" --skip-iso
 ) else (
     "%PYTHON_EXE%" %PYTHON_ARG% "%INSTALLER_DIR%\generate_payload.py" --mode "%MODE%" --win-gb %WIN_GB% --esp-part %ESP_PART% --stage-part %STAGE_PART_NUM% --win-part %WIN_PART% --username "%WIN_USER%" --password "%WIN_PASS%" --index %EFFECTIVE_INDEX% --out "%PAYLOAD_DIR%" --skip-iso
 )
@@ -661,6 +693,7 @@ REM --- Step 3/5: Inject WinPE automation into boot.wim ---
 echo [3/5] Injecting WinPE automation into sources\boot.wim...
 set "WS_WIM_MNT=%WIM_MNT%"
 set "WS_REPO_ROOT=%REPO_ROOT%"
+set "WS_FLASH_UEFI=%FLASH_UEFI%"
 call :run_py_helper inject-pe
 if errorlevel 1 (
     echo [ERROR] WinPE boot.wim injection failed!
@@ -762,7 +795,7 @@ if errorlevel 1 (
 )
 call :wait_fastboot_ready
 
-if "%FLASH_UEFI%"=="yes" (
+if "%FLASH_UEFI%"=="legacy-slot" (
     call :flash_inactive_uefi_slot
     if errorlevel 1 goto :fail
 )
@@ -784,11 +817,14 @@ if "%ACTION%"=="update-drivers" (
 ) else (
     echo [OK] WinPE installer launched! Windows 11 26H2 ARM64 will install automatically.
 )
-if "%FLASH_UEFI%"=="auto" (
-    echo      WinPE will automatically update your existing UEFI boot slot in-place ^(HyperOS untouched^).
-) else if "%FLASH_UEFI%"=="yes" (
+if "%FLASH_UEFI%"=="dualboot" (
+    echo      WinPE will patch your active HyperOS boot slot in-place for Single-Slot Multi-OS Sharky Boot Menu.
+    echo      Every reboot ^(from Windows OR HyperOS^) will enter Sharky Boot Menu automatically!
+) else if "%FLASH_UEFI%"=="auto" (
+    echo      WinPE will automatically update your existing Single-Slot Dualboot or legacy UEFI slot in-place ^(HyperOS untouched^).
+) else if "%FLASH_UEFI%"=="legacy-slot" (
     echo      UEFI flashed to boot_%OTHER_SLOT% ^(active^); stock Android preserved on boot_%CUR_SLOT%.
-    echo      Rebooting will enter Sharky Boot Menu ^(Windows / HyperOS^).
+    echo      Rebooting will enter Sharky Boot Menu ^(Windows / HyperOS / Fastboot^).
 ) else (
     echo      Dual-Boot tip: reboot normally for Android, or fastboot boot "%UEFI_BASENAME%" for Windows 11.
 )
@@ -1070,25 +1106,33 @@ if "%ACTION%"=="update-drivers" (
         exit /b 0
     )
     if "%FLASH_UEFI_CHOICE%"=="2" (
-        set "FLASH_UEFI=yes"
+        set "FLASH_UEFI=dualboot"
         exit /b 0
     )
     if "%FLASH_UEFI_CHOICE%"=="3" (
         set "FLASH_UEFI=no"
         exit /b 0
     )
-    echo [ERROR] Invalid choice "%FLASH_UEFI_CHOICE%". Enter 1, 2, or 3.
+    if "%FLASH_UEFI_CHOICE%"=="4" (
+        set "FLASH_UEFI=legacy-slot"
+        exit /b 0
+    )
+    echo [ERROR] Invalid choice "%FLASH_UEFI_CHOICE%". Enter 1, 2, 3, or 4.
     exit /b 1
 )
 if "%FLASH_UEFI_CHOICE%"=="1" (
-    set "FLASH_UEFI=no"
+    set "FLASH_UEFI=dualboot"
     exit /b 0
 )
 if "%FLASH_UEFI_CHOICE%"=="2" (
-    set "FLASH_UEFI=yes"
+    set "FLASH_UEFI=no"
     exit /b 0
 )
-echo [ERROR] Invalid choice "%FLASH_UEFI_CHOICE%". Enter 1 or 2.
+if "%FLASH_UEFI_CHOICE%"=="3" (
+    set "FLASH_UEFI=legacy-slot"
+    exit /b 0
+)
+echo [ERROR] Invalid choice "%FLASH_UEFI_CHOICE%". Enter 1, 2, or 3.
 exit /b 1
 
 :validate_wim_index
@@ -1662,6 +1706,8 @@ def cmd_inject_pe() -> int:
 
     boot_wim = payload_dir / "sources" / "boot.wim"
     action = os.environ.get("WS_ACTION", "install").strip().lower()
+    flash_uefi = os.environ.get("WS_FLASH_UEFI", "").strip().lower()
+    need_uefi_flash = (action == "update-drivers" or flash_uefi in ("dualboot", "auto"))
     pe_cmd = payload_dir / "WinShengPeInstall.cmd"
     peshl = payload_dir / "winpeshl.ini"
     gptfix = repo_root / "dist" / "tools" / "WinShengGptFix.exe"
@@ -1678,7 +1724,7 @@ def cmd_inject_pe() -> int:
         if gptfix.is_file():
             cmds += f'add "{gptfix}" /Windows/System32/WinShengGptFix.exe\n'
             injected.append("WinShengGptFix.exe")
-        if action == "update-drivers" and uefiflash.is_file():
+        if need_uefi_flash and uefiflash.is_file():
             cmds += f'add "{uefiflash}" /Windows/System32/WinShengUefiFlash.exe\n'
             injected.append("WinShengUefiFlash.exe")
         subprocess.run([wl_exe, "update", str(boot_wim), str(boot_idx), "--no-acls"], input=cmds, text=True, check=True)
@@ -1701,7 +1747,7 @@ def cmd_inject_pe() -> int:
         shutil.copy2(peshl, sys32 / "winpeshl.ini")
         if gptfix.is_file():
             shutil.copy2(gptfix, sys32 / "WinShengGptFix.exe")
-        if action == "update-drivers" and uefiflash.is_file():
+        if need_uefi_flash and uefiflash.is_file():
             shutil.copy2(uefiflash, sys32 / "WinShengUefiFlash.exe")
         subprocess.run(["dism", "/English", "/Unmount-Wim", f"/MountDir:{mnt_dir}", "/Commit"], check=True)
         committed = True

@@ -52,10 +52,12 @@ Usage: ./install.sh [options]
   --download-iso            Automatically download official en-US Windows 11 ARM64 ISO from Microsoft CDN
   --index <N>               WIM edition index for fresh install (default: auto-detect Pro / IoT Enterprise LTSC from ISO)
   --uefi <path/to/uefi.img> Override UEFI image (default: dist/UEFI-sheng.img or dist/UEFI-sheng-12gb.img)
-  --flash-uefi auto|yes|no  UEFI flash mode:
-                              auto = (default for update-drivers) auto-detect & update existing UEFI slot in-place inside WinPE (NEVER overwrites HyperOS)
-                              yes  = first-time flash UEFI to inactive boot slot & switch active
-                              no   = (default for install) temporary fastboot boot only
+  --flash-uefi dualboot|auto|legacy-slot|no
+                            UEFI flash mode:
+                              dualboot    = (recommended permanent install; alias: yes) Single-slot Multi-OS Sharky Boot Menu (patches active HyperOS boot_<slot> in-place inside WinPE, preserving stock HyperOS kernel & returning to Sharky Boot Menu on every reboot!)
+                              auto        = (default for update-drivers) Auto-detect & update existing Single-slot Dualboot or legacy UEFI slot in-place inside WinPE (NEVER overwrites stock HyperOS)
+                              legacy-slot = Legacy 2-slot mode: flash UEFI to inactive boot slot & switch active
+                              no          = (default for install) Temporary fastboot boot only (does not modify boot_a/boot_b)
   --non-interactive         Do not prompt (use CLI flags / defaults)
   --dry-run                 Generate payload only, do not touch tablet
 EOF
@@ -328,24 +330,28 @@ if [[ "$NON_INTERACTIVE" == "0" ]]; then
     echo ""
     if [[ "$ACTION" == "update-drivers" ]]; then
       echo "Select UEFI update method / 请选择 UEFI 更新方式:"
-      echo "  1) 自动原地更新已有 UEFI 槽位 / Auto in-place UEFI update (默认推荐：WinPE 内自动识别 boot_a/boot_b 并原地重刷 UEFI，绝不覆盖 HyperOS；未刷过 UEFI 则保持临时引导)"
-      echo "  2) 首次刷入非活跃 boot 槽位并切换 / First-time flash to inactive boot slot & set active (仅限此前从未刷过 UEFI、且当前 Fastboot 槽位为 HyperOS 时)"
+      echo "  1) 自动原地更新单槽位多系统 / 已有 UEFI / Auto in-place update (默认推荐：WinPE 自动识别单槽位 Dualboot 或旧版双槽位 UEFI 并原地更新，绝不覆盖原厂 HyperOS)"
+      echo "  2) 安装或从旧双槽位迁移为单槽位多系统 Sharky Boot Menu / Install or migrate to Single-slot Dualboot (推荐：原地修补 HyperOS 槽位，旧双槽位自动切回并合并为单槽)"
       echo "  3) 仅临时启动，不修改任何 boot 分区 / Temporary fastboot boot only"
-      read -rp "Enter choice [1/2/3] (default 1): " flash_uefi_choice
+      echo "  4) 旧版双槽位刷入非活跃槽位并切换 / Legacy 2-slot flash inactive boot slot & set active"
+      read -rp "Enter choice [1/2/3/4] (default 1): " flash_uefi_choice
       case "${flash_uefi_choice:-1}" in
         1) FLASH_UEFI="auto" ;;
-        2) FLASH_UEFI="yes" ;;
+        2) FLASH_UEFI="dualboot" ;;
         3) FLASH_UEFI="no" ;;
+        4) FLASH_UEFI="legacy-slot" ;;
         *) echo "[ERROR] Invalid choice"; exit 1 ;;
       esac
     else
       echo "Select UEFI boot method / 请选择 UEFI 启动方式:"
-      echo "  1) 临时启动 / Temporary fastboot boot (默认推荐，不修改 boot 分区)"
-      echo "  2) 刷入非活跃 boot 槽位并切换 / Flash to inactive boot slot & set active (保留原厂 HyperOS 在原槽位，开机直出 Sharky Boot Menu)"
-      read -rp "Enter choice [1/2] (default 1): " flash_uefi_choice
+      echo "  1) 单槽位多系统 Sharky Boot Menu / Single-slot Multi-OS Sharky Boot Menu (推荐：原地修补当前 HyperOS boot 槽位，保留完整 HyperOS，不占第二槽位，支持 Windows / HyperOS / Linux / Fastboot)"
+      echo "  2) 仅临时启动 / Temporary fastboot boot only (不修改 boot_a/boot_b)"
+      echo "  3) 旧版双槽位模式 / Legacy 2-slot (刷入非活跃 boot 槽位并切换)"
+      read -rp "Enter choice [1/2/3] (default 1): " flash_uefi_choice
       case "${flash_uefi_choice:-1}" in
-        1) FLASH_UEFI="no" ;;
-        2) FLASH_UEFI="yes" ;;
+        1) FLASH_UEFI="dualboot" ;;
+        2) FLASH_UEFI="no" ;;
+        3) FLASH_UEFI="legacy-slot" ;;
         *) echo "[ERROR] Invalid choice"; exit 1 ;;
       esac
     fi
@@ -407,6 +413,12 @@ if [[ -z "$UEFI_IMG" ]]; then
     UEFI_IMG="$REPO_ROOT/dist/UEFI-sheng.img"
   fi
 fi
+DUALBOOT_SHIM="$REPO_ROOT/dist/BootShim.Dualboot.bin"
+if [[ "$RAM_GB" == "12" ]]; then
+  UEFI_FD="$REPO_ROOT/dist/SILICIUM_UEFI_12GB.fd"
+else
+  UEFI_FD="$REPO_ROOT/dist/SILICIUM_UEFI.fd"
+fi
 MODE="${MODE:-dual}"
 if [[ "$ACTION" == "update-drivers" ]]; then
   REPARTITION="no"
@@ -425,12 +437,21 @@ if [[ "$ACTION" == "update-drivers" ]]; then
 else
   FLASH_UEFI="${FLASH_UEFI:-no}"
 fi
-if [[ "$FLASH_UEFI" != "auto" && "$FLASH_UEFI" != "yes" && "$FLASH_UEFI" != "no" ]]; then
-  echo "[ERROR] Invalid --flash-uefi '$FLASH_UEFI' (expected 'auto', 'yes', or 'no')."
+if [[ "$FLASH_UEFI" == "yes" ]]; then
+  FLASH_UEFI="dualboot"
+fi
+if [[ "$FLASH_UEFI" != "auto" && "$FLASH_UEFI" != "dualboot" && "$FLASH_UEFI" != "legacy-slot" && "$FLASH_UEFI" != "no" ]]; then
+  echo "[ERROR] Invalid --flash-uefi '$FLASH_UEFI' (expected 'dualboot', 'auto', 'legacy-slot', or 'no')."
   exit 1
 fi
 if [[ "$ACTION" == "install" && "$FLASH_UEFI" == "auto" ]]; then
   FLASH_UEFI="no"
+fi
+if [[ "$FLASH_UEFI" == "dualboot" ]]; then
+  if [[ ! -f "$DUALBOOT_SHIM" || ! -f "$UEFI_FD" ]]; then
+    echo "[ERROR] Single-slot Dualboot requires dist/BootShim.Dualboot.bin and $(basename "$UEFI_FD")!"
+    exit 1
+  fi
 fi
 
 if [[ "$ACTION" == "install" && "$MODE" == "dual" && "$WIN_GB" -lt 32 ]]; then
@@ -439,10 +460,12 @@ if [[ "$ACTION" == "install" && "$MODE" == "dual" && "$WIN_GB" -lt 32 ]]; then
 fi
 
 UEFI_FLASH_DESC="Temporary fastboot boot only"
-if [[ "$FLASH_UEFI" == "auto" ]]; then
-  UEFI_FLASH_DESC="Auto in-place update of existing UEFI boot slot inside WinPE (HyperOS untouched)"
-elif [[ "$FLASH_UEFI" == "yes" ]]; then
-  UEFI_FLASH_DESC="Flash to inactive boot slot & switch active (keeps Android intact)"
+if [[ "$FLASH_UEFI" == "dualboot" ]]; then
+  UEFI_FLASH_DESC="Single-slot Multi-OS Sharky Boot Menu (in-place patch of active HyperOS boot_<slot> inside WinPE)"
+elif [[ "$FLASH_UEFI" == "auto" ]]; then
+  UEFI_FLASH_DESC="Auto in-place update of existing Single-slot Dualboot or legacy UEFI slot inside WinPE (HyperOS untouched)"
+elif [[ "$FLASH_UEFI" == "legacy-slot" ]]; then
+  UEFI_FLASH_DESC="Legacy 2-slot: flash UEFI to inactive boot slot & switch active (keeps Android intact)"
 fi
 
 echo ""
@@ -472,6 +495,7 @@ GEN_ARGS=(
   --username "$WIN_USER"
   --password "$WIN_PASS"
   --index "$WIM_INDEX"
+  --flash-uefi "$FLASH_UEFI"
   --out "$WORK_DIR/payload"
 )
 if [[ "$NON_INTERACTIVE" == "1" ]]; then
@@ -482,8 +506,13 @@ if [[ -n "$ISO_PATH" ]]; then
 else
   GEN_ARGS+=(--skip-iso)
 fi
-if [[ "$ACTION" == "update-drivers" && "$FLASH_UEFI" != "no" ]]; then
+if [[ "$FLASH_UEFI" == "auto" ]]; then
   GEN_ARGS+=(--uefi-img "$UEFI_IMG")
+  if [[ -f "$DUALBOOT_SHIM" && -f "$UEFI_FD" ]]; then
+    GEN_ARGS+=(--dualboot-shim "$DUALBOOT_SHIM" --uefi-fd "$UEFI_FD")
+  fi
+elif [[ "$FLASH_UEFI" == "dualboot" ]]; then
+  GEN_ARGS+=(--uefi-img "$UEFI_IMG" --dualboot-shim "$DUALBOOT_SHIM" --uefi-fd "$UEFI_FD")
 fi
 if [[ "$SKIP_FLASH" == "0" ]]; then
   GEN_ARGS+=(--build-stage-img "$STAGE_IMG" --stage-mb 0)
@@ -569,7 +598,7 @@ else
   echo "  inject all 12 signed SM8550 ARM64 drivers + UMDs + firmware, configure UEFI BCD,"
   echo "  and reboot directly into Windows 11 desktop!"
 fi
-if [[ "$FLASH_UEFI" == "yes" ]]; then
+if [[ "$FLASH_UEFI" == "legacy-slot" ]]; then
   CUR_SLOT="$(fastboot -s "$SERIAL" getvar current-slot 2>&1 | awk -F: '/current-slot/{gsub(/^[ \t]+|[ \t\r]+$/, "", $2); print $2; exit}')"
   if [[ "$CUR_SLOT" == "b" ]]; then
     OTHER_SLOT="a"
@@ -577,18 +606,21 @@ if [[ "$FLASH_UEFI" == "yes" ]]; then
     CUR_SLOT="a"
     OTHER_SLOT="b"
   fi
-  echo "[STEP 4a/4] Flashing $(basename "$UEFI_IMG") to inactive slot 'boot_${OTHER_SLOT}' (preserving Android on 'boot_${CUR_SLOT}')..."
+  echo "[STEP 4a/4] [Legacy 2-Slot] Flashing $(basename "$UEFI_IMG") to inactive slot 'boot_${OTHER_SLOT}' (preserving Android on 'boot_${CUR_SLOT}')..."
   fastboot -s "$SERIAL" flash "boot_${OTHER_SLOT}" "$UEFI_IMG"
   fastboot -s "$SERIAL" set_active "$OTHER_SLOT"
 fi
 fastboot -s "$SERIAL" boot "$UEFI_IMG"
 echo ""
 echo "[OK] Handed off to WinPE! Do not disconnect power until Windows 11 desktop appears."
-if [[ "$FLASH_UEFI" == "auto" ]]; then
-  echo "     WinPE will automatically update your existing UEFI boot slot in-place (HyperOS untouched)."
-elif [[ "$FLASH_UEFI" == "yes" ]]; then
+if [[ "$FLASH_UEFI" == "dualboot" ]]; then
+  echo "     WinPE will patch your active HyperOS boot_<slot> in-place for Single-Slot Multi-OS Sharky Boot Menu."
+  echo "     Every power-on or reboot (from Windows OR HyperOS) will enter Sharky Boot Menu automatically!"
+elif [[ "$FLASH_UEFI" == "auto" ]]; then
+  echo "     WinPE will automatically update your existing Single-Slot Dualboot or legacy UEFI slot in-place (HyperOS untouched)."
+elif [[ "$FLASH_UEFI" == "legacy-slot" ]]; then
   echo "     UEFI flashed to boot_${OTHER_SLOT} (active); stock Android preserved on boot_${CUR_SLOT}."
-  echo "     Rebooting will enter Sharky Boot Menu (Windows / HyperOS)."
+  echo "     Rebooting will enter Sharky Boot Menu (Windows / HyperOS / Fastboot)."
 else
   echo "     Dual-Boot tip: reboot normally for Android, or run 'fastboot boot $(basename "$UEFI_IMG")' for Windows 11."
 fi
