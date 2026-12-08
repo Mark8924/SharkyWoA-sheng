@@ -1,16 +1,22 @@
 /*
  * WinShengUefiFlash.c - Native ARM64 PE tool for WinPE on Xiaomi Pad 6S Pro (sheng).
  *
- * Safely updates the existing Sharky/WinSheng UEFI boot slot (boot_a or boot_b)
- * in-place on UFS LUN 4 without EVER overwriting stock HyperOS.
+ * Safely installs or updates either:
+ *   1. Single-Slot Multi-OS (BootShim.Dualboot.bin + SILICIUM_UEFI.fd) by patching
+ *      the active stock HyperOS or existing Dualboot boot_<slot> in-place on UFS LUN 4
+ *      while preserving the stock HyperOS kernel and 100% byte-for-byte readback verifying.
+ *   2. Legacy Dual-Slot UEFI-only (UEFI-sheng.img) in-place on the existing UEFI slot
+ *      without EVER overwriting stock HyperOS.
  *
  * Usage:
- *   WinShengUefiFlash.exe <path\to\UEFI-sheng.img> [--single] [--dry-run]
+ *   WinShengUefiFlash.exe <UEFI-sheng.img> [--single] [--dry-run]
+ *   WinShengUefiFlash.exe --dualboot <BootShim.Dualboot.bin> <SILICIUM_UEFI.fd> [--dry-run]
+ *   WinShengUefiFlash.exe --auto <UEFI-sheng.img> <BootShim.Dualboot.bin> <SILICIUM_UEFI.fd> [--single] [--dry-run]
  *
  * Exit codes:
- *   0 = UEFI slot updated and 100% readback-verified (or dry-run matched)
- *   2 = Neither boot_a nor boot_b currently contains UEFI in dual-boot mode (safely skipped)
- *   1 = Error (bad args, corrupt UEFI image, UFS I/O or readback mismatch)
+ *   0 = Target slot patched/updated and 100% readback-verified (or dry-run succeeded)
+ *   2 = Safely skipped (e.g. neither slot holds UEFI/Dualboot in --auto dual-boot mode)
+ *   1 = Error (bad args, corrupt input, compressed kernel, UFS I/O or readback mismatch)
  */
 #include <stdint.h>
 #include "WinShengUefiCore.h"
@@ -101,7 +107,6 @@ static void print_hex64(uint64_t v) {
     print_str(out);
 }
 
-/* Simple wide command-line tokenizer (supports quoted paths, no shell32 dep). */
 static int next_arg(const WCHAR **p, WCHAR *out, int cap) {
     const WCHAR *s = *p;
     while (*s == L' ' || *s == L'\t') s++;
@@ -135,27 +140,23 @@ static int w_eq_ascii(const WCHAR *w, const char *a) {
     return (w[i] == 0) ? 1 : 0;
 }
 
-__declspec(align(4096)) static uint8_t g_gpt_buf[6 * WINSHENG_SECTOR_SIZE];
-__declspec(align(4096)) static uint8_t g_sec_a[WINSHENG_SECTOR_SIZE];
-__declspec(align(4096)) static uint8_t g_sec_b[WINSHENG_SECTOR_SIZE];
-
-static int read_sector_4k(HANDLE h, uint64_t lba, uint8_t *sec4k) {
-    LARGE_INTEGER off = (LARGE_INTEGER)(lba * (uint64_t)WINSHENG_SECTOR_SIZE);
-    DWORD got = 0;
-    if (!SetFilePointerEx(h, off, (void *)0, FILE_BEGIN)) return 0;
-    if (!ReadFile(h, sec4k, WINSHENG_SECTOR_SIZE, &got, (void *)0) || got != WINSHENG_SECTOR_SIZE) {
-        return 0;
-    }
-    return 1;
+static void w_copy(WCHAR *dst, const WCHAR *src, int cap) {
+    int i = 0;
+    while (src[i] && i + 1 < cap) { dst[i] = src[i]; i++; }
+    dst[i] = 0;
 }
 
-static int read_all_bytes(HANDLE h, uint64_t byte_offset, uint8_t *buf, uint32_t len) {
+__declspec(align(4096)) static uint8_t g_gpt_buf[6 * WINSHENG_SECTOR_SIZE];
+__declspec(align(4096)) static uint8_t g_hdr_a[2 * WINSHENG_SECTOR_SIZE];
+__declspec(align(4096)) static uint8_t g_hdr_b[2 * WINSHENG_SECTOR_SIZE];
+
+static int read_all_bytes(HANDLE h, uint64_t byte_offset, uint8_t *buf, uint64_t len) {
     LARGE_INTEGER off = (LARGE_INTEGER)byte_offset;
     if (!SetFilePointerEx(h, off, (void *)0, FILE_BEGIN)) return 0;
-    uint32_t done = 0;
+    uint64_t done = 0;
     while (done < len) {
-        uint32_t chunk = len - done;
-        if (chunk > 65536U) chunk = 65536U;
+        uint64_t rem = len - done;
+        DWORD chunk = (rem > (1024ULL * 1024ULL)) ? (1024U * 1024U) : (DWORD)rem;
         DWORD got = 0;
         if (!ReadFile(h, buf + done, chunk, &got, (void *)0) || got != chunk) return 0;
         done += got;
@@ -163,13 +164,13 @@ static int read_all_bytes(HANDLE h, uint64_t byte_offset, uint8_t *buf, uint32_t
     return 1;
 }
 
-static int write_all_bytes(HANDLE h, uint64_t byte_offset, const uint8_t *buf, uint32_t len) {
+static int write_all_bytes(HANDLE h, uint64_t byte_offset, const uint8_t *buf, uint64_t len) {
     LARGE_INTEGER off = (LARGE_INTEGER)byte_offset;
     if (!SetFilePointerEx(h, off, (void *)0, FILE_BEGIN)) return 0;
-    uint32_t done = 0;
+    uint64_t done = 0;
     while (done < len) {
-        uint32_t chunk = len - done;
-        if (chunk > 65536U) chunk = 65536U;
+        uint64_t rem = len - done;
+        DWORD chunk = (rem > (1024ULL * 1024ULL)) ? (1024U * 1024U) : (DWORD)rem;
         DWORD put = 0;
         if (!WriteFile(h, buf + done, chunk, &put, (void *)0) || put != chunk) return 0;
         done += put;
@@ -178,9 +179,50 @@ static int write_all_bytes(HANDLE h, uint64_t byte_offset, const uint8_t *buf, u
     return 1;
 }
 
-static void log_slot_info(const char *name, const WinShengBootSlotEntry *e, const uint8_t *sec, int is_uefi, int is_android) {
-    uint32_t ksz = ws_rd32(sec + 8);
-    uint32_t ver = ws_rd32(sec + 40);
+static uint8_t *load_file_alloc(const WCHAR *path, uint32_t min_sz, uint32_t max_sz, uint32_t *out_sz, uint32_t *out_aligned) {
+    HANDLE hf = CreateFileW(
+        path, GENERIC_READ, FILE_SHARE_READ,
+        (void *)0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, (void *)0);
+    if (hf == INVALID_HANDLE_VALUE) {
+        print_str("[ERROR] Cannot open input file, err=");
+        print_u64(GetLastError());
+        print_str("\r\n");
+        return (uint8_t *)0;
+    }
+    LARGE_INTEGER fsz = 0;
+    if (!GetFileSizeEx(hf, &fsz) || (uint64_t)fsz < (uint64_t)min_sz || (uint64_t)fsz > (uint64_t)max_sz) {
+        print_str("[ERROR] Invalid input file size: ");
+        print_u64((uint64_t)fsz);
+        print_str("\r\n");
+        CloseHandle(hf);
+        return (uint8_t *)0;
+    }
+    uint32_t sz = (uint32_t)fsz;
+    uint32_t aligned = (uint32_t)ws_align_up_u64((uint64_t)sz, WINSHENG_SECTOR_SIZE);
+    uint8_t *buf = (uint8_t *)VirtualAlloc((void *)0, aligned, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!buf) {
+        print_str("[ERROR] VirtualAlloc failed\r\n");
+        CloseHandle(hf);
+        return (uint8_t *)0;
+    }
+    DWORD got = 0;
+    if (!ReadFile(hf, buf, sz, &got, (void *)0) || got != sz) {
+        print_str("[ERROR] ReadFile failed, err=");
+        print_u64(GetLastError());
+        print_str("\r\n");
+        VirtualFree(buf, 0, MEM_RELEASE);
+        CloseHandle(hf);
+        return (uint8_t *)0;
+    }
+    CloseHandle(hf);
+    if (out_sz) *out_sz = sz;
+    if (out_aligned) *out_aligned = aligned;
+    return buf;
+}
+
+static void log_slot_info(const char *name, const WinShengBootSlotEntry *e, const uint8_t *hdr2p, int kind) {
+    uint32_t ksz = ws_rd32(hdr2p + 8);
+    uint32_t ver = ws_rd32(hdr2p + 40);
     print_str("[UEFI]   ");
     print_str(name);
     print_str(": lba=");
@@ -193,95 +235,100 @@ static void log_slot_info(const char *name, const WinShengBootSlotEntry *e, cons
     print_u64(ksz);
     print_str(" ver=");
     print_u64(ver);
-    if (is_uefi) print_str(" -> [UEFI]\r\n");
-    else if (is_android) print_str(" -> [HyperOS/Android]\r\n");
+    if (kind == WINSHENG_BOOT_DUALBOOT) print_str(" -> [SINGLE-SLOT DUALBOOT]\r\n");
+    else if (kind == WINSHENG_BOOT_UEFI) print_str(" -> [LEGACY UEFI]\r\n");
+    else if (kind == WINSHENG_BOOT_HYPEROS) print_str(" -> [HyperOS/Android]\r\n");
     else print_str(" -> [OTHER]\r\n");
+}
+
+static int flash_and_verify(HANDLE hd, const char *tname, uint64_t byte_off, const uint8_t *buf, uint64_t total_bytes) {
+    uint8_t *verify_buf = (uint8_t *)VirtualAlloc((void *)0, (SIZE_T)total_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!verify_buf) {
+        print_str("[ERROR] VirtualAlloc(verify_buf) failed\r\n");
+        return 0;
+    }
+    print_str("[UEFI] Flashing ");
+    print_str(tname);
+    print_str(" in-place (");
+    print_u64(total_bytes);
+    print_str(" bytes)...\r\n");
+    if (!write_all_bytes(hd, byte_off, buf, total_bytes)) {
+        print_str("[ERROR] Raw UFS write failed, err=");
+        print_u64(GetLastError());
+        print_str("\r\n");
+        VirtualFree(verify_buf, 0, MEM_RELEASE);
+        return 0;
+    }
+    if (!read_all_bytes(hd, byte_off, verify_buf, total_bytes)) {
+        print_str("[ERROR] Raw UFS readback failed, err=");
+        print_u64(GetLastError());
+        print_str("\r\n");
+        VirtualFree(verify_buf, 0, MEM_RELEASE);
+        return 0;
+    }
+    for (uint64_t i = 0; i < total_bytes; i++) {
+        if (verify_buf[i] != buf[i]) {
+            print_str("[ERROR] Readback mismatch at byte offset ");
+            print_u64(i);
+            print_str("!\r\n");
+            VirtualFree(verify_buf, 0, MEM_RELEASE);
+            return 0;
+        }
+    }
+    VirtualFree(verify_buf, 0, MEM_RELEASE);
+    return 1;
 }
 
 void mainCRTStartup(void) {
     g_stdout = GetStdHandle(STD_OUTPUT_HANDLE);
-    print_str("=== WinShengUefiFlash: Safe In-Place UEFI Boot Slot Updater ===\r\n");
+    print_str("=== WinShengUefiFlash: Single-Slot Dualboot & Safe UEFI Boot Updater ===\r\n");
 
     const WCHAR *cmd = GetCommandLineW();
     WCHAR tok[512];
-    WCHAR img_path[512];
-    img_path[0] = 0;
+    WCHAR uefi_img_path[512];
+    WCHAR shim_path[512];
+    WCHAR fd_path[512];
+    uefi_img_path[0] = 0;
+    shim_path[0] = 0;
+    fd_path[0] = 0;
+
+    int req_dualboot = 0;
+    int req_auto = 0;
     int single_boot = 0;
     int dry_run = 0;
 
     /* Skip argv[0] */
     next_arg(&cmd, tok, 512);
     while (next_arg(&cmd, tok, 512)) {
-        if (w_eq_ascii(tok, "--single")) {
+        if (w_eq_ascii(tok, "--dualboot")) {
+            req_dualboot = 1;
+            if (next_arg(&cmd, tok, 512)) w_copy(shim_path, tok, 512);
+            if (next_arg(&cmd, tok, 512)) w_copy(fd_path, tok, 512);
+        } else if (w_eq_ascii(tok, "--auto")) {
+            req_auto = 1;
+            if (next_arg(&cmd, tok, 512)) w_copy(uefi_img_path, tok, 512);
+            if (next_arg(&cmd, tok, 512)) w_copy(shim_path, tok, 512);
+            if (next_arg(&cmd, tok, 512)) w_copy(fd_path, tok, 512);
+        } else if (w_eq_ascii(tok, "--single")) {
             single_boot = 1;
         } else if (w_eq_ascii(tok, "--dry-run")) {
             dry_run = 1;
-        } else if (img_path[0] == 0) {
-            int i = 0;
-            while (tok[i] && i < 511) { img_path[i] = tok[i]; i++; }
-            img_path[i] = 0;
+        } else if (uefi_img_path[0] == 0) {
+            w_copy(uefi_img_path, tok, 512);
         }
     }
 
-    if (img_path[0] == 0) {
-        print_str("[ERROR] Usage: WinShengUefiFlash.exe <UEFI-sheng.img> [--single] [--dry-run]\r\n");
+    if ((req_dualboot && (shim_path[0] == 0 || fd_path[0] == 0)) ||
+        (req_auto && (uefi_img_path[0] == 0 || shim_path[0] == 0 || fd_path[0] == 0)) ||
+        (!req_dualboot && !req_auto && uefi_img_path[0] == 0)) {
+        print_str("[ERROR] Usage:\r\n");
+        print_str("  WinShengUefiFlash.exe <UEFI-sheng.img> [--single] [--dry-run]\r\n");
+        print_str("  WinShengUefiFlash.exe --dualboot <BootShim.Dualboot.bin> <SILICIUM_UEFI.fd> [--dry-run]\r\n");
+        print_str("  WinShengUefiFlash.exe --auto <UEFI-sheng.img> <BootShim.Dualboot.bin> <SILICIUM_UEFI.fd> [--single] [--dry-run]\r\n");
         ExitProcess(1U);
     }
 
-    /* 1. Read & validate new UEFI image */
-    HANDLE hf = CreateFileW(
-        img_path, GENERIC_READ, FILE_SHARE_READ,
-        (void *)0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, (void *)0);
-    if (hf == INVALID_HANDLE_VALUE) {
-        print_str("[ERROR] Cannot open UEFI image file, err=");
-        print_u64(GetLastError());
-        print_str("\r\n");
-        ExitProcess(1U);
-    }
-
-    LARGE_INTEGER fsz = 0;
-    if (!GetFileSizeEx(hf, &fsz) || fsz < WINSHENG_SECTOR_SIZE || (uint64_t)fsz > WINSHENG_UEFI_MAX_IMAGE_SIZE) {
-        print_str("[ERROR] Invalid UEFI image file size: ");
-        print_u64((uint64_t)fsz);
-        print_str("\r\n");
-        CloseHandle(hf);
-        ExitProcess(1U);
-    }
-
-    uint32_t img_size = (uint32_t)fsz;
-    uint32_t aligned_size = (img_size + (WINSHENG_SECTOR_SIZE - 1U)) & ~(WINSHENG_SECTOR_SIZE - 1U);
-    uint8_t *img_buf = (uint8_t *)VirtualAlloc((void *)0, aligned_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    uint8_t *verify_buf = (uint8_t *)VirtualAlloc((void *)0, aligned_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!img_buf || !verify_buf) {
-        print_str("[ERROR] VirtualAlloc failed\r\n");
-        CloseHandle(hf);
-        ExitProcess(1U);
-    }
-
-    DWORD fgot = 0;
-    if (!ReadFile(hf, img_buf, img_size, &fgot, (void *)0) || fgot != img_size) {
-        print_str("[ERROR] Failed reading UEFI image file, err=");
-        print_u64(GetLastError());
-        print_str("\r\n");
-        CloseHandle(hf);
-        ExitProcess(1U);
-    }
-    CloseHandle(hf);
-
-    uint32_t new_ksz = 0;
-    if (!winsheng_validate_uefi_image(img_buf, img_size, 0, &new_ksz)) {
-        print_str("[ERROR] Candidate file is NOT a valid Sharky/WinSheng UEFI boot v4 image! Refusing to flash.\r\n");
-        ExitProcess(1U);
-    }
-    print_str("[OK] Validated new UEFI image: size=");
-    print_u64(img_size);
-    print_str(" aligned=");
-    print_u64(aligned_size);
-    print_str(" ksz=");
-    print_u64(new_ksz);
-    print_str("\r\n");
-
-    /* 2. Locate UFS LUN containing boot_a & boot_b (LUN 4 on SM8550) */
+    /* 1. Locate UFS LUN containing boot_a & boot_b (LUN 4 on SM8550) */
     HANDLE hd = INVALID_HANDLE_VALUE;
     WinShengGptBootSlots slots;
     uint32_t found_disk = 99U;
@@ -323,9 +370,9 @@ void mainCRTStartup(void) {
     print_u64(slots.gpt_pelba_used);
     print_str(")\r\n");
 
-    /* 3. Inspect boot_a and boot_b sector 0 headers */
-    if (!read_sector_4k(hd, slots.slot_a.first_lba, g_sec_a) ||
-        !read_sector_4k(hd, slots.slot_b.first_lba, g_sec_b)) {
+    /* 2. Inspect Page 0 + Page 1 of boot_a and boot_b */
+    if (!read_all_bytes(hd, slots.slot_a.first_lba * (uint64_t)WINSHENG_SECTOR_SIZE, g_hdr_a, sizeof(g_hdr_a)) ||
+        !read_all_bytes(hd, slots.slot_b.first_lba * (uint64_t)WINSHENG_SECTOR_SIZE, g_hdr_b, sizeof(g_hdr_b))) {
         print_str("[ERROR] Failed reading boot_a/boot_b headers, err=");
         print_u64(GetLastError());
         print_str("\r\n");
@@ -333,88 +380,151 @@ void mainCRTStartup(void) {
         ExitProcess(1U);
     }
 
-    int a_uefi = winsheng_is_uefi_boot_hdr(g_sec_a, (void *)0, (void *)0);
-    int b_uefi = winsheng_is_uefi_boot_hdr(g_sec_b, (void *)0, (void *)0);
-    int a_and  = winsheng_is_android_boot_hdr(g_sec_a, (void *)0);
-    int b_and  = winsheng_is_android_boot_hdr(g_sec_b, (void *)0);
-    log_slot_info("boot_a", &slots.slot_a, g_sec_a, a_uefi, a_and);
-    log_slot_info("boot_b", &slots.slot_b, g_sec_b, b_uefi, b_and);
+    int kind_a = winsheng_classify_boot_slot(g_hdr_a, g_hdr_a + WINSHENG_SECTOR_SIZE, (void *)0, (void *)0);
+    int kind_b = winsheng_classify_boot_slot(g_hdr_b, g_hdr_b + WINSHENG_SECTOR_SIZE, (void *)0, (void *)0);
+    log_slot_info("boot_a", &slots.slot_a, g_hdr_a, kind_a);
+    log_slot_info("boot_b", &slots.slot_b, g_hdr_b, kind_b);
 
-    int target = winsheng_choose_uefi_target_slot(
-        a_uefi, b_uefi, slots.slot_a.attrs, slots.slot_b.attrs, single_boot);
-    if (target == WINSHENG_SLOT_NONE) {
-        print_str("[INFO] Neither boot_a nor boot_b currently contains UEFI (HyperOS preserved on both slots). Skipping in-place UEFI flash.\r\n");
+    WinShengUpdatePlan plan = winsheng_plan_update(
+        kind_a, kind_b, slots.slot_a.attrs, slots.slot_b.attrs,
+        req_dualboot, req_auto, single_boot);
+
+    if (plan.action == WINSHENG_ACTION_SKIP || plan.target_slot == WINSHENG_SLOT_NONE) {
+        print_str("[INFO] No eligible boot slot to modify safely (HyperOS preserved). Skipping.\r\n");
         CloseHandle(hd);
         ExitProcess(2U);
     }
 
-    const WinShengBootSlotEntry *te = (target == WINSHENG_SLOT_A) ? &slots.slot_a : &slots.slot_b;
-    const char *tname = (target == WINSHENG_SLOT_A) ? "boot_a" : "boot_b";
+    const WinShengBootSlotEntry *te = (plan.target_slot == WINSHENG_SLOT_A) ? &slots.slot_a : &slots.slot_b;
+    const uint8_t *thdr = (plan.target_slot == WINSHENG_SLOT_A) ? g_hdr_a : g_hdr_b;
+    const char *tname = (plan.target_slot == WINSHENG_SLOT_A) ? "boot_a" : "boot_b";
     uint64_t part_bytes = (te->last_lba - te->first_lba + 1ULL) * (uint64_t)WINSHENG_SECTOR_SIZE;
-    if (!winsheng_validate_uefi_image(img_buf, aligned_size, part_bytes, (void *)0)) {
-        print_str("[ERROR] UEFI image exceeds target partition size!\r\n");
+    uint64_t byte_off = te->first_lba * (uint64_t)WINSHENG_SECTOR_SIZE;
+
+    if (plan.action == WINSHENG_ACTION_DUALBOOT) {
+        uint32_t shim_sz = 0, fd_sz = 0;
+        uint8_t *shim_buf = load_file_alloc(shim_path, WINSHENG_DUALBOOT_MIN_SHIM_SIZE, WINSHENG_DUALBOOT_MAX_SHIM_SIZE, &shim_sz, (void *)0);
+        uint8_t *fd_buf = load_file_alloc(fd_path, WINSHENG_DUALBOOT_MIN_FD_SIZE, WINSHENG_DUALBOOT_MAX_FD_SIZE, &fd_sz, (void *)0);
+        if (!shim_buf || !fd_buf) {
+            CloseHandle(hd);
+            ExitProcess(1U);
+        }
+        uint64_t fd_base = 0, fd_cap = 0;
+        if (!winsheng_validate_dualboot_shim(shim_buf, shim_sz, &fd_base, &fd_cap)) {
+            print_str("[ERROR] Invalid BootShim.Dualboot.bin!\r\n");
+            CloseHandle(hd);
+            ExitProcess(1U);
+        }
+
+        uint32_t cur_ksz = ws_rd32(thdr + 8U);
+        uint64_t cur_read_bytes = WINSHENG_SECTOR_SIZE + ws_align_up_u64((uint64_t)cur_ksz, WINSHENG_SECTOR_SIZE);
+        uint64_t work_cap = cur_read_bytes + ws_align_up_u64((uint64_t)fd_sz, WINSHENG_SECTOR_SIZE) + 2ULL * WINSHENG_SECTOR_SIZE;
+        if (work_cap > WINSHENG_DUALBOOT_MAX_BOOT_SIZE || cur_read_bytes > part_bytes) {
+            print_str("[ERROR] Existing boot image size exceeds safe dualboot patching limits!\r\n");
+            CloseHandle(hd);
+            ExitProcess(1U);
+        }
+        uint8_t *work_buf = (uint8_t *)VirtualAlloc((void *)0, (SIZE_T)work_cap, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!work_buf) {
+            print_str("[ERROR] VirtualAlloc(work_buf) failed\r\n");
+            CloseHandle(hd);
+            ExitProcess(1U);
+        }
+        print_str("[UEFI] Reading existing ");
+        print_str(tname);
+        print_str(" (");
+        print_u64(cur_read_bytes);
+        print_str(" bytes) for single-slot Dualboot patching...\r\n");
+        if (!read_all_bytes(hd, byte_off, work_buf, cur_read_bytes)) {
+            print_str("[ERROR] Failed reading existing boot partition, err=");
+            print_u64(GetLastError());
+            print_str("\r\n");
+            CloseHandle(hd);
+            ExitProcess(1U);
+        }
+
+        uint64_t out_total = 0;
+        uint32_t out_ksz = 0;
+        int was_update = 0;
+        int prc = winsheng_patch_dualboot_inplace(
+            work_buf, work_cap, cur_read_bytes, part_bytes,
+            shim_buf, shim_sz, fd_buf, fd_sz,
+            &out_total, &out_ksz, &was_update);
+        if (prc != WINSHENG_PATCH_OK) {
+            print_str("[ERROR] Dualboot in-place patching failed with code=");
+            print_u64((uint64_t)prc);
+            print_str("\r\n");
+            CloseHandle(hd);
+            ExitProcess(1U);
+        }
+
+        if (dry_run) {
+            print_str("[DRY-RUN] Verified single-slot Dualboot patch for ");
+            print_str(tname);
+            print_str(was_update ? " (lossless update)" : " (fresh stock HyperOS patch)");
+            print_str(": out_bytes=");
+            print_u64(out_total);
+            print_str(" new_ksz=");
+            print_u64(out_ksz);
+            print_str("\r\n");
+            CloseHandle(hd);
+            ExitProcess(0U);
+        }
+
+        if (!flash_and_verify(hd, tname, byte_off, work_buf, out_total)) {
+            CloseHandle(hd);
+            ExitProcess(1U);
+        }
+        print_str("[OK] Single-slot Multi-OS Dualboot ");
+        print_str(was_update ? "UPDATED" : "INSTALLED");
+        print_str(" on ");
+        print_str(tname);
+        print_str(" (");
+        print_u64(out_total);
+        print_str(" bytes, ksz=");
+        print_u64(out_ksz);
+        print_str(", stock HyperOS kernel preserved, readback VERIFIED 100%)!\r\n");
+        CloseHandle(hd);
+        VirtualFree(work_buf, 0, MEM_RELEASE);
+        VirtualFree(shim_buf, 0, MEM_RELEASE);
+        VirtualFree(fd_buf, 0, MEM_RELEASE);
+        ExitProcess(0U);
+    }
+
+    /* Legacy raw standalone UEFI update */
+    uint32_t img_sz = 0, aligned_sz = 0;
+    uint8_t *img_buf = load_file_alloc(uefi_img_path, WINSHENG_SECTOR_SIZE, WINSHENG_UEFI_MAX_IMAGE_SIZE, &img_sz, &aligned_sz);
+    if (!img_buf) {
         CloseHandle(hd);
         ExitProcess(1U);
     }
-
+    uint32_t new_ksz = 0;
+    if (!winsheng_validate_uefi_image(img_buf, aligned_sz, part_bytes, &new_ksz)) {
+        print_str("[ERROR] Candidate file is NOT a valid Sharky/WinSheng UEFI boot v4 image!\r\n");
+        CloseHandle(hd);
+        ExitProcess(1U);
+    }
     if (dry_run) {
-        print_str("[DRY-RUN] Would update ");
+        print_str("[DRY-RUN] Would update legacy UEFI on ");
         print_str(tname);
         print_str(" in-place (");
-        print_u64(aligned_size);
+        print_u64(aligned_sz);
         print_str(" bytes, HyperOS slot untouched).\r\n");
         CloseHandle(hd);
         ExitProcess(0U);
     }
-
-    /* 4. Flash target UEFI slot in-place & readback verify 100% byte-for-byte */
-    uint64_t byte_off = te->first_lba * (uint64_t)WINSHENG_SECTOR_SIZE;
-    print_str("[UEFI] Flashing new UEFI to ");
-    print_str(tname);
-    print_str(" in-place (");
-    print_u64(aligned_size);
-    print_str(" bytes)...\r\n");
-
-    if (!write_all_bytes(hd, byte_off, img_buf, aligned_size)) {
-        print_str("[ERROR] Raw UFS write to ");
-        print_str(tname);
-        print_str(" failed, err=");
-        print_u64(GetLastError());
-        print_str("\r\n");
+    if (!flash_and_verify(hd, tname, byte_off, img_buf, aligned_sz)) {
         CloseHandle(hd);
         ExitProcess(1U);
     }
-
-    if (!read_all_bytes(hd, byte_off, verify_buf, aligned_size)) {
-        print_str("[ERROR] Readback of ");
-        print_str(tname);
-        print_str(" failed, err=");
-        print_u64(GetLastError());
-        print_str("\r\n");
-        CloseHandle(hd);
-        ExitProcess(1U);
-    }
-
-    for (uint32_t i = 0; i < aligned_size; i++) {
-        if (verify_buf[i] != img_buf[i]) {
-            print_str("[ERROR] Readback mismatch at byte offset ");
-            print_u64(i);
-            print_str("!\r\n");
-            CloseHandle(hd);
-            ExitProcess(1U);
-        }
-    }
-
-    print_str("[OK] Updated ");
+    print_str("[OK] Updated legacy UEFI on ");
     print_str(tname);
     print_str(" in-place (");
-    print_u64(aligned_size);
+    print_u64(aligned_sz);
     print_str(" bytes, ksz=");
     print_u64(new_ksz);
     print_str(", readback VERIFIED 100%)!\r\n");
-
     CloseHandle(hd);
     VirtualFree(img_buf, 0, MEM_RELEASE);
-    VirtualFree(verify_buf, 0, MEM_RELEASE);
     ExitProcess(0U);
 }
