@@ -31,9 +31,10 @@
 #define WINSHENG_BOOT_HYPEROS  2
 #define WINSHENG_BOOT_DUALBOOT 3
 
-#define WINSHENG_ACTION_SKIP     0
-#define WINSHENG_ACTION_UEFI_RAW 1
-#define WINSHENG_ACTION_DUALBOOT 2
+#define WINSHENG_ACTION_SKIP             0
+#define WINSHENG_ACTION_UEFI_RAW         1
+#define WINSHENG_ACTION_DUALBOOT         2
+#define WINSHENG_ACTION_MIGRATE_DUALBOOT 3 /* Legacy 2-slot -> Single-slot: patch inactive HyperOS slot + bridge active UEFI slot */
 
 #define WINSHENG_PATCH_OK                 0
 #define WINSHENG_PATCH_ERR_ARGS           1
@@ -555,7 +556,10 @@ static inline int winsheng_choose_uefi_target_slot(
  *   req_dualboot == 1 (--dualboot):
  *     - If either slot is already DUALBOOT -> update that DUALBOOT slot in-place (active if both).
  *     - Else if active slot is HYPEROS     -> patch active slot in-place (fresh single-slot install!).
- *     - Else if inactive slot is HYPEROS   -> refuse unless active is HyperOS (avoids vendor_boot mismatch).
+ *     - Else if active slot is legacy UEFI & inactive slot is HYPEROS
+ *                                          -> MIGRATE_DUALBOOT: patch inactive HyperOS slot (preserving its
+ *                                             matching vendor_boot/init_boot/system slot!) and update active
+ *                                             legacy UEFI slot with bridge UEFI-sheng.img so next boot auto-switches!
  *   req_auto == 1 (--auto, default for update-drivers):
  *     - If either slot is DUALBOOT         -> update DUALBOOT slot in-place!
  *     - Else if either slot is legacy UEFI -> update legacy UEFI slot in-place with raw UEFI img!
@@ -573,6 +577,7 @@ static inline WinShengUpdatePlan winsheng_plan_update(
 ) {
     WinShengUpdatePlan p = { WINSHENG_ACTION_SKIP, WINSHENG_SLOT_NONE };
     int active = ws_pick_active_slot(a_attrs, b_attrs);
+    int inactive = (active == WINSHENG_SLOT_A) ? WINSHENG_SLOT_B : WINSHENG_SLOT_A;
 
     if (req_dualboot) {
         if (kind_a == WINSHENG_BOOT_DUALBOOT && kind_b != WINSHENG_BOOT_DUALBOOT) {
@@ -584,9 +589,13 @@ static inline WinShengUpdatePlan winsheng_plan_update(
         if (kind_a == WINSHENG_BOOT_DUALBOOT && kind_b == WINSHENG_BOOT_DUALBOOT) {
             p.action = WINSHENG_ACTION_DUALBOOT; p.target_slot = active; return p;
         }
-        int act_kind = (active == WINSHENG_SLOT_A) ? kind_a : kind_b;
+        int act_kind   = (active == WINSHENG_SLOT_A) ? kind_a : kind_b;
+        int inact_kind = (active == WINSHENG_SLOT_A) ? kind_b : kind_a;
         if (act_kind == WINSHENG_BOOT_HYPEROS) {
             p.action = WINSHENG_ACTION_DUALBOOT; p.target_slot = active; return p;
+        }
+        if (act_kind == WINSHENG_BOOT_UEFI && inact_kind == WINSHENG_BOOT_HYPEROS) {
+            p.action = WINSHENG_ACTION_MIGRATE_DUALBOOT; p.target_slot = inactive; return p;
         }
         return p;
     }

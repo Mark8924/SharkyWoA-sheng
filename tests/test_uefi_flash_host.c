@@ -293,8 +293,13 @@ static void test_dualboot_patching_and_planning(void) {
     /* --dualboot on existing Dualboot slot B -> updates B */
     p = winsheng_plan_update(WINSHENG_BOOT_HYPEROS, WINSHENG_BOOT_DUALBOOT, a_act, b_in, 1, 0, 0);
     assert(p.action == WINSHENG_ACTION_DUALBOOT && p.target_slot == WINSHENG_SLOT_B);
-    /* --dualboot when active slot is legacy UEFI-only -> safely SKIPS (avoids vendor_boot mismatch) */
+    /* --dualboot when active slot is legacy UEFI-only & inactive is stock HyperOS -> MIGRATE_DUALBOOT on inactive! */
     p = winsheng_plan_update(WINSHENG_BOOT_UEFI, WINSHENG_BOOT_HYPEROS, a_act, b_in, 1, 0, 0);
+    assert(p.action == WINSHENG_ACTION_MIGRATE_DUALBOOT && p.target_slot == WINSHENG_SLOT_B);
+    p = winsheng_plan_update(WINSHENG_BOOT_HYPEROS, WINSHENG_BOOT_UEFI, a_in, b_act, 1, 0, 0);
+    assert(p.action == WINSHENG_ACTION_MIGRATE_DUALBOOT && p.target_slot == WINSHENG_SLOT_A);
+    /* --dualboot when neither slot holds HyperOS/Dualboot -> safely SKIPS */
+    p = winsheng_plan_update(WINSHENG_BOOT_UEFI, WINSHENG_BOOT_UEFI, a_act, b_in, 1, 0, 0);
     assert(p.action == WINSHENG_ACTION_SKIP);
 
     /* --auto on single-slot Dualboot -> updates Dualboot in-place */

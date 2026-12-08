@@ -331,7 +331,7 @@ if [[ "$NON_INTERACTIVE" == "0" ]]; then
     if [[ "$ACTION" == "update-drivers" ]]; then
       echo "Select UEFI update method / 请选择 UEFI 更新方式:"
       echo "  1) 自动原地更新单槽位多系统 / 已有 UEFI / Auto in-place update (默认推荐：WinPE 自动识别单槽位 Dualboot 或旧版双槽位 UEFI 并原地更新，绝不覆盖原厂 HyperOS)"
-      echo "  2) 安装或升级为单槽位多系统 Sharky Boot Menu / Install Single-slot Multi-OS Dualboot (推荐：原地修补当前 HyperOS 槽位，不占第二槽位，开机与重启均直出 Sharky Boot Menu)"
+      echo "  2) 安装或从旧双槽位迁移为单槽位多系统 Sharky Boot Menu / Install or migrate to Single-slot Dualboot (推荐：原地修补 HyperOS 槽位，旧双槽位自动切回并合并为单槽)"
       echo "  3) 仅临时启动，不修改任何 boot 分区 / Temporary fastboot boot only"
       echo "  4) 旧版双槽位刷入非活跃槽位并切换 / Legacy 2-slot flash inactive boot slot & set active"
       read -rp "Enter choice [1/2/3/4] (default 1): " flash_uefi_choice
@@ -512,7 +512,7 @@ if [[ "$FLASH_UEFI" == "auto" ]]; then
     GEN_ARGS+=(--dualboot-shim "$DUALBOOT_SHIM" --uefi-fd "$UEFI_FD")
   fi
 elif [[ "$FLASH_UEFI" == "dualboot" ]]; then
-  GEN_ARGS+=(--dualboot-shim "$DUALBOOT_SHIM" --uefi-fd "$UEFI_FD")
+  GEN_ARGS+=(--uefi-img "$UEFI_IMG" --dualboot-shim "$DUALBOOT_SHIM" --uefi-fd "$UEFI_FD")
 fi
 if [[ "$SKIP_FLASH" == "0" ]]; then
   GEN_ARGS+=(--build-stage-img "$STAGE_IMG" --stage-mb 0)

@@ -317,7 +317,11 @@ xcopy /E /I /H /Y "%ESP%\\EFI" "W:\\WinSheng\\esp_backup\\EFI" >> "%LOG%" 2>&1
 
 if exist "%SRC%\\WinSheng\\BootShim.Dualboot.bin" if exist "%SRC%\\WinSheng\\UEFI-update.fd" if exist X:\\Windows\\System32\\WinShengUefiFlash.exe (
     echo [5b/6] Installing Single-Slot Multi-OS Sharky Boot Menu in-place (preserving stock HyperOS kernel)...
-    X:\\Windows\\System32\\WinShengUefiFlash.exe --dualboot "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd" >> "%LOG%" 2>&1
+    if exist "%SRC%\\WinSheng\\UEFI-update.img" (
+        X:\\Windows\\System32\\WinShengUefiFlash.exe --dualboot "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd" --uefi-bridge "%SRC%\\WinSheng\\UEFI-update.img" >> "%LOG%" 2>&1
+    ) else (
+        X:\\Windows\\System32\\WinShengUefiFlash.exe --dualboot "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd" >> "%LOG%" 2>&1
+    )
 )
 if exist "%SRC%\\WinSheng\\tools\\WinShengGptFix.exe" (
     copy /Y "%SRC%\\WinSheng\\tools\\WinShengGptFix.exe" "W:\\Windows\\System32\\WinShengGptFix.exe" >> "%LOG%" 2>&1
@@ -380,7 +384,11 @@ def generate_pe_update_drivers_cmd(
     if flash_uefi == "dualboot":
         uefi_step_cmd = (
             'if exist "%SRC%\\WinSheng\\BootShim.Dualboot.bin" if exist "%SRC%\\WinSheng\\UEFI-update.fd" if exist X:\\Windows\\System32\\WinShengUefiFlash.exe (\n'
-            '    X:\\Windows\\System32\\WinShengUefiFlash.exe --dualboot "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd" >> "%LOG%" 2>&1\n'
+            '    if exist "%SRC%\\WinSheng\\UEFI-update.img" (\n'
+            '        X:\\Windows\\System32\\WinShengUefiFlash.exe --dualboot "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd" --uefi-bridge "%SRC%\\WinSheng\\UEFI-update.img" >> "%LOG%" 2>&1\n'
+            '    ) else (\n'
+            '        X:\\Windows\\System32\\WinShengUefiFlash.exe --dualboot "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd" >> "%LOG%" 2>&1\n'
+            '    )\n'
             ')'
         )
     else:

@@ -426,7 +426,7 @@ if not defined FLASH_UEFI (
     if "%ACTION%"=="update-drivers" (
         echo Select UEFI update method:
         echo   1^) Auto in-place update ^(default: WinPE auto-detects Single-Slot Dualboot or legacy UEFI and updates in-place, NEVER overwrites HyperOS^)
-        echo   2^) Install/upgrade Single-Slot Multi-OS Sharky Boot Menu ^(patches active HyperOS boot slot in-place; zero slot switch^)
+        echo   2^) Install or migrate from legacy 2-slot to Single-Slot Multi-OS Sharky Boot Menu ^(patches HyperOS slot in-place; auto-switches from legacy 2-slot^)
         echo   3^) Temporary fastboot boot only ^(do not modify any boot partition^)
         echo   4^) Legacy 2-slot flash inactive boot slot ^& set active
         set "FLASH_UEFI_CHOICE="
@@ -650,15 +650,20 @@ REM --- Step 2/5: Generate WinPE scripts, optional unattend.xml, and driver/firm
 echo [2/5] Generating WinPE scripts and driver/firmware bundle ^(action=%ACTION%^)...
 set "GEN_NONINT_ARG="
 if "%NON_INTERACTIVE%"=="1" if "%HAS_PAYLOAD_NONINT%"=="1" set "GEN_NONINT_ARG=--non-interactive"
-set "GEN_DUALBOOT_ARGS="
-if "%FLASH_UEFI%"=="dualboot" if exist "%DUALBOOT_SHIM%" if exist "%UEFI_FD%" set "GEN_DUALBOOT_ARGS=--flash-uefi dualboot --dualboot-shim "%DUALBOOT_SHIM%" --uefi-fd "%UEFI_FD%""
-if "%FLASH_UEFI%"=="auto" (
-    if exist "%UEFI_IMG%" if exist "%DUALBOOT_SHIM%" if exist "%UEFI_FD%" (
-        set "GEN_DUALBOOT_ARGS=--flash-uefi auto --uefi-img "%UEFI_IMG%" --dualboot-shim "%DUALBOOT_SHIM%" --uefi-fd "%UEFI_FD%""
-    ) else if exist "%UEFI_IMG%" (
-        set "GEN_DUALBOOT_ARGS=--flash-uefi auto --uefi-img "%UEFI_IMG%""
-    )
-)
+set "GEN_DUALBOOT_ARGS=--flash-uefi %FLASH_UEFI%"
+if "%FLASH_UEFI%"=="dualboot" goto :set_gen_dualboot
+if "%FLASH_UEFI%"=="auto" goto :set_gen_auto
+goto :run_gen_payload
+:set_gen_dualboot
+if not exist "%DUALBOOT_SHIM%" goto :run_gen_payload
+if not exist "%UEFI_FD%" goto :run_gen_payload
+if exist "%UEFI_IMG%" set "GEN_DUALBOOT_ARGS=--flash-uefi dualboot --uefi-img "%UEFI_IMG%" --dualboot-shim "%DUALBOOT_SHIM%" --uefi-fd "%UEFI_FD%""
+if not exist "%UEFI_IMG%" set "GEN_DUALBOOT_ARGS=--flash-uefi dualboot --dualboot-shim "%DUALBOOT_SHIM%" --uefi-fd "%UEFI_FD%""
+goto :run_gen_payload
+:set_gen_auto
+if exist "%UEFI_IMG%" set "GEN_DUALBOOT_ARGS=--flash-uefi auto --uefi-img "%UEFI_IMG%""
+if exist "%UEFI_IMG%" if exist "%DUALBOOT_SHIM%" if exist "%UEFI_FD%" set "GEN_DUALBOOT_ARGS=--flash-uefi auto --uefi-img "%UEFI_IMG%" --dualboot-shim "%DUALBOOT_SHIM%" --uefi-fd "%UEFI_FD%""
+:run_gen_payload
 if "%HAS_PAYLOAD_ACTION%"=="1" (
     "%PYTHON_EXE%" %PYTHON_ARG% "%INSTALLER_DIR%\generate_payload.py" --action "%ACTION%" --mode "%MODE%" --win-gb %WIN_GB% --esp-part %ESP_PART% --stage-part %STAGE_PART_NUM% --win-part %WIN_PART% --username "%WIN_USER%" --password "%WIN_PASS%" --index %EFFECTIVE_INDEX% %GEN_NONINT_ARG% %GEN_DUALBOOT_ARGS% --out "%PAYLOAD_DIR%" --skip-iso
 ) else (

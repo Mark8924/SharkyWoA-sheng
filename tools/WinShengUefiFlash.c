@@ -10,7 +10,7 @@
  *
  * Usage:
  *   WinShengUefiFlash.exe <UEFI-sheng.img> [--single] [--dry-run]
- *   WinShengUefiFlash.exe --dualboot <BootShim.Dualboot.bin> <SILICIUM_UEFI.fd> [--dry-run]
+ *   WinShengUefiFlash.exe --dualboot <BootShim.Dualboot.bin> <SILICIUM_UEFI.fd> [--uefi-bridge <UEFI-sheng.img>] [--dry-run]
  *   WinShengUefiFlash.exe --auto <UEFI-sheng.img> <BootShim.Dualboot.bin> <SILICIUM_UEFI.fd> [--single] [--dry-run]
  *
  * Exit codes:
@@ -309,6 +309,8 @@ void mainCRTStartup(void) {
             if (next_arg(&cmd, tok, 512)) w_copy(uefi_img_path, tok, 512);
             if (next_arg(&cmd, tok, 512)) w_copy(shim_path, tok, 512);
             if (next_arg(&cmd, tok, 512)) w_copy(fd_path, tok, 512);
+        } else if (w_eq_ascii(tok, "--uefi-bridge")) {
+            if (next_arg(&cmd, tok, 512)) w_copy(uefi_img_path, tok, 512);
         } else if (w_eq_ascii(tok, "--single")) {
             single_boot = 1;
         } else if (w_eq_ascii(tok, "--dry-run")) {
@@ -401,7 +403,13 @@ void mainCRTStartup(void) {
     uint64_t part_bytes = (te->last_lba - te->first_lba + 1ULL) * (uint64_t)WINSHENG_SECTOR_SIZE;
     uint64_t byte_off = te->first_lba * (uint64_t)WINSHENG_SECTOR_SIZE;
 
-    if (plan.action == WINSHENG_ACTION_DUALBOOT) {
+    if (plan.action == WINSHENG_ACTION_DUALBOOT || plan.action == WINSHENG_ACTION_MIGRATE_DUALBOOT) {
+        int is_migrate = (plan.action == WINSHENG_ACTION_MIGRATE_DUALBOOT);
+        if (is_migrate) {
+            print_str("[UEFI] Legacy 2-slot detected -> migrating stock HyperOS on ");
+            print_str(tname);
+            print_str(" into Single-Slot Multi-OS Dualboot!\r\n");
+        }
         uint32_t shim_sz = 0, fd_sz = 0;
         uint8_t *shim_buf = load_file_alloc(shim_path, WINSHENG_DUALBOOT_MIN_SHIM_SIZE, WINSHENG_DUALBOOT_MAX_SHIM_SIZE, &shim_sz, (void *)0);
         uint8_t *fd_buf = load_file_alloc(fd_path, WINSHENG_DUALBOOT_MIN_FD_SIZE, WINSHENG_DUALBOOT_MAX_FD_SIZE, &fd_sz, (void *)0);
@@ -476,7 +484,7 @@ void mainCRTStartup(void) {
             ExitProcess(1U);
         }
         print_str("[OK] Single-slot Multi-OS Dualboot ");
-        print_str(was_update ? "UPDATED" : "INSTALLED");
+        print_str(was_update ? "UPDATED" : (is_migrate ? "MIGRATED" : "INSTALLED"));
         print_str(" on ");
         print_str(tname);
         print_str(" (");
@@ -484,6 +492,29 @@ void mainCRTStartup(void) {
         print_str(" bytes, ksz=");
         print_u64(out_ksz);
         print_str(", stock HyperOS kernel preserved, readback VERIFIED 100%)!\r\n");
+
+        /* On legacy 2-slot migration, ALSO update the currently active legacy UEFI slot with our new
+         * bridge UEFI-sheng.img (if supplied) so the very next reboot auto-switches A/B active slot
+         * (GPT TypeGUID/Attr + UFS bBootLunEn) straight onto the newly-patched Dualboot slot! */
+        if (is_migrate && uefi_img_path[0] != 0) {
+            int bridge_slot = (plan.target_slot == WINSHENG_SLOT_A) ? WINSHENG_SLOT_B : WINSHENG_SLOT_A;
+            const WinShengBootSlotEntry *be = (bridge_slot == WINSHENG_SLOT_A) ? &slots.slot_a : &slots.slot_b;
+            const char *bname = (bridge_slot == WINSHENG_SLOT_A) ? "boot_a" : "boot_b";
+            uint64_t bpart_bytes = (be->last_lba - be->first_lba + 1ULL) * (uint64_t)WINSHENG_SECTOR_SIZE;
+            uint64_t bbyte_off = be->first_lba * (uint64_t)WINSHENG_SECTOR_SIZE;
+            uint32_t bimg_sz = 0, baligned_sz = 0, bnew_ksz = 0;
+            uint8_t *bimg_buf = load_file_alloc(uefi_img_path, WINSHENG_SECTOR_SIZE, WINSHENG_UEFI_MAX_IMAGE_SIZE, &bimg_sz, &baligned_sz);
+            if (bimg_buf && winsheng_validate_uefi_image(bimg_buf, baligned_sz, bpart_bytes, &bnew_ksz)) {
+                if (flash_and_verify(hd, bname, bbyte_off, bimg_buf, baligned_sz)) {
+                    print_str("[OK] Bridge UEFI flashed to active legacy slot ");
+                    print_str(bname);
+                    print_str(" -> next reboot will auto-switch active slot to ");
+                    print_str(tname);
+                    print_str("!\r\n");
+                }
+            }
+            if (bimg_buf) VirtualFree(bimg_buf, 0, MEM_RELEASE);
+        }
         CloseHandle(hd);
         VirtualFree(work_buf, 0, MEM_RELEASE);
         VirtualFree(shim_buf, 0, MEM_RELEASE);
