@@ -539,7 +539,7 @@ if [[ ! -f "$UEFI_IMG" ]]; then
 fi
 
 if [[ "$ACTION" == "install" && "$MODE" == "dual" && "$REPARTITION" == "yes" ]]; then
-  echo "[STEP 2/4] Updating LUN 0 Dual-Boot GPT via native Fastboot (0.25s, HyperOS 1/2/3 compatible)..."
+  echo "[STEP 2/4] Updating LUN 0 Dual-Boot GPT via native Fastboot (0.25s, HyperOS 1/2/3/4 compatible)..."
   echo "  Protected partitions 1..28 (xbl/abl/persist/modemst/super) will NEVER be touched."
   UDATA_SZ="$(fastboot -s "$SERIAL" getvar partition-size:userdata 2>&1 | awk -F: '/partition-size:userdata/{gsub(/^[ \t]+|[ \t\r]+$/, "", $3); print $3; exit}')"
   if [[ -z "$UDATA_SZ" ]]; then

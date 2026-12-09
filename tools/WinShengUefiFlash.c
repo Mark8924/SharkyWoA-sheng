@@ -222,7 +222,9 @@ static uint8_t *load_file_alloc(const WCHAR *path, uint32_t min_sz, uint32_t max
 
 static void log_slot_info(const char *name, const WinShengBootSlotEntry *e, const uint8_t *hdr2p, int kind) {
     uint32_t ksz = ws_rd32(hdr2p + 8);
+    uint32_t rsz = ws_rd32(hdr2p + 12);
     uint32_t ver = ws_rd32(hdr2p + 40);
+    int is_gz = (ksz >= 2U && hdr2p[WINSHENG_SECTOR_SIZE] == 0x1FU && hdr2p[WINSHENG_SECTOR_SIZE + 1] == 0x8BU);
     print_str("[UEFI]   ");
     print_str(name);
     print_str(": lba=");
@@ -233,6 +235,13 @@ static void log_slot_info(const char *name, const WinShengBootSlotEntry *e, cons
     print_hex64(e->attrs);
     print_str(" ksz=");
     print_u64(ksz);
+    if (rsz > 0U) {
+        print_str(" rsz=");
+        print_u64(rsz);
+    }
+    if (is_gz) {
+        print_str(" (gzip)");
+    }
     print_str(" ver=");
     print_u64(ver);
     if (kind == WINSHENG_BOOT_DUALBOOT) print_str(" -> [SINGLE-SLOT DUALBOOT]\r\n");
@@ -284,10 +293,10 @@ void mainCRTStartup(void) {
     print_str("=== WinShengUefiFlash: Single-Slot Dualboot & Safe UEFI Boot Updater ===\r\n");
 
     const WCHAR *cmd = GetCommandLineW();
-    WCHAR tok[512];
-    WCHAR uefi_img_path[512];
-    WCHAR shim_path[512];
-    WCHAR fd_path[512];
+    static WCHAR tok[512];
+    static WCHAR uefi_img_path[512];
+    static WCHAR shim_path[512];
+    static WCHAR fd_path[512];
     uefi_img_path[0] = 0;
     shim_path[0] = 0;
     fd_path[0] = 0;
@@ -425,9 +434,24 @@ void mainCRTStartup(void) {
         }
 
         uint32_t cur_ksz = ws_rd32(thdr + 8U);
-        uint64_t cur_read_bytes = WINSHENG_SECTOR_SIZE + ws_align_up_u64((uint64_t)cur_ksz, WINSHENG_SECTOR_SIZE);
+        uint32_t cur_rsz = ws_rd32(thdr + 12U);
+        uint64_t aln_cur_k = ws_align_up_u64((uint64_t)cur_ksz, WINSHENG_SECTOR_SIZE);
+        uint64_t aln_cur_r = ws_align_up_u64((uint64_t)cur_rsz, WINSHENG_SECTOR_SIZE);
+        uint64_t cur_read_bytes = WINSHENG_SECTOR_SIZE + aln_cur_k + aln_cur_r;
+        int is_gzip = (cur_ksz >= 2U &&
+                       thdr[WINSHENG_SECTOR_SIZE] == 0x1FU &&
+                       thdr[WINSHENG_SECTOR_SIZE + 1] == 0x8BU);
+        uint64_t max_part_cap = (part_bytes > 0ULL && part_bytes < WINSHENG_DUALBOOT_MAX_BOOT_SIZE)
+                              ? part_bytes : (uint64_t)WINSHENG_DUALBOOT_MAX_BOOT_SIZE;
         uint64_t work_cap = cur_read_bytes + ws_align_up_u64((uint64_t)fd_sz, WINSHENG_SECTOR_SIZE) + 2ULL * WINSHENG_SECTOR_SIZE;
-        if (work_cap > WINSHENG_DUALBOOT_MAX_BOOT_SIZE || cur_read_bytes > part_bytes) {
+        if (is_gzip) {
+            /* Reserve full partition capacity + compressed scratch tail so gzip decompression +
+             * ramdisk relocation never overlap in work_buf (final output still <= part_bytes). */
+            work_cap = max_part_cap + aln_cur_k;
+        } else if (cur_rsz > 0U && work_cap < max_part_cap) {
+            work_cap = max_part_cap;
+        }
+        if (cur_read_bytes > part_bytes || cur_read_bytes > WINSHENG_DUALBOOT_MAX_BOOT_SIZE) {
             print_str("[ERROR] Existing boot image size exceeds safe dualboot patching limits!\r\n");
             CloseHandle(hd);
             ExitProcess(1U);
@@ -506,7 +530,7 @@ void mainCRTStartup(void) {
             uint8_t *bimg_buf = load_file_alloc(uefi_img_path, WINSHENG_SECTOR_SIZE, WINSHENG_UEFI_MAX_IMAGE_SIZE, &bimg_sz, &baligned_sz);
             if (bimg_buf && winsheng_validate_uefi_image(bimg_buf, baligned_sz, bpart_bytes, &bnew_ksz)) {
                 if (flash_and_verify(hd, bname, bbyte_off, bimg_buf, baligned_sz)) {
-                    print_str("[OK] Bridge UEFI flashed to active legacy slot ");
+                    print_str("[OK] Bridge UEFI flashed to legacy slot ");
                     print_str(bname);
                     print_str(" -> next reboot will auto-switch active slot to ");
                     print_str(tname);

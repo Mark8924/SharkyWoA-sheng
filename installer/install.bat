@@ -738,7 +738,7 @@ call :verify_fastboot_device
 if errorlevel 1 goto :fail
 
 if "%ACTION%"=="install" if "%MODE%"=="dual" if /i "%REPARTITION%"=="yes" (
-    echo [5a/5] Updating LUN 0 Dual-Boot GPT via native Fastboot ^(HyperOS 1/2/3 compatible^)...
+    echo [5a/5] Updating LUN 0 Dual-Boot GPT via native Fastboot ^(HyperOS 1/2/3/4 compatible^)...
     echo        Protected partitions 1..28 ^(xbl/abl/persist/modemst/super^) will NEVER be touched.
     set "UDATA_SZ="
     for /f "tokens=3 delims=:" %%A in ('fastboot -s "%SERIAL%" getvar partition-size:userdata 2^>^&1 ^| findstr /i "partition-size:userdata"') do (
@@ -1705,9 +1705,6 @@ def cmd_inject_pe() -> int:
     wl_exe = os.environ.get("WS_WIMLIB_EXE", "")
 
     boot_wim = payload_dir / "sources" / "boot.wim"
-    action = os.environ.get("WS_ACTION", "install").strip().lower()
-    flash_uefi = os.environ.get("WS_FLASH_UEFI", "").strip().lower()
-    need_uefi_flash = (action == "update-drivers" or flash_uefi in ("dualboot", "auto"))
     pe_cmd = payload_dir / "WinShengPeInstall.cmd"
     peshl = payload_dir / "winpeshl.ini"
     gptfix = repo_root / "dist" / "tools" / "WinShengGptFix.exe"
@@ -1724,7 +1721,7 @@ def cmd_inject_pe() -> int:
         if gptfix.is_file():
             cmds += f'add "{gptfix}" /Windows/System32/WinShengGptFix.exe\n'
             injected.append("WinShengGptFix.exe")
-        if need_uefi_flash and uefiflash.is_file():
+        if uefiflash.is_file():
             cmds += f'add "{uefiflash}" /Windows/System32/WinShengUefiFlash.exe\n'
             injected.append("WinShengUefiFlash.exe")
         subprocess.run([wl_exe, "update", str(boot_wim), str(boot_idx), "--no-acls"], input=cmds, text=True, check=True)
@@ -1747,7 +1744,7 @@ def cmd_inject_pe() -> int:
         shutil.copy2(peshl, sys32 / "winpeshl.ini")
         if gptfix.is_file():
             shutil.copy2(gptfix, sys32 / "WinShengGptFix.exe")
-        if need_uefi_flash and uefiflash.is_file():
+        if uefiflash.is_file():
             shutil.copy2(uefiflash, sys32 / "WinShengUefiFlash.exe")
         subprocess.run(["dism", "/English", "/Unmount-Wim", f"/MountDir:{mnt_dir}", "/Commit"], check=True)
         committed = True

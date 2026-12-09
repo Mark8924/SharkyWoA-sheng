@@ -70,15 +70,22 @@ static void test_header_classification(void) {
     assert(ksz == 785062 && ver == 4);
     assert(winsheng_is_android_boot_hdr(sec, NULL) == 0);
 
-    /* Real HyperOS boot_b parameters (47.5 MiB kernel) */
+    /* Real HyperOS 3 boot_b parameters (47.5 MiB kernel, rsz=0) */
     make_boot_hdr(sec, 47577600, 0, 1584, 4);
     assert(winsheng_is_uefi_boot_hdr(sec, NULL, NULL) == 0);
     assert(winsheng_is_android_boot_hdr(sec, &ksz) == 1);
     assert(ksz == 47577600);
 
-    /* Ramdisk non-zero -> NOT UEFI */
+    /* Real HyperOS 4.0.2.0 (Android 17) boot parameters (21.7 MB gzip kernel + 61.2 MB ramdisk) */
+    make_boot_hdr(sec, 21738202, 61256358, 1584, 4);
+    assert(winsheng_is_uefi_boot_hdr(sec, NULL, NULL) == 0);
+    assert(winsheng_is_android_boot_hdr(sec, &ksz) == 1);
+    assert(ksz == 21738202);
+
+    /* Ramdisk non-zero -> NOT UEFI, IS Android even if gzipped kernel < 4 MiB */
     make_boot_hdr(sec, 785062, 4096, 1584, 4);
     assert(winsheng_is_uefi_boot_hdr(sec, NULL, NULL) == 0);
+    assert(winsheng_is_android_boot_hdr(sec, NULL) == 1);
 
     /* Corrupt magic -> neither */
     memset(sec, 0xFF, sizeof(sec));
@@ -256,8 +263,22 @@ static void test_dualboot_patching_and_planning(void) {
     assert(memcmp(k + raw_k - 16, "HYPEROS_TAIL_OK!", 16) == 0);
     assert(memcmp(k + aln_k, "FD_V2_MARKER", 12) == 0);
 
-    /* 2c. Compressed kernel rejection (gzip magic 1F 8B) */
-    k[0] = 0x1FU; k[1] = 0x8BU;
+    /* 2c. Unsupported/corrupt compressed kernel rejection (corrupt gzip, lz4, zstd) */
+    k[0] = 0x1FU; k[1] = 0x8BU; k[2] = 0x00U;
+    rc = winsheng_patch_dualboot_inplace(
+        work, cap, out_tot2, 192ULL * 1024 * 1024,
+        shim, sizeof(shim), fd2, fd_sz,
+        &out_tot2, &out_ksz2, &was_upd2);
+    assert(rc == WINSHENG_PATCH_ERR_COMPRESSED);
+
+    k[0] = 0x02U; k[1] = 0x21U; k[2] = 0x4CU; k[3] = 0x18U; /* LZ4 */
+    rc = winsheng_patch_dualboot_inplace(
+        work, cap, out_tot2, 192ULL * 1024 * 1024,
+        shim, sizeof(shim), fd2, fd_sz,
+        &out_tot2, &out_ksz2, &was_upd2);
+    assert(rc == WINSHENG_PATCH_ERR_COMPRESSED);
+
+    k[0] = 0x28U; k[1] = 0xB5U; k[2] = 0x2FU; k[3] = 0xFDU; /* Zstd */
     rc = winsheng_patch_dualboot_inplace(
         work, cap, out_tot2, 192ULL * 1024 * 1024,
         shim, sizeof(shim), fd2, fd_sz,
@@ -293,10 +314,23 @@ static void test_dualboot_patching_and_planning(void) {
     /* --dualboot on existing Dualboot slot B -> updates B */
     p = winsheng_plan_update(WINSHENG_BOOT_HYPEROS, WINSHENG_BOOT_DUALBOOT, a_act, b_in, 1, 0, 0);
     assert(p.action == WINSHENG_ACTION_DUALBOOT && p.target_slot == WINSHENG_SLOT_B);
-    /* --dualboot when active slot is legacy UEFI-only & inactive is stock HyperOS -> MIGRATE_DUALBOOT on inactive! */
+    /* --dualboot on legacy 2-slot (UEFI + HYPEROS): MUST MIGRATE_DUALBOOT regardless of active slot! */
     p = winsheng_plan_update(WINSHENG_BOOT_UEFI, WINSHENG_BOOT_HYPEROS, a_act, b_in, 1, 0, 0);
     assert(p.action == WINSHENG_ACTION_MIGRATE_DUALBOOT && p.target_slot == WINSHENG_SLOT_B);
+    p = winsheng_plan_update(WINSHENG_BOOT_UEFI, WINSHENG_BOOT_HYPEROS, a_in, b_act, 1, 0, 0);
+    assert(p.action == WINSHENG_ACTION_MIGRATE_DUALBOOT && p.target_slot == WINSHENG_SLOT_B);
     p = winsheng_plan_update(WINSHENG_BOOT_HYPEROS, WINSHENG_BOOT_UEFI, a_in, b_act, 1, 0, 0);
+    assert(p.action == WINSHENG_ACTION_MIGRATE_DUALBOOT && p.target_slot == WINSHENG_SLOT_A);
+    p = winsheng_plan_update(WINSHENG_BOOT_HYPEROS, WINSHENG_BOOT_UEFI, a_act, b_in, 1, 0, 0);
+    assert(p.action == WINSHENG_ACTION_MIGRATE_DUALBOOT && p.target_slot == WINSHENG_SLOT_A);
+    /* --dualboot when one slot is already DUALBOOT and other is still legacy UEFI -> STILL bridge legacy UEFI! */
+    p = winsheng_plan_update(WINSHENG_BOOT_UEFI, WINSHENG_BOOT_DUALBOOT, a_act, b_in, 1, 0, 0);
+    assert(p.action == WINSHENG_ACTION_MIGRATE_DUALBOOT && p.target_slot == WINSHENG_SLOT_B);
+    p = winsheng_plan_update(WINSHENG_BOOT_UEFI, WINSHENG_BOOT_DUALBOOT, a_in, b_act, 1, 0, 0);
+    assert(p.action == WINSHENG_ACTION_MIGRATE_DUALBOOT && p.target_slot == WINSHENG_SLOT_B);
+    p = winsheng_plan_update(WINSHENG_BOOT_DUALBOOT, WINSHENG_BOOT_UEFI, a_act, b_in, 1, 0, 0);
+    assert(p.action == WINSHENG_ACTION_MIGRATE_DUALBOOT && p.target_slot == WINSHENG_SLOT_A);
+    p = winsheng_plan_update(WINSHENG_BOOT_DUALBOOT, WINSHENG_BOOT_UEFI, a_in, b_act, 1, 0, 0);
     assert(p.action == WINSHENG_ACTION_MIGRATE_DUALBOOT && p.target_slot == WINSHENG_SLOT_A);
     /* --dualboot when neither slot holds HyperOS/Dualboot -> safely SKIPS */
     p = winsheng_plan_update(WINSHENG_BOOT_UEFI, WINSHENG_BOOT_UEFI, a_act, b_in, 1, 0, 0);
@@ -315,7 +349,198 @@ static void test_dualboot_patching_and_planning(void) {
     free(work);
     free(fd1);
     free(fd2);
-    printf("[PASS] test_dualboot_patching_and_planning (stock->v1->v2, code0/code1, gzip reject, planner)\n");
+    printf("[PASS] test_dualboot_patching_and_planning (HyperOS 3 stock->v1->v2, code0/code1, lz4/zstd reject, slot-agnostic planner)\n");
+}
+
+static size_t make_gzip_stored(const uint8_t *src, size_t src_len, uint8_t *dst) {
+    /* RFC 1952 header (10 bytes, no flags) + RFC 1951 stored blocks (BTYPE=0) + CRC32 + ISIZE */
+    size_t pos = 0;
+    dst[pos++] = 0x1FU; dst[pos++] = 0x8BU; dst[pos++] = 0x08U; dst[pos++] = 0x00U;
+    dst[pos++] = 0x00U; dst[pos++] = 0x00U; dst[pos++] = 0x00U; dst[pos++] = 0x00U;
+    dst[pos++] = 0x00U; dst[pos++] = 0xFFU;
+    size_t off = 0;
+    while (off < src_len || src_len == 0) {
+        size_t chunk = src_len - off;
+        if (chunk > 65535U) chunk = 65535U;
+        uint8_t bfinal = (off + chunk >= src_len) ? 1U : 0U;
+        dst[pos++] = bfinal; /* BFINAL | (BTYPE=0 << 1) */
+        uint16_t len16 = (uint16_t)chunk;
+        uint16_t nlen16 = (uint16_t)(~len16);
+        dst[pos++] = (uint8_t)(len16 & 0xFFU);
+        dst[pos++] = (uint8_t)(len16 >> 8);
+        dst[pos++] = (uint8_t)(nlen16 & 0xFFU);
+        dst[pos++] = (uint8_t)(nlen16 >> 8);
+        if (chunk > 0) {
+            memcpy(dst + pos, src + off, chunk);
+            pos += chunk;
+            off += chunk;
+        }
+        if (bfinal) break;
+    }
+    uint32_t crc = ws_crc32_ieee(src, src_len);
+    wr32_le(dst + pos, crc); pos += 4;
+    wr32_le(dst + pos, (uint32_t)(src_len & 0xFFFFFFFFU)); pos += 4;
+    return pos;
+}
+
+static void test_ws_gunzip_and_hyperos4_patch(void) {
+    /* 1. Fixed Huffman (BTYPE=1) gzip vector */
+    static const uint8_t gz_fixed[71] = {
+        0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xF3, 0xA8, 0x2C, 0x48, 0x2D, 0xF2,
+        0x0F, 0xD6, 0x35, 0xD1, 0x75, 0xCB, 0xAC, 0x48, 0x4D, 0xD1, 0xF5, 0x28, 0x4D, 0x4B, 0xCB, 0x4D,
+        0xCC, 0xD3, 0x0D, 0x49, 0x2D, 0x2E, 0xD1, 0x0D, 0x48, 0xAC, 0xCC, 0xC9, 0x4F, 0x4C, 0xD1, 0x35,
+        0x30, 0x34, 0x32, 0x36, 0x31, 0x35, 0x33, 0xB7, 0xB0, 0x54, 0xF4, 0x20, 0x51, 0x3D, 0x00, 0x76,
+        0xB4, 0xD0, 0x12, 0x60, 0x00, 0x00, 0x00
+    };
+    const char *exp_fixed =
+        "HyperOS-4-Fixed-Huffman-Test-Payload-0123456789!"
+        "HyperOS-4-Fixed-Huffman-Test-Payload-0123456789!";
+    uint8_t out_small[4096];
+    uint64_t out_len = 0;
+    assert(ws_gunzip(gz_fixed, sizeof(gz_fixed), out_small, sizeof(out_small), &out_len) == 0);
+    assert(out_len == strlen(exp_fixed));
+    assert(memcmp(out_small, exp_fixed, (size_t)out_len) == 0);
+
+    /* 2. Dynamic Huffman (BTYPE=2) + FNAME("Image") gzip vector -> 3000 bytes */
+    static const uint8_t gz_dyn[228] = {
+        0x1F, 0x8B, 0x08, 0x08, 0x00, 0x00, 0x00, 0x00, 0x02, 0xFF, 0x49, 0x6D, 0x61, 0x67, 0x65, 0x00,
+        0xED, 0xD0, 0xC7, 0x15, 0x82, 0x00, 0x14, 0x44, 0x51, 0x0C, 0x04, 0x15, 0x50, 0x30, 0x12, 0xCD,
+        0x39, 0xE7, 0xAC, 0x87, 0x02, 0xDC, 0x58, 0x83, 0xFD, 0xD7, 0xA0, 0x33, 0x0D, 0xD8, 0xC0, 0xDF,
+        0xBC, 0xF5, 0x3D, 0x2F, 0x79, 0xBF, 0x3E, 0x6A, 0x21, 0xF9, 0xD5, 0x35, 0xD0, 0xA6, 0x8A, 0xCE,
+        0xD2, 0xE8, 0xB9, 0x89, 0x6A, 0x21, 0x5A, 0xF6, 0xD0, 0x56, 0x0D, 0x9D, 0x97, 0xD1, 0x4B, 0x09,
+        0xD5, 0x2D, 0xB4, 0x92, 0x47, 0xDB, 0x3A, 0xBA, 0xC8, 0xA2, 0xD7, 0x14, 0x6A, 0xC4, 0x68, 0x35,
+        0x40, 0x3B, 0x0D, 0x74, 0x59, 0x45, 0x6F, 0x2E, 0x9A, 0x2B, 0xA2, 0x35, 0x13, 0xED, 0xE6, 0xD0,
+        0x95, 0x86, 0xDE, 0x33, 0x68, 0x5E, 0x41, 0xEB, 0x11, 0xDA, 0xF3, 0xD1, 0x75, 0x1D, 0x7D, 0x54,
+        0xD0, 0x82, 0x83, 0x36, 0x6C, 0xB4, 0x4F, 0xFF, 0x86, 0xFE, 0x27, 0xFD, 0x26, 0xFD, 0x1E, 0xFD,
+        0x03, 0xFA, 0xB7, 0xF4, 0x2B, 0xF4, 0x5B, 0xF4, 0xFB, 0xF4, 0x0F, 0xE9, 0xDF, 0xD1, 0x9F, 0xA2,
+        0xDF, 0xA6, 0x3F, 0xA0, 0x7F, 0x44, 0xFF, 0x9E, 0xFE, 0x34, 0xFD, 0x45, 0xFA, 0x43, 0xFA, 0xC7,
+        0xF4, 0x1F, 0xE8, 0xCF, 0xD0, 0x5F, 0xA2, 0x3F, 0xA2, 0x7F, 0x42, 0xFF, 0x91, 0xFE, 0x2C, 0xFD,
+        0x0E, 0xFD, 0x31, 0xFD, 0x53, 0xFA, 0x4F, 0xF4, 0xCB, 0x7F, 0xF9, 0x2F, 0xFF, 0xE5, 0xBF, 0xFC,
+        0x97, 0xFF, 0xF2, 0x5F, 0xFE, 0xCB, 0x7F, 0xF9, 0xFF, 0xEF, 0xFF, 0x17, 0x16, 0xDF, 0xFB, 0x14,
+        0xB8, 0x0B, 0x00, 0x00
+    };
+    uint8_t exp_dyn[3000];
+    for (int i = 0; i < 500; i++) {
+        memcpy(exp_dyn + i * 6, "ARMd", 4);
+        exp_dyn[i * 6 + 4] = (uint8_t)((i * 13 + 5) & 0x3F);
+        exp_dyn[i * 6 + 5] = (uint8_t)((i * 29 + 11) & 0x1F);
+    }
+    assert(ws_gunzip(gz_dyn, sizeof(gz_dyn), out_small, sizeof(out_small), &out_len) == 0);
+    assert(out_len == sizeof(exp_dyn));
+    assert(memcmp(out_small, exp_dyn, sizeof(exp_dyn)) == 0);
+
+    /* 3. Output overflow (-2) and corrupt CRC32 (-1) rejection */
+    assert(ws_gunzip(gz_dyn, sizeof(gz_dyn), out_small, 1000, &out_len) == -2);
+    uint8_t bad_gz[sizeof(gz_dyn)];
+    memcpy(bad_gz, gz_dyn, sizeof(gz_dyn));
+    bad_gz[sizeof(bad_gz) - 6] ^= 0xFFU; /* corrupt CRC32 */
+    assert(ws_gunzip(bad_gz, sizeof(bad_gz), out_small, sizeof(out_small), &out_len) == -1);
+
+    /* 4. Full HyperOS 4.0.2.0 (Android 17) end-to-end: gzip-compressed 5 MiB ARM64 kernel + 256 KiB ramdisk */
+    uint8_t shim[400];
+    memset(shim, 0, sizeof(shim));
+    wr32_le(shim + 0x00, 0x1400001AU);
+    wr32_le(shim + 0x04, 0x14800000U);
+    wr64_le(shim + 0x10, 0x0BADFACEULL);
+    wr64_le(shim + 0x18, 0x0AULL);
+    wr64_le(shim + 0x20, 0xA7100000ULL);
+    wr64_le(shim + 0x28, 0x00300000ULL);
+    wr64_le(shim + 0x30, 0xDEADBEEFULL);
+    memcpy(shim + 0x38, "ARM\x64", 4);
+    memcpy(shim + 0x40, "EDK2-MSM", 8);
+    memcpy(shim + 0x60, "SHKYDB01", 8);
+
+    uint32_t raw_k = 5U * 1024U * 1024U + 333U;
+    uint32_t rsz   = 256U * 1024U + 77U;
+    uint32_t fd_sz = 0x00300000U;
+    uint64_t aln_raw_k = ws_align_up_u64(raw_k, WINSHENG_SECTOR_SIZE);
+    uint64_t aln_rsz   = ws_align_up_u64(rsz, WINSHENG_SECTOR_SIZE);
+
+    uint8_t *raw_kernel = (uint8_t *)calloc(1, raw_k);
+    uint8_t *ramdisk    = (uint8_t *)malloc(rsz);
+    uint8_t *gz_kernel  = (uint8_t *)malloc(raw_k + 65536U);
+    uint8_t *fd1        = (uint8_t *)malloc(fd_sz);
+    uint8_t *fd2        = (uint8_t *)malloc(fd_sz);
+    assert(raw_kernel && ramdisk && gz_kernel && fd1 && fd2);
+
+    wr32_le(raw_kernel + 0x00, 0xFA405A4DU);
+    wr32_le(raw_kernel + 0x04, 0x14B2EEEEU);
+    wr64_le(raw_kernel + 0x08, 0ULL);
+    wr64_le(raw_kernel + 0x10, 0x2E00000ULL);
+    wr64_le(raw_kernel + 0x18, 0x0AULL);
+    memcpy(raw_kernel + 0x38, "ARM\x64", 4);
+    wr32_le(raw_kernel + 0x3C, 0x40U);
+    memcpy(raw_kernel + 0x40, "PE\0\0", 4);
+    memcpy(raw_kernel + 0x2000, "HYPEROS4_KERNEL_BODY!", 21);
+    memcpy(raw_kernel + raw_k - 21, "HYPEROS4_KERNEL_TAIL!", 21);
+
+    for (uint32_t i = 0; i < rsz; i++) ramdisk[i] = (uint8_t)((i * 31U + 7U) & 0xFFU);
+    memcpy(ramdisk, "HYPEROS4_RAMDISK_HEAD", 21);
+    memcpy(ramdisk + rsz - 21, "HYPEROS4_RAMDISK_TAIL", 21);
+
+    memset(fd1, 0xA5, fd_sz); memcpy(fd1, "FD_H4_V1", 8);
+    memset(fd2, 0x5A, fd_sz); memcpy(fd2, "FD_H4_V2", 8);
+
+    size_t gz_len = make_gzip_stored(raw_kernel, raw_k, gz_kernel);
+    uint64_t aln_gz_k = ws_align_up_u64((uint64_t)gz_len, WINSHENG_SECTOR_SIZE);
+    uint64_t cur_bytes = WINSHENG_SECTOR_SIZE + aln_gz_k + aln_rsz;
+    uint64_t part_cap = 32ULL * 1024ULL * 1024ULL;
+    uint64_t work_cap = part_cap + aln_gz_k;
+
+    uint8_t *work = (uint8_t *)calloc(1, (size_t)work_cap);
+    assert(work != NULL);
+    make_boot_hdr(work, (uint32_t)gz_len, rsz, 1584, 4);
+    wr32_le(work + 44, 4096); /* stale AVB sig_size */
+    memcpy(work + WINSHENG_SECTOR_SIZE, gz_kernel, gz_len);
+    memcpy(work + WINSHENG_SECTOR_SIZE + aln_gz_k, ramdisk, rsz);
+
+    assert(winsheng_classify_boot_slot(work, work + WINSHENG_SECTOR_SIZE, NULL, NULL) == WINSHENG_BOOT_HYPEROS);
+
+    /* 4a. Stock HyperOS 4 (gzip + ramdisk) -> Dualboot v1 */
+    uint64_t out_tot1 = 0;
+    uint32_t out_ksz1 = 0;
+    int was_upd1 = -1;
+    int rc = winsheng_patch_dualboot_inplace(
+        work, work_cap, cur_bytes, part_cap,
+        shim, sizeof(shim), fd1, fd_sz,
+        &out_tot1, &out_ksz1, &was_upd1);
+    assert(rc == WINSHENG_PATCH_OK && was_upd1 == 0);
+    assert(out_ksz1 == (uint32_t)(aln_raw_k + fd_sz));
+    assert(out_tot1 == WINSHENG_SECTOR_SIZE + aln_raw_k + fd_sz + aln_rsz);
+    assert(ws_rd32(work + 8) == out_ksz1);
+    assert(ws_rd32(work + 12) == rsz);  /* ramdisk_size preserved! */
+    assert(ws_rd32(work + 44) == 0U);   /* sig_size cleared! */
+    uint8_t *k = work + WINSHENG_SECTOR_SIZE;
+    assert(winsheng_classify_boot_slot(work, k, NULL, NULL) == WINSHENG_BOOT_DUALBOOT);
+    assert(ws_rd32(k + 0x04) == 0x14B2EEEEU);
+    assert(memcmp(k + 0x2000, "HYPEROS4_KERNEL_BODY!", 21) == 0);
+    assert(memcmp(k + raw_k - 21, "HYPEROS4_KERNEL_TAIL!", 21) == 0);
+    assert(memcmp(k + aln_raw_k, "FD_H4_V1", 8) == 0);
+    uint8_t *rd_out1 = work + WINSHENG_SECTOR_SIZE + aln_raw_k + fd_sz;
+    assert(memcmp(rd_out1, ramdisk, rsz) == 0);
+
+    /* 4b. Lossless re-update: Dualboot v1 (with ramdisk) -> Dualboot v2 (with ramdisk) */
+    uint64_t out_tot2 = 0;
+    uint32_t out_ksz2 = 0;
+    int was_upd2 = -1;
+    rc = winsheng_patch_dualboot_inplace(
+        work, work_cap, out_tot1, part_cap,
+        shim, sizeof(shim), fd2, fd_sz,
+        &out_tot2, &out_ksz2, &was_upd2);
+    assert(rc == WINSHENG_PATCH_OK && was_upd2 == 1);
+    assert(out_tot2 == out_tot1 && out_ksz2 == out_ksz1);
+    assert(ws_rd32(work + 12) == rsz);
+    assert(memcmp(k + raw_k - 21, "HYPEROS4_KERNEL_TAIL!", 21) == 0);
+    assert(memcmp(k + aln_raw_k, "FD_H4_V2", 8) == 0);
+    assert(memcmp(work + WINSHENG_SECTOR_SIZE + aln_raw_k + fd_sz, ramdisk, rsz) == 0);
+
+    free(work);
+    free(raw_kernel);
+    free(ramdisk);
+    free(gz_kernel);
+    free(fd1);
+    free(fd2);
+    printf("[PASS] test_ws_gunzip_and_hyperos4_patch (BTYPE=0/1/2, FNAME, CRC32 reject, HyperOS 4 gzip+ramdisk stock->v1->v2)\n");
 }
 
 int main(void) {
@@ -324,6 +549,7 @@ int main(void) {
     test_gpt_parsing_and_pelba_drift();
     test_real_uefi_images();
     test_dualboot_patching_and_planning();
-    printf("ALL 5 WinShengUefiFlash HOST SUITES PASSED!\n");
+    test_ws_gunzip_and_hyperos4_patch();
+    printf("ALL 6 WinShengUefiFlash HOST SUITES PASSED!\n");
     return 0;
 }

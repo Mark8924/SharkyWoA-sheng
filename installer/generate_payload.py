@@ -315,12 +315,21 @@ bcdedit /store %ESP%\\EFI\\Microsoft\\Boot\\BCD /set {{default}} bootdebug off >
 bcdedit /store %ESP%\\EFI\\Microsoft\\Boot\\BCD /set {{bootmgr}} timeout 3 >> "%LOG%" 2>&1
 xcopy /E /I /H /Y "%ESP%\\EFI" "W:\\WinSheng\\esp_backup\\EFI" >> "%LOG%" 2>&1
 
-if exist "%SRC%\\WinSheng\\BootShim.Dualboot.bin" if exist "%SRC%\\WinSheng\\UEFI-update.fd" if exist X:\\Windows\\System32\\WinShengUefiFlash.exe (
-    echo [5b/6] Installing Single-Slot Multi-OS Sharky Boot Menu in-place (preserving stock HyperOS kernel)...
-    if exist "%SRC%\\WinSheng\\UEFI-update.img" (
-        X:\\Windows\\System32\\WinShengUefiFlash.exe --dualboot "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd" --uefi-bridge "%SRC%\\WinSheng\\UEFI-update.img" >> "%LOG%" 2>&1
+set "UEFI_FLASH="
+if exist X:\\Windows\\System32\\WinShengUefiFlash.exe set "UEFI_FLASH=X:\\Windows\\System32\\WinShengUefiFlash.exe"
+if not defined UEFI_FLASH if exist "%SRC%\\WinSheng\\tools\\WinShengUefiFlash.exe" set "UEFI_FLASH=%SRC%\\WinSheng\\tools\\WinShengUefiFlash.exe"
+if exist "%SRC%\\WinSheng\\BootShim.Dualboot.bin" if exist "%SRC%\\WinSheng\\UEFI-update.fd" (
+    echo [5b/6] Installing Single-Slot Multi-OS Sharky Boot Menu in-place ^(preserving stock HyperOS kernel^)...
+    if defined UEFI_FLASH (
+        if exist "%SRC%\\WinSheng\\UEFI-update.img" (
+            "%UEFI_FLASH%" --dualboot "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd" --uefi-bridge "%SRC%\\WinSheng\\UEFI-update.img" >> "%LOG%" 2>&1
+        ) else (
+            "%UEFI_FLASH%" --dualboot "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd" >> "%LOG%" 2>&1
+        )
+        if errorlevel 1 echo [ERROR] WinShengUefiFlash failed ^(see W:\\WinSheng\\pe_install.log^)
     ) else (
-        X:\\Windows\\System32\\WinShengUefiFlash.exe --dualboot "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd" >> "%LOG%" 2>&1
+        echo [ERROR] WinShengUefiFlash.exe not found in WinPE or staging! >> "%LOG%"
+        echo [ERROR] WinShengUefiFlash.exe not found in WinPE or staging!
     )
 )
 if exist "%SRC%\\WinSheng\\tools\\WinShengGptFix.exe" (
@@ -381,24 +390,39 @@ def generate_pe_update_drivers_cmd(
     in-place WITHOUT wiping Windows, user data, or HyperOS."""
     mode_label = "DUAL-BOOT" if mode == "dual" else "SINGLE-BOOT"
     single_uefi_flag = " --single" if mode == "single" else ""
+    uefi_find_cmd = (
+        'set "UEFI_FLASH="\n'
+        'if exist X:\\Windows\\System32\\WinShengUefiFlash.exe set "UEFI_FLASH=X:\\Windows\\System32\\WinShengUefiFlash.exe"\n'
+        'if not defined UEFI_FLASH if exist "%SRC%\\WinSheng\\tools\\WinShengUefiFlash.exe" set "UEFI_FLASH=%SRC%\\WinSheng\\tools\\WinShengUefiFlash.exe"\n'
+    )
     if flash_uefi == "dualboot":
         uefi_step_cmd = (
-            'if exist "%SRC%\\WinSheng\\BootShim.Dualboot.bin" if exist "%SRC%\\WinSheng\\UEFI-update.fd" if exist X:\\Windows\\System32\\WinShengUefiFlash.exe (\n'
-            '    if exist "%SRC%\\WinSheng\\UEFI-update.img" (\n'
-            '        X:\\Windows\\System32\\WinShengUefiFlash.exe --dualboot "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd" --uefi-bridge "%SRC%\\WinSheng\\UEFI-update.img" >> "%LOG%" 2>&1\n'
+            uefi_find_cmd +
+            'if exist "%SRC%\\WinSheng\\BootShim.Dualboot.bin" if exist "%SRC%\\WinSheng\\UEFI-update.fd" (\n'
+            '    if defined UEFI_FLASH (\n'
+            '        if exist "%SRC%\\WinSheng\\UEFI-update.img" (\n'
+            '            "%UEFI_FLASH%" --dualboot "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd" --uefi-bridge "%SRC%\\WinSheng\\UEFI-update.img" >> "%LOG%" 2>&1\n'
+            '        ) else (\n'
+            '            "%UEFI_FLASH%" --dualboot "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd" >> "%LOG%" 2>&1\n'
+            '        )\n'
+            '        if errorlevel 1 echo [ERROR] WinShengUefiFlash failed ^(see W:\\WinSheng\\pe_drivers.log^)\n'
             '    ) else (\n'
-            '        X:\\Windows\\System32\\WinShengUefiFlash.exe --dualboot "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd" >> "%LOG%" 2>&1\n'
+            '        echo [ERROR] WinShengUefiFlash.exe not found in WinPE or staging! >> "%LOG%"\n'
+            '        echo [ERROR] WinShengUefiFlash.exe not found in WinPE or staging!\n'
             '    )\n'
             ')'
         )
     else:
         uefi_step_cmd = (
-            'if exist X:\\Windows\\System32\\WinShengUefiFlash.exe (\n'
+            uefi_find_cmd +
+            'if defined UEFI_FLASH (\n'
             '    if exist "%SRC%\\WinSheng\\UEFI-update.img" if exist "%SRC%\\WinSheng\\BootShim.Dualboot.bin" if exist "%SRC%\\WinSheng\\UEFI-update.fd" (\n'
-            f'        X:\\Windows\\System32\\WinShengUefiFlash.exe --auto "%SRC%\\WinSheng\\UEFI-update.img" "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd"{single_uefi_flag} >> "%LOG%" 2>&1\n'
+            f'        "%UEFI_FLASH%" --auto "%SRC%\\WinSheng\\UEFI-update.img" "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd"{single_uefi_flag} >> "%LOG%" 2>&1\n'
             '    ) else if exist "%SRC%\\WinSheng\\UEFI-update.img" (\n'
-            f'        X:\\Windows\\System32\\WinShengUefiFlash.exe "%SRC%\\WinSheng\\UEFI-update.img"{single_uefi_flag} >> "%LOG%" 2>&1\n'
+            f'        "%UEFI_FLASH%" "%SRC%\\WinSheng\\UEFI-update.img"{single_uefi_flag} >> "%LOG%" 2>&1\n'
             '    )\n'
+            ') else (\n'
+            '    if exist "%SRC%\\WinSheng\\UEFI-update.img" echo [ERROR] WinShengUefiFlash.exe not found in WinPE or staging! >> "%LOG%"\n'
             ')'
         )
     esp_format_cmd = (
@@ -1115,7 +1139,7 @@ def main() -> int:
             pe_cmd_path,
             winpeshl_path,
             gptfix_exe,
-            uefiflash_exe if (flash_uefi in ("auto", "dualboot") or args.action == "update-drivers") else None,
+            uefiflash_exe if uefiflash_exe.is_file() else None,
         )
 
     if args.build_stage_img:
