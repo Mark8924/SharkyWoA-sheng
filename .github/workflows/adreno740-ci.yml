@@ -30,7 +30,7 @@ jobs:
       - run: clang-18 -fsanitize=address,undefined -O1 -g -Wall -Wextra -Werror drivers/adreno740/kmd/tests/test_disp_mpo_host.c drivers/adreno740/kmd/src/disp_mpo.c -o /tmp/test_disp_mpo && /tmp/test_disp_mpo
       - run: clang-18 -fsanitize=address,undefined -O1 -g -Wall -Wextra -Werror drivers/adreno740/umd/d3d11/tests/test_d3d11_dxvk_host.c -o /tmp/test_d3d11_dxvk_new && /tmp/test_d3d11_dxvk_new
       - run: clang-18 -fsanitize=address,undefined -O1 -g -Wall -Wextra -Werror tests/test_uefi_flash_host.c -o /tmp/test_uefi_flash_host && /tmp/test_uefi_flash_host
-      - run: clang-18 -fsanitize=address,undefined -O1 -g -Wall -Wextra -Werror drivers/WinShengGptGuard/tests/test_gpt_guard_host.c -o /tmp/test_gpt_guard_host && /tmp/test_gpt_guard_host
+      - run: clang-18 -fsanitize=address,undefined -O1 -g -Wall -Wextra -Werror drivers/GptGuard/tests/test_gpt_guard_host.c -o /tmp/test_gpt_guard_host && /tmp/test_gpt_guard_host
       - run: python3 installer/patch_dualboot.py --self-test && python3 -m py_compile installer/patch_dualboot.py installer/generate_payload.py && bash -n installer/install.sh
 
   build-wddm-kmd-arm64:

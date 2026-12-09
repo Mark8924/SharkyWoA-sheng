@@ -13,7 +13,7 @@
  */
 #include <stdint.h>
 #include <stddef.h>
-#include "../drivers/WinShengGptGuard/src/WinShengGptCore.h"
+#include "../drivers/GptGuard/src/WinShengGptCore.h"
 
 typedef void     *HANDLE;
 typedef void     *HKEY;

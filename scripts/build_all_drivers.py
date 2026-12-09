@@ -38,8 +38,9 @@ def main() -> int:
     print(f"Building modular drivers for {manifest['board']['model']} ({manifest['board']['soc']})")
     DIST.mkdir(parents=True, exist_ok=True)
     for name, srcs, imports in DRIVERS:
-        sub_dir = ROOT / "drivers" / name
-        drv_dir = sub_dir if (sub_dir / "src").exists() else (WORKSPACE / name)
+        dir_name = "GptGuard" if name == "WinShengGptGuard" else name
+        sub_dir = ROOT / "drivers" / dir_name
+        drv_dir = sub_dir if (sub_dir / "src").exists() else (WORKSPACE / dir_name)
         out_dir = drv_dir / "out"
         if out_dir.exists():
             shutil.rmtree(out_dir)

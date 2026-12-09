@@ -46,6 +46,6 @@
 [submodule "uefi/UEFI-sheng"]
 	path = uefi/UEFI-sheng
 	url = ../UEFI-sheng.git
-[submodule "drivers/WinShengGptGuard"]
-	path = drivers/WinShengGptGuard
-	url = ../WinShengGptGuard.git
+[submodule "drivers/GptGuard"]
+	path = drivers/GptGuard
+	url = ../GptGuard.git
