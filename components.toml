@@ -27,6 +27,7 @@ SM8550Perf           = { repo = "SharkyWoA/SM8550Perf",           branch = "main
 GptGuard             = { repo = "SharkyWoA/GptGuard",             branch = "main", role = "ufs-gpt-disk-filter",   submodule = "drivers/GptGuard" }
 NovatekTouch         = { repo = "SharkyWoA/NovatekTouch",         branch = "main", role = "touch-pen",             submodule = "drivers/NovatekTouch" }
 NanosicKeyboard      = { repo = "SharkyWoA/NanosicKeyboard",      branch = "main", role = "keyboard-touchpad",     submodule = "drivers/NanosicKeyboard" }
+FpcFingerprint       = { repo = "SharkyWoA/FpcFingerprint",       branch = "main", role = "fingerprint-wbdi",      submodule = "drivers/FpcFingerprint" }
 QcomWcn7850          = { repo = "SharkyWoA/QcomWcn7850",          branch = "main", role = "wifi-bt",               submodule = "drivers/QcomWcn7850" }
 QcomAudio            = { repo = "SharkyWoA/QcomAudio",            branch = "main", role = "audio-adsp-battmgr",    submodule = "drivers/QcomAudio" }
 QcomPower            = { repo = "SharkyWoA/QcomPower",            branch = "main", role = "power-battery-keys",    submodule = "drivers/QcomPower" }

@@ -49,3 +49,6 @@
 [submodule "drivers/GptGuard"]
 	path = drivers/GptGuard
 	url = ../GptGuard.git
+[submodule "drivers/FpcFingerprint"]
+	path = drivers/FpcFingerprint
+	url = ../FpcFingerprint.git
