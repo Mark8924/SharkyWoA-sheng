@@ -41,6 +41,19 @@ del /f /q "%target%\Windows\System32\d3d10umd.dll" "%target%\Windows\System32\li
 if not exist "%target%\WinSheng\logs\" mkdir "%target%\WinSheng\logs"
 copy /y "%payload%WinShengInit.ps1" "%target%\WinSheng\WinShengInit.ps1" >>"%log%" 2>&1
 if exist "%payload%FixWcn7850PciePm.ps1" copy /y "%payload%FixWcn7850PciePm.ps1" "%target%\WinSheng\FixWcn7850PciePm.ps1" >>"%log%" 2>&1
+if exist "%payload%Configure-GptGuard.ps1" copy /y "%payload%Configure-GptGuard.ps1" "%target%\WinSheng\Configure-GptGuard.ps1" >>"%log%" 2>&1
+if exist "%payload%Drivers\WinShengGptGuard\WinShengGptGuard.sys" (
+    copy /y "%payload%Drivers\WinShengGptGuard\WinShengGptGuard.sys" "%systemDrivers%\WinShengGptGuard.sys" >>"%log%" 2>&1
+    reg load HKLM\OFF_SYS "%target%\Windows\System32\config\SYSTEM" >>"%log%" 2>&1
+    if not errorlevel 1 (
+        if exist X:\Windows\System32\WinShengGptFix.exe (
+            X:\Windows\System32\WinShengGptFix.exe --install-filter OFF_SYS\ControlSet001 >>"%log%" 2>&1
+        ) else if exist "%payload%WinShengGptFix.exe" (
+            "%payload%WinShengGptFix.exe" --install-filter OFF_SYS\ControlSet001 >>"%log%" 2>&1
+        )
+        reg unload HKLM\OFF_SYS >>"%log%" 2>&1
+    )
+)
 
 set "phase=offline registry"
 echo [3/5] Configuring offline SOFTWARE Vulkan ICD and Telemetry RunOnce...

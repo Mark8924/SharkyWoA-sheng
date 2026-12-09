@@ -24,6 +24,7 @@ Adreno740-UMD-Mesa   = { repo = "SharkyWoA/Adreno740-UMD-Mesa",   branch = "main
 Adreno740-D3D11-DXVK = { repo = "SharkyWoA/Adreno740-D3D11-DXVK", branch = "main", role = "gpu-d3d11-dxvk-bridge", submodule = "drivers/adreno740/umd/d3d11" }
 Adreno740-D3D12-VKD3D= { repo = "SharkyWoA/Adreno740-D3D12-VKD3D",branch = "main", role = "gpu-d3d12-vkd3d-bridge",submodule = "drivers/adreno740/umd/d3d12" }
 SM8550Perf           = { repo = "SharkyWoA/SM8550Perf",           branch = "main", role = "cpu-dvfs-thermal",      submodule = "drivers/SM8550Perf" }
+WinShengGptGuard     = { repo = "SharkyWoA/WinShengGptGuard",     branch = "main", role = "ufs-gpt-disk-filter",   submodule = "drivers/WinShengGptGuard" }
 NovatekTouch         = { repo = "SharkyWoA/NovatekTouch",         branch = "main", role = "touch-pen",             submodule = "drivers/NovatekTouch" }
 NanosicKeyboard      = { repo = "SharkyWoA/NanosicKeyboard",      branch = "main", role = "keyboard-touchpad",     submodule = "drivers/NanosicKeyboard" }
 QcomWcn7850          = { repo = "SharkyWoA/QcomWcn7850",          branch = "main", role = "wifi-bt",               submodule = "drivers/QcomWcn7850" }

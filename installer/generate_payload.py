@@ -279,6 +279,9 @@ if exist "%SRC%\\WinSheng\\umd_x86\\" (
 echo [3/6] Injecting all signed modular SM8550 ARM64 drivers offline...
 mkdir "W:\\WinSheng\\PeScratch" 2>nul
 dism /English /Image:W:\\ /ScratchDir:"W:\\WinSheng\\PeScratch" /Add-Driver /Driver:"%SRC%\\WinSheng\\drivers" /Recurse /ForceUnsigned >> "%LOG%" 2>&1
+if exist "%SRC%\\WinSheng\\drivers\\WinShengGptGuard\\WinShengGptGuard.sys" (
+    copy /Y "%SRC%\\WinSheng\\drivers\\WinShengGptGuard\\WinShengGptGuard.sys" "W:\\Windows\\System32\\drivers\\WinShengGptGuard.sys" >> "%LOG%" 2>&1
+)
 echo [OK] Offline driver injection finished. >> "%LOG%"
 
 echo [4/6] Staging unattend.xml, WinShengInit.ps1, and offline Cert/Vulkan/TestSign registry...
@@ -299,6 +302,13 @@ if not errorlevel 1 (
     reg add "HKLM\\OFF_SYS\\ControlSet001\\Control\\Session Manager\\Power" /v HiberbootEnabled /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
     reg add "HKLM\\OFF_SYS\\ControlSet001\\Control\\Power" /v HibernateEnabled /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
     reg add "HKLM\\OFF_SYS\\ControlSet001\\Control\\Power" /v HibernateEnabledDefault /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
+    if exist "W:\\Windows\\System32\\drivers\\WinShengGptGuard.sys" (
+        if exist X:\\Windows\\System32\\WinShengGptFix.exe (
+            X:\\Windows\\System32\\WinShengGptFix.exe --install-filter OFF_SYS\\ControlSet001 >> "%LOG%" 2>&1
+        ) else if exist "%SRC%\\WinSheng\\tools\\WinShengGptFix.exe" (
+            "%SRC%\\WinSheng\\tools\\WinShengGptFix.exe" --install-filter OFF_SYS\\ControlSet001 >> "%LOG%" 2>&1
+        )
+    )
     reg unload HKLM\\OFF_SYS >> "%LOG%" 2>&1
 )
 
@@ -551,6 +561,9 @@ for /D %%P in ("%SRC%\\WinSheng\\drivers\\*") do (
         )
     )
 )
+if exist "%SRC%\\WinSheng\\drivers\\WinShengGptGuard\\WinShengGptGuard.sys" (
+    copy /Y "%SRC%\\WinSheng\\drivers\\WinShengGptGuard\\WinShengGptGuard.sys" "%WIN_DRV%\\Windows\\System32\\drivers\\WinShengGptGuard.sys" >> "%LOG%" 2>&1
+)
 
 echo [3/7] Updating offline Cert trust, Vulkan ICDs, S4 Hibernate fix, and one-shot LocalSystem finalizer...
 reg load HKLM\\OFF_SOFT "%WIN_DRV%\\Windows\\System32\\config\\SOFTWARE" >> "%LOG%" 2>&1
@@ -573,6 +586,13 @@ if not errorlevel 1 (
     reg add "HKLM\\OFF_SYS\\ControlSet001\\Services\\WinShengInit" /v ObjectName /t REG_SZ /d "LocalSystem" /f >> "%LOG%" 2>&1
     reg add "HKLM\\OFF_SYS\\ControlSet001\\Services\\WinShengInit" /v DependOnService /t REG_MULTI_SZ /d "Winmgmt" /f >> "%LOG%" 2>&1
     reg add "HKLM\\OFF_SYS\\ControlSet001\\Services\\WinShengInit" /v ImagePath /t REG_EXPAND_SZ /d "C:\\Windows\\System32\\cmd.exe /c start /b C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\\WinSheng\\WinShengInit.ps1" /f >> "%LOG%" 2>&1
+    if exist "%WIN_DRV%\\Windows\\System32\\drivers\\WinShengGptGuard.sys" (
+        if exist X:\\Windows\\System32\\WinShengGptFix.exe (
+            X:\\Windows\\System32\\WinShengGptFix.exe --install-filter OFF_SYS\\ControlSet001 >> "%LOG%" 2>&1
+        ) else if exist "%SRC%\\WinSheng\\tools\\WinShengGptFix.exe" (
+            "%SRC%\\WinSheng\\tools\\WinShengGptFix.exe" --install-filter OFF_SYS\\ControlSet001 >> "%LOG%" 2>&1
+        )
+    )
     reg unload HKLM\\OFF_SYS >> "%LOG%" 2>&1
 )
 
@@ -1083,6 +1103,9 @@ def main() -> int:
     if not wcn_pm_ps1.is_file():
         raise FileNotFoundError(f"Required script missing: {wcn_pm_ps1}")
     shutil.copy2(wcn_pm_ps1, ws_dir / "FixWcn7850PciePm.ps1")
+    gpt_guard_ps1 = repo_root / "scripts" / "Configure-GptGuard.ps1"
+    if gpt_guard_ps1.is_file():
+        shutil.copy2(gpt_guard_ps1, ws_dir / "Configure-GptGuard.ps1")
     for sub in ("drivers", "firmware", "umd", "umd_x86", "tools"):
         src_sub = repo_root / "dist" / sub
         if src_sub.is_dir():

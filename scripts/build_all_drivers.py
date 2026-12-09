@@ -15,6 +15,10 @@ KIT = (ROOT / "kit" / "SM8550Kit") if (ROOT / "kit" / "SM8550Kit" / "tools" / "w
 DIST = ROOT / "dist" / "drivers"
 
 DRIVERS = [
+    ("WinShengGptGuard",["src/WinShengGptGuard.c"], [
+        "ntoskrnl.exe:IoBuildDeviceIoControlRequest,IoBuildSynchronousFsdRequest,IoAllocateMdl,IoFreeMdl,MmBuildMdlForNonPagedPool,MmMapLockedPagesSpecifyCache",
+        "HAL.dll:KeGetCurrentIrql",
+    ]),
     ("SM8550Perf",      ["src/SM8550Perf.c"], []),
     ("NovatekTouch",    ["src/NovatekTouch.c", "src/NvtTouchCore.c", "src/NvtProtocol.c", "src/GeniSpi.c"], ["hidclass.sys:HidRegisterMinidriver"]),
     ("NanosicKeyboard", ["src/NanosicKeyboard.c", "src/GeniI2c.c", "src/QcomRpmh.c", "src/Wn8030.c", "src/QcomDevAuth.c"], ["ntoskrnl.exe:IoInvalidateDeviceRelations,ObfReferenceObject,IoGetDeviceInterfaces,ZwOpenKey,ZwQueryValueKey"]),

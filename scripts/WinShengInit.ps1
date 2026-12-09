@@ -45,6 +45,10 @@ if (Test-Path 'C:\Windows\System32\WinShengGptFix.exe') {
     Copy-Item 'C:\WinSheng\tools\WinShengGptFix.exe' 'C:\Windows\System32\WinShengGptFix.exe' -Force -ErrorAction SilentlyContinue
     & 'C:\Windows\System32\WinShengGptFix.exe'
 }
+$gptGuardPs1 = 'C:\WinSheng\Configure-GptGuard.ps1'
+if ((Test-Path $gptGuardPs1) -and (Test-Path 'C:\WinSheng\drivers\WinShengGptGuard\WinShengGptGuard.sys')) {
+    & $gptGuardPs1 -Install -Status
+}
 
 # 2. Trust WinSheng test-signing certificate
 Write-Ckpt 'STEP2_CERT'
