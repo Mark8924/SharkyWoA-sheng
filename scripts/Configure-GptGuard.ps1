@@ -31,6 +31,103 @@ if (-not ($Install -or $Uninstall -or $Status)) {
     $Status = $true
 }
 
+if (-not ('WinSheng.NativeFileOps' -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+namespace WinSheng {
+    public static class NativeFileOps {
+        public const uint MOVEFILE_REPLACE_EXISTING   = 0x00000001u;
+        public const uint MOVEFILE_DELAY_UNTIL_REBOOT = 0x00000004u;
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        public static extern bool MoveFileExW(string lpExistingFileName, string lpNewFileName, uint dwFlags);
+    }
+}
+"@
+}
+
+function Grant-AdminFileAccess([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    # Use locale-independent well-known SIDs: *S-1-5-32-544 (Administrators), *S-1-5-18 (SYSTEM)
+    & takeown.exe /f $Path /a 2>&1 | Out-Null
+    & icacls.exe $Path /grant '*S-1-5-32-544:F' '*S-1-5-18:F' 2>&1 | Out-Null
+}
+
+function Install-ProtectedFile {
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+    $srcHash = (Get-FileHash -LiteralPath $Source -Algorithm SHA256).Hash
+    if (Test-Path -LiteralPath $Destination) {
+        try {
+            $dstHash = (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash
+            if ($dstHash -eq $srcHash) {
+                return [pscustomobject]@{ Status = 'UpToDate'; Hash = $srcHash; Error = $null }
+            }
+        } catch {}
+    } else {
+        $dstDir = Split-Path -Path $Destination -Parent
+        if ($dstDir -and -not (Test-Path -LiteralPath $dstDir)) {
+            New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+        }
+    }
+
+    # Attempt 1: direct copy
+    try {
+        Copy-Item -LiteralPath $Source -Destination $Destination -Force -ErrorAction Stop
+        if ((Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash -eq $srcHash) {
+            return [pscustomobject]@{ Status = 'Copied'; Hash = $srcHash; Error = $null }
+        }
+    } catch {}
+
+    # Attempt 2: take ownership from TrustedInstaller + grant Administrators/SYSTEM Full Control, then retry copy
+    Grant-AdminFileAccess $Destination
+    try {
+        Copy-Item -LiteralPath $Source -Destination $Destination -Force -ErrorAction Stop
+        if ((Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash -eq $srcHash) {
+            return [pscustomobject]@{ Status = 'CopiedAfterAcl'; Hash = $srcHash; Error = $null }
+        }
+    } catch {}
+
+    # Attempt 3: atomic same-directory rename of in-use binary + copy new file + schedule old file delete on reboot
+    $oldTmp = "${Destination}.winsheng_old.$PID"
+    try {
+        if (Test-Path -LiteralPath $oldTmp) {
+            Grant-AdminFileAccess $oldTmp
+            Remove-Item -LiteralPath $oldTmp -Force -ErrorAction SilentlyContinue
+        }
+        [System.IO.File]::Move($Destination, $oldTmp)
+        try {
+            Copy-Item -LiteralPath $Source -Destination $Destination -Force -ErrorAction Stop
+        } catch {
+            # Roll back rename if copy failed
+            if (-not (Test-Path -LiteralPath $Destination) -and (Test-Path -LiteralPath $oldTmp)) {
+                [System.IO.File]::Move($oldTmp, $Destination)
+            }
+            throw
+        }
+        [WinSheng.NativeFileOps]::MoveFileExW($oldTmp, $null, [WinSheng.NativeFileOps]::MOVEFILE_DELAY_UNTIL_REBOOT) | Out-Null
+        if ((Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash -eq $srcHash) {
+            return [pscustomobject]@{ Status = 'ReplacedViaRename'; Hash = $srcHash; Error = $null }
+        }
+    } catch {}
+
+    # Attempt 4: stage sibling copy and schedule PendingFileRenameOperations replacement on next reboot
+    $newTmp = "${Destination}.winsheng_new"
+    try {
+        Copy-Item -LiteralPath $Source -Destination $newTmp -Force -ErrorAction Stop
+        $flags = [WinSheng.NativeFileOps]::MOVEFILE_REPLACE_EXISTING -bor [WinSheng.NativeFileOps]::MOVEFILE_DELAY_UNTIL_REBOOT
+        if ([WinSheng.NativeFileOps]::MoveFileExW($newTmp, $Destination, $flags)) {
+            return [pscustomobject]@{ Status = 'ScheduledOnReboot'; Hash = $srcHash; Error = $null }
+        }
+        $lastErr = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        return [pscustomobject]@{ Status = 'Failed'; Hash = $srcHash; Error = "MoveFileExW failed (win32=$lastErr)" }
+    } catch {
+        return [pscustomobject]@{ Status = 'Failed'; Hash = $srcHash; Error = $_.Exception.Message }
+    }
+}
+
 function Update-UpperFiltersList {
     param(
         [string[]]$Existing,
@@ -83,8 +180,15 @@ try {
             throw "WinShengGptGuard.sys not found at $DriverSource"
         }
         $dstSys = Join-Path $TargetWindowsDir "System32\drivers\$FilterName.sys"
-        Copy-Item -Path $DriverSource -Destination $dstSys -Force
-        Write-Host "[OK] Copied $DriverSource -> $dstSys"
+        $copyRes = Install-ProtectedFile -Source $DriverSource -Destination $dstSys
+        switch ($copyRes.Status) {
+            'UpToDate'          { Write-Host "[OK] $dstSys already up to date (SHA256=$($copyRes.Hash)); skipped copy" }
+            'Copied'            { Write-Host "[OK] Copied $DriverSource -> $dstSys" }
+            'CopiedAfterAcl'    { Write-Host "[OK] Copied $DriverSource -> $dstSys (after granting Admin ACL)" }
+            'ReplacedViaRename' { Write-Host "[OK] Replaced in-use $dstSys via atomic rename (reboot recommended)" }
+            'ScheduledOnReboot' { Write-Host "[OK] Scheduled $dstSys replacement on next reboot (PendingFileRenameOperations)" }
+            default             { throw "Failed installing $dstSys from ${DriverSource}: $($copyRes.Error)" }
+        }
 
         New-Item -Path $svcKey -Force | Out-Null
         Set-ItemProperty -Path $svcKey -Name 'Type'         -Type DWord        -Value 1

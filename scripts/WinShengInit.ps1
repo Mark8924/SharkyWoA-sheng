@@ -1,6 +1,9 @@
 # WinShengInit.ps1 - Unattended First-Logon Driver & Telemetry Finalizer
 # Xiaomi Pad 6S Pro 12.4 (sheng, Qualcomm SM8550, Windows 11 26H2 ARM64)
-param([switch]$NoReboot)
+param(
+    [switch]$NoReboot,
+    [switch]$RunAsSystemInternal
+)
 $ErrorActionPreference = 'Continue'
 $LogDir = 'C:\WinSheng\logs'
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
@@ -19,8 +22,180 @@ function Write-Ckpt([string]$Msg) {
     } catch {}
 }
 
-Write-Ckpt 'STEP0_START'
-# Immediately disarm the one-shot LocalSystem boot service & legacy RunOnce so update-drivers can never loop
+$curIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$curSid      = $curIdentity.User.Value
+$isSystem    = ($curSid -eq 'S-1-5-18')
+$isAdmin     = ([Security.Principal.WindowsPrincipal]$curIdentity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+# FirstLogonCommands (fresh install) runs under the new local user account, not LocalSystem.
+# Re-launch once as NT AUTHORITY\SYSTEM so Enum\* USB3/PCIe keys, Services\USB, and TrustedInstaller
+# files all have full privileges. Falls back inline if Task Scheduler is unavailable.
+if (-not $isSystem -and -not $RunAsSystemInternal -and $isAdmin) {
+    try {
+        $taskName = 'WinShengInitSystem'
+        $scriptPath = $MyInvocation.MyCommand.Path
+        if (-not $scriptPath) { $scriptPath = 'C:\WinSheng\WinShengInit.ps1' }
+        $argList = "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$scriptPath`" -RunAsSystemInternal"
+        if ($NoReboot) { $argList += ' -NoReboot' }
+        $action    = New-ScheduledTaskAction -Execute 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -Argument $argList
+        $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+        $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 15)
+        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+        Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
+        Write-Ckpt "STEP0_RELAUNCH_SYSTEM from=$($curIdentity.Name) sid=$curSid"
+        Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
+        $deadline = (Get-Date).AddSeconds(300)
+        Start-Sleep -Seconds 2
+        while ((Get-Date) -lt $deadline) {
+            $t = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+            if (-not $t -or ($t.State -ne 'Running')) { break }
+            Start-Sleep -Seconds 2
+        }
+        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+        exit 0
+    } catch {
+        Write-Ckpt "STEP0_RELAUNCH_SYSTEM_FALLBACK err=$($_.Exception.Message)"
+        Write-Warning "[WARN] Could not re-launch as SYSTEM ($($_.Exception.Message)); continuing as $($curIdentity.Name)"
+    }
+}
+
+if (-not ('WinSheng.NativeFileOps' -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+namespace WinSheng {
+    public static class NativeFileOps {
+        public const uint MOVEFILE_REPLACE_EXISTING      = 0x00000001u;
+        public const uint MOVEFILE_DELAY_UNTIL_REBOOT    = 0x00000004u;
+        private const uint GENERIC_READ_WRITE            = 0xC0000000u;
+        private const uint FILE_SHARE_READ_WRITE         = 0x00000003u;
+        private const uint OPEN_EXISTING                 = 3u;
+        private const uint IOCTL_DISK_SET_DISK_ATTRIBUTES = 0x0007C0F4u;
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        public static extern bool MoveFileExW(string lpExistingFileName, string lpNewFileName, uint dwFlags);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool DeviceIoControl(IntPtr hDevice, uint dwIoControlCode, byte[] lpInBuffer, uint nInBufferSize, byte[] lpOutBuffer, uint nOutBufferSize, out uint lpBytesReturned, IntPtr lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        public static int SetDiskOfflineReadOnlyPersist(int diskNumber) {
+            IntPtr h = CreateFileW(@"\\.\PhysicalDrive" + diskNumber, GENERIC_READ_WRITE, FILE_SHARE_READ_WRITE, IntPtr.Zero, OPEN_EXISTING, 0u, IntPtr.Zero);
+            if (h == IntPtr.Zero || h == new IntPtr(-1)) {
+                return Marshal.GetLastWin32Error();
+            }
+            try {
+                byte[] buf = new byte[40]; // sizeof(SET_DISK_ATTRIBUTES) = 40
+                buf[0]  = 40; // Version
+                buf[4]  = 1;  // Persist = TRUE (sets OfflineReason = User)
+                buf[8]  = 3;  // Attributes = DISK_ATTRIBUTE_OFFLINE (1) | DISK_ATTRIBUTE_READ_ONLY (2)
+                buf[16] = 3;  // AttributesMask = 3
+                uint returned;
+                if (!DeviceIoControl(h, IOCTL_DISK_SET_DISK_ATTRIBUTES, buf, 40u, null, 0u, out returned, IntPtr.Zero)) {
+                    return Marshal.GetLastWin32Error();
+                }
+                return 0;
+            } finally {
+                CloseHandle(h);
+            }
+        }
+    }
+}
+"@
+}
+
+function Grant-AdminFileAccess([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    # Locale-independent well-known SIDs: *S-1-5-32-544 (Administrators), *S-1-5-18 (SYSTEM)
+    & takeown.exe /f $Path /a 2>&1 | Out-Null
+    & icacls.exe $Path /grant '*S-1-5-32-544:F' '*S-1-5-18:F' 2>&1 | Out-Null
+}
+
+function Install-ProtectedFile {
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+    $srcHash = (Get-FileHash -LiteralPath $Source -Algorithm SHA256).Hash
+    if (Test-Path -LiteralPath $Destination) {
+        try {
+            $dstHash = (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash
+            if ($dstHash -eq $srcHash) {
+                return [pscustomobject]@{ Status = 'UpToDate'; Hash = $srcHash; Error = $null }
+            }
+        } catch {}
+    } else {
+        $dstDir = Split-Path -Path $Destination -Parent
+        if ($dstDir -and -not (Test-Path -LiteralPath $dstDir)) {
+            New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+        }
+    }
+
+    # Attempt 1: direct copy
+    try {
+        Copy-Item -LiteralPath $Source -Destination $Destination -Force -ErrorAction Stop
+        if ((Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash -eq $srcHash) {
+            return [pscustomobject]@{ Status = 'Copied'; Hash = $srcHash; Error = $null }
+        }
+    } catch {}
+
+    # Attempt 2: take ownership from TrustedInstaller + grant Administrators/SYSTEM Full Control, then retry copy
+    Grant-AdminFileAccess $Destination
+    try {
+        Copy-Item -LiteralPath $Source -Destination $Destination -Force -ErrorAction Stop
+        if ((Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash -eq $srcHash) {
+            return [pscustomobject]@{ Status = 'CopiedAfterAcl'; Hash = $srcHash; Error = $null }
+        }
+    } catch {}
+
+    # Attempt 3: atomic same-directory rename of in-use DLL/SYS (e.g. loaded by dwm.exe/explorer.exe)
+    # + copy new file in place + schedule old file deletion on next reboot
+    $oldTmp = "${Destination}.winsheng_old.$PID"
+    try {
+        if (Test-Path -LiteralPath $oldTmp) {
+            Grant-AdminFileAccess $oldTmp
+            Remove-Item -LiteralPath $oldTmp -Force -ErrorAction SilentlyContinue
+        }
+        [System.IO.File]::Move($Destination, $oldTmp)
+        try {
+            Copy-Item -LiteralPath $Source -Destination $Destination -Force -ErrorAction Stop
+        } catch {
+            if (-not (Test-Path -LiteralPath $Destination) -and (Test-Path -LiteralPath $oldTmp)) {
+                [System.IO.File]::Move($oldTmp, $Destination)
+            }
+            throw
+        }
+        [WinSheng.NativeFileOps]::MoveFileExW($oldTmp, $null, [WinSheng.NativeFileOps]::MOVEFILE_DELAY_UNTIL_REBOOT) | Out-Null
+        if ((Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash -eq $srcHash) {
+            return [pscustomobject]@{ Status = 'ReplacedViaRename'; Hash = $srcHash; Error = $null }
+        }
+    } catch {}
+
+    # Attempt 4: stage sibling copy and schedule PendingFileRenameOperations replacement on next reboot
+    $newTmp = "${Destination}.winsheng_new"
+    try {
+        Copy-Item -LiteralPath $Source -Destination $newTmp -Force -ErrorAction Stop
+        $flags = [WinSheng.NativeFileOps]::MOVEFILE_REPLACE_EXISTING -bor [WinSheng.NativeFileOps]::MOVEFILE_DELAY_UNTIL_REBOOT
+        if ([WinSheng.NativeFileOps]::MoveFileExW($newTmp, $Destination, $flags)) {
+            return [pscustomobject]@{ Status = 'ScheduledOnReboot'; Hash = $srcHash; Error = $null }
+        }
+        $lastErr = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        return [pscustomobject]@{ Status = 'Failed'; Hash = $srcHash; Error = "MoveFileExW failed (win32=$lastErr)" }
+    } catch {
+        return [pscustomobject]@{ Status = 'Failed'; Hash = $srcHash; Error = $_.Exception.Message }
+    }
+}
+
+$script:PendingFileReboot = $false
+$script:FileUpdateErrors  = 0
+
+Write-Ckpt "STEP0_START user=$($curIdentity.Name) sid=$curSid"
+# Immediately disarm the one-shot LocalSystem boot service & legacy RunOnce so init can never loop
 reg delete "HKLM\SYSTEM\CurrentControlSet\Services\WinShengInit" /f 2>$null | Out-Null
 Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce' -Name '!WinShengDriverUpdate','WinShengDriverUpdate','!WinShengTelemetry' -ErrorAction SilentlyContinue
 Start-Transcript -Path $InitLog -Append
@@ -39,15 +214,26 @@ powercfg /setdcvalueindex SCHEME_CURRENT SUB_BATTERY BATACTIONCRIT 3 | Out-Null
 powercfg /setacvalueindex SCHEME_CURRENT SUB_BATTERY BATACTIONCRIT 0 | Out-Null
 powercfg /setactive SCHEME_CURRENT | Out-Null
 bcdedit /set testsigning on | Out-Null
+if (Test-Path 'C:\WinSheng\tools\WinShengGptFix.exe') {
+    $gfRes = Install-ProtectedFile -Source 'C:\WinSheng\tools\WinShengGptFix.exe' -Destination 'C:\Windows\System32\WinShengGptFix.exe'
+    if ($gfRes.Status -eq 'Failed') {
+        Write-Warning "[WARN] Failed updating WinShengGptFix.exe: $($gfRes.Error)"
+    }
+}
 if (Test-Path 'C:\Windows\System32\WinShengGptFix.exe') {
     & 'C:\Windows\System32\WinShengGptFix.exe'
 } elseif (Test-Path 'C:\WinSheng\tools\WinShengGptFix.exe') {
-    Copy-Item 'C:\WinSheng\tools\WinShengGptFix.exe' 'C:\Windows\System32\WinShengGptFix.exe' -Force -ErrorAction SilentlyContinue
-    & 'C:\Windows\System32\WinShengGptFix.exe'
+    & 'C:\WinSheng\tools\WinShengGptFix.exe'
 }
 $gptGuardPs1 = 'C:\WinSheng\Configure-GptGuard.ps1'
 if ((Test-Path $gptGuardPs1) -and (Test-Path 'C:\WinSheng\drivers\WinShengGptGuard\WinShengGptGuard.sys')) {
-    & $gptGuardPs1 -Install -Status
+    try {
+        & $gptGuardPs1 -Install -Status
+    } catch {
+        Write-Ckpt "STEP1_GPTGUARD_ERR $($_.Exception.Message)"
+        Write-Warning "[WARN] Configure-GptGuard.ps1 failed (continuing init): $($_.Exception.Message)"
+        $script:FileUpdateErrors++
+    }
 }
 
 # 2. Trust WinSheng test-signing certificate
@@ -59,35 +245,42 @@ if ($cert) {
     Write-Host "[CERT] Trusted $($cert.FullName)"
 }
 
-# 3. Ensure authentic sheng firmware & GPU/Video UMDs are in place (NEVER overwrite identical files!)
+# 3. Ensure authentic sheng firmware & GPU/Video UMDs are in place (SHA256-checked, TrustedInstaller & in-use safe)
 Write-Ckpt 'STEP3_FW'
 if (Test-Path 'C:\WinSheng\firmware') {
     $fwSrcRoot = (Resolve-Path 'C:\WinSheng\firmware').Path.TrimEnd('\')
-    $fwCopied = 0
-    $fwSkipped = 0
+    $fwCopied = 0; $fwReplaced = 0; $fwScheduled = 0; $fwSkipped = 0; $fwFailed = 0
     Get-ChildItem $fwSrcRoot -Recurse -File | ForEach-Object {
         $rel = $_.FullName.Substring($fwSrcRoot.Length + 1)
         $dst = Join-Path 'C:\Windows\System32\drivers' $rel
-        $need = (-not (Test-Path $dst)) -or ((Get-Item $dst).Length -ne $_.Length)
-        if ($need) {
-            $dstDir = Split-Path $dst -Parent
-            if (-not (Test-Path $dstDir)) { New-Item -ItemType Directory -Force -Path $dstDir | Out-Null }
-            Copy-Item $_.FullName $dst -Force -ErrorAction SilentlyContinue
-            $fwCopied++
-        } else {
-            $fwSkipped++
+        $res = Install-ProtectedFile -Source $_.FullName -Destination $dst
+        switch ($res.Status) {
+            'UpToDate'          { $fwSkipped++ }
+            'Copied'            { $fwCopied++ }
+            'CopiedAfterAcl'    { $fwCopied++; Write-Host "[FW] Updated $rel (after Admin ACL)" }
+            'ReplacedViaRename' { $fwReplaced++; $script:PendingFileReboot = $true; Write-Host "[FW] Replaced in-use $rel via atomic rename" }
+            'ScheduledOnReboot' { $fwScheduled++; $script:PendingFileReboot = $true; Write-Host "[FW] Scheduled $rel for reboot replacement" }
+            default             { $fwFailed++; $script:FileUpdateErrors++; Write-Warning "[ERROR][FW] Failed updating ${dst}: $($res.Error)" }
         }
     }
-    Write-Host "[FW] Verified sheng firmware in System32\drivers (copied=$fwCopied skipped=$fwSkipped)"
+    Write-Host "[FW] Verified sheng firmware in System32\drivers (copied=$fwCopied replaced=$fwReplaced scheduled=$fwScheduled skipped=$fwSkipped failed=$fwFailed)"
 }
 Write-Ckpt 'STEP4_UMD'
 if (Test-Path 'C:\WinSheng\umd') {
+    $u64Copied = 0; $u64Replaced = 0; $u64Scheduled = 0; $u64Skipped = 0; $u64Failed = 0
     Get-ChildItem 'C:\WinSheng\umd' -File | ForEach-Object {
         $dst = Join-Path 'C:\Windows\System32' $_.Name
-        if (-not (Test-Path $dst) -or (Get-Item $dst).Length -ne $_.Length) {
-            Copy-Item $_.FullName $dst -Force -ErrorAction SilentlyContinue
+        $res = Install-ProtectedFile -Source $_.FullName -Destination $dst
+        switch ($res.Status) {
+            'UpToDate'          { $u64Skipped++ }
+            'Copied'            { $u64Copied++; Write-Host "[UMD] Copied $($_.Name) -> System32" }
+            'CopiedAfterAcl'    { $u64Copied++; Write-Host "[UMD] Copied $($_.Name) -> System32 (after Admin ACL)" }
+            'ReplacedViaRename' { $u64Replaced++; $script:PendingFileReboot = $true; Write-Host "[UMD] Replaced in-use $($_.Name) in System32 via atomic rename (reboot recommended)" }
+            'ScheduledOnReboot' { $u64Scheduled++; $script:PendingFileReboot = $true; Write-Host "[UMD] Scheduled $($_.Name) in System32 for reboot replacement" }
+            default             { $u64Failed++; $script:FileUpdateErrors++; Write-Warning "[ERROR][UMD] Failed updating ${dst}: $($res.Error)" }
         }
     }
+    if ($u64Failed -gt 0) { Write-Ckpt "STEP4_UMD64_FAIL count=$u64Failed" }
     $icd = 'C:\Windows\System32\freedreno_icd.aarch64.json'
     if (Test-Path $icd) {
         reg add "HKLM\SOFTWARE\Khronos\Vulkan\Drivers" /v $icd /t REG_DWORD /d 0 /f | Out-Null
@@ -97,15 +290,23 @@ if (Test-Path 'C:\WinSheng\umd') {
         Start-Process -FilePath 'C:\Windows\System32\regsvr32.exe' -ArgumentList '/s', $mft -Wait -NoNewWindow
         Write-Host "[MFT] Registered 64-bit WinQcomIrisMft.dll (SM8550 Iris v3 H.264/HEVC/VP9/AV1)"
     }
-    Write-Host "[UMD] Verified 64-bit ARM64X D3D11/D3D12/Vulkan/OpenGL/Iris UMDs in System32"
+    Write-Host "[UMD] Verified 64-bit ARM64X D3D11/D3D12/Vulkan/OpenGL/Iris UMDs in System32 (copied=$u64Copied replaced=$u64Replaced scheduled=$u64Scheduled skipped=$u64Skipped failed=$u64Failed)"
 }
 if (Test-Path 'C:\WinSheng\umd_x86') {
+    $u32Copied = 0; $u32Replaced = 0; $u32Scheduled = 0; $u32Skipped = 0; $u32Failed = 0
     Get-ChildItem 'C:\WinSheng\umd_x86' -File | ForEach-Object {
         $dst = Join-Path 'C:\Windows\SysWOW64' $_.Name
-        if (-not (Test-Path $dst) -or (Get-Item $dst).Length -ne $_.Length) {
-            Copy-Item $_.FullName $dst -Force -ErrorAction SilentlyContinue
+        $res = Install-ProtectedFile -Source $_.FullName -Destination $dst
+        switch ($res.Status) {
+            'UpToDate'          { $u32Skipped++ }
+            'Copied'            { $u32Copied++; Write-Host "[UMD32] Copied $($_.Name) -> SysWOW64" }
+            'CopiedAfterAcl'    { $u32Copied++; Write-Host "[UMD32] Copied $($_.Name) -> SysWOW64 (after Admin ACL)" }
+            'ReplacedViaRename' { $u32Replaced++; $script:PendingFileReboot = $true; Write-Host "[UMD32] Replaced in-use $($_.Name) in SysWOW64 via atomic rename (reboot recommended)" }
+            'ScheduledOnReboot' { $u32Scheduled++; $script:PendingFileReboot = $true; Write-Host "[UMD32] Scheduled $($_.Name) in SysWOW64 for reboot replacement" }
+            default             { $u32Failed++; $script:FileUpdateErrors++; Write-Warning "[ERROR][UMD32] Failed updating ${dst}: $($res.Error)" }
         }
     }
+    if ($u32Failed -gt 0) { Write-Ckpt "STEP4_UMD32_FAIL count=$u32Failed" }
     Remove-Item 'C:\Windows\System32\d3d10umd.dll', 'C:\Windows\System32\libglapi.dll' -Force -ErrorAction SilentlyContinue
     Remove-Item 'C:\Windows\SysWOW64\d3d10umd_x86.dll', 'C:\Windows\SysWOW64\libglapi_x86.dll', 'C:\Windows\SysWOW64\libglapi.dll' -Force -ErrorAction SilentlyContinue
     $icd32 = 'C:\Windows\SysWOW64\freedreno_icd.x86.json'
@@ -117,7 +318,7 @@ if (Test-Path 'C:\WinSheng\umd_x86') {
         Start-Process -FilePath 'C:\Windows\SysWOW64\regsvr32.exe' -ArgumentList '/s', $mft32 -Wait -NoNewWindow
         Write-Host "[MFT] Registered 32-bit WOW64 WinQcomIrisMft_x86.dll"
     }
-    Write-Host "[UMD] Verified 32-bit x86 WOW64 D3D11/D3D12/Vulkan/OpenGL/Iris UMDs in SysWOW64"
+    Write-Host "[UMD] Verified 32-bit x86 WOW64 D3D11/D3D12/Vulkan/OpenGL/Iris UMDs in SysWOW64 (copied=$u32Copied replaced=$u32Replaced scheduled=$u32Scheduled skipped=$u32Skipped failed=$u32Failed)"
 }
 
 # Ensure no debug UMD logging toggle is left active in production
@@ -145,8 +346,13 @@ Write-Ckpt "STEP5C_WCN7850_PM"
 $wcnPmScript = 'C:\WinSheng\FixWcn7850PciePm.ps1'
 if (Test-Path $wcnPmScript) {
     Write-Host "[WIFI] Hardening WCN7850 PCIe/NDIS power management ($wcnPmScript)..."
-    & $wcnPmScript -NoReboot
-    Write-Host "[WIFI] WCN7850 PCIe/NDIS power management hardened (exit=$LASTEXITCODE)."
+    try {
+        & $wcnPmScript -NoReboot
+        Write-Host "[WIFI] WCN7850 PCIe/NDIS power management hardened (exit=$LASTEXITCODE)."
+    } catch {
+        Write-Ckpt "STEP5C_WCN7850_ERR $($_.Exception.Message)"
+        Write-Warning "[WARN] FixWcn7850PciePm.ps1 failed (continuing init): $($_.Exception.Message)"
+    }
 } else {
     Write-Host "[WARN] FixWcn7850PciePm.ps1 not found at $wcnPmScript"
 }
@@ -167,22 +373,85 @@ Write-Ckpt "STEP5D_USB3_PM"
 reg add "HKLM\SYSTEM\CurrentControlSet\Control\usbflags" /v DisableHCS0Idle /t REG_DWORD /d 1 /f | Out-Null
 reg add "HKLM\SYSTEM\CurrentControlSet\Services\USB\Parameters" /v DisableLPM /t REG_DWORD /d 1 /f | Out-Null
 reg add "HKLM\SYSTEM\CurrentControlSet\Services\USBHUB3\Parameters" /v DisableLPM /t REG_DWORD /d 1 /f | Out-Null
+$usbWdfTotal = 0; $usbWdfOk = 0
+$usbD3Total  = 0; $usbD3Ok  = 0
 foreach ($usbNode in @(
     'HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\QCOM0C8B\*',
     'HKLM:\SYSTEM\CurrentControlSet\Enum\URS\VEN_QCOM&DEV_0C8B*\*',
     'HKLM:\SYSTEM\CurrentControlSet\Enum\USB\ROOT_HUB30\*'
 )) {
     Get-Item -Path $usbNode -ErrorAction SilentlyContinue | ForEach-Object {
+        $usbWdfTotal++
         $wdf = Join-Path $_.PSPath 'Device Parameters\WDF'
         New-Item -Path $wdf -Force -ErrorAction SilentlyContinue | Out-Null
         Set-ItemProperty -Path $wdf -Name IdleInWorkingState -Type DWord -Value 0 -ErrorAction SilentlyContinue
+        $vWdf = (Get-ItemProperty -Path $wdf -Name IdleInWorkingState -ErrorAction SilentlyContinue).IdleInWorkingState
+        if ($vWdf -eq 0) { $usbWdfOk++ } else { Write-Warning "[WARN][USB3] Failed setting IdleInWorkingState=0 at $wdf" }
+
         $d3 = Join-Path $_.PSPath 'Device Parameters\e5b3b5ac-9725-4f78-963f-03dfb1d828c7'
         if (Test-Path $d3) {
+            $usbD3Total++
             Set-ItemProperty -Path $d3 -Name D3ColdSupported -Type DWord -Value 0 -ErrorAction SilentlyContinue
+            $vD3 = (Get-ItemProperty -Path $d3 -Name D3ColdSupported -ErrorAction SilentlyContinue).D3ColdSupported
+            if ($vD3 -eq 0) { $usbD3Ok++ } else { Write-Warning "[WARN][USB3] Failed setting D3ColdSupported=0 at $d3" }
         }
     }
 }
-Write-Host "[USB3] Disabled xHCI/URS/RootHub S0 D3 idle and USB 3.0 U1/U2 LPM."
+$vHcIdle  = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\usbflags' -Name DisableHCS0Idle -ErrorAction SilentlyContinue).DisableHCS0Idle
+$vUsbLpm  = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\USB\Parameters' -Name DisableLPM -ErrorAction SilentlyContinue).DisableLPM
+$vHub3Lpm = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\USBHUB3\Parameters' -Name DisableLPM -ErrorAction SilentlyContinue).DisableLPM
+Write-Ckpt "STEP5D_USB3_VERIFY hcIdle=$vHcIdle usbLpm=$vUsbLpm hub3Lpm=$vHub3Lpm wdf=$usbWdfOk/$usbWdfTotal d3=$usbD3Ok/$usbD3Total"
+Write-Host "[USB3] Verified USB3 PM hardening: DisableHCS0Idle=$vHcIdle USB\DisableLPM=$vUsbLpm USBHUB3\DisableLPM=$vHub3Lpm WDF=$usbWdfOk/$usbWdfTotal D3Cold=$usbD3Ok/$usbD3Total"
+if (($vHcIdle -ne 1) -or ($vHub3Lpm -ne 1) -or ($usbWdfTotal -gt 0 -and $usbWdfOk -lt $usbWdfTotal)) {
+    Write-Warning "[WARN][USB3] One or more USB3 PM registry keys failed verification; check permissions."
+}
+
+# 4e. Pin non-boot Android UFS LUNs (LUN 1..5) persistently Offline+ReadOnly (OfflineReason=User),
+#     then switch SanPolicy to OnlineAll (1) so fixed-media USB drives/SSDs auto-mount online+writable
+#     without exposing Android UFS firmware partitions. Falls back to SanPolicy=4 if pinning fails.
+Write-Ckpt "STEP5E_SAN_USB"
+try {
+    $ufsNonBoot = @(Get-Disk -ErrorAction SilentlyContinue | Where-Object { ($_.BusType -eq 'UFS') -and (-not $_.IsBoot) -and (-not $_.IsSystem) })
+    $ufsPinned = 0
+    foreach ($d in $ufsNonBoot) {
+        if ($d.IsOffline -and $d.IsReadOnly -and ($d.OfflineReason -eq 'User')) {
+            $ufsPinned++
+            continue
+        }
+        $rc = [WinSheng.NativeFileOps]::SetDiskOfflineReadOnlyPersist([int]$d.Number)
+        if ($rc -ne 0) {
+            Write-Warning "[WARN][SAN] SetDiskOfflineReadOnlyPersist(Disk $($d.Number)) win32=$rc"
+        }
+    }
+    if ($ufsNonBoot.Count -gt 0) {
+        Update-HostStorageCache -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 300
+        $ufsPinned = @(Get-Disk -ErrorAction SilentlyContinue | Where-Object {
+            ($_.BusType -eq 'UFS') -and (-not $_.IsBoot) -and (-not $_.IsSystem) -and $_.IsOffline -and ($_.OfflineReason -eq 'User')
+        }).Count
+    }
+
+    $activeSanPolicy = 4
+    if (($ufsNonBoot.Count -gt 0) -and ($ufsPinned -eq $ufsNonBoot.Count)) {
+        reg add "HKLM\SYSTEM\CurrentControlSet\Services\partmgr\Parameters" /v SanPolicy /t REG_DWORD /d 1 /f | Out-Null
+        "san policy=OnlineAll" | diskpart | Out-Null
+        $activeSanPolicy = 1
+        Write-Host "[SAN] Pinned $ufsPinned/$($ufsNonBoot.Count) non-boot UFS LUNs Offline+ReadOnly (User); enabled SanPolicy=1 (OnlineAll) for USB fixed disks."
+    } else {
+        Write-Host "[SAN] Kept SanPolicy=4 (OfflineInternal) because non-boot UFS pin count was $ufsPinned/$($ufsNonBoot.Count)."
+    }
+
+    $usbOnlined = 0
+    $usbDisks = @(Get-Disk -ErrorAction SilentlyContinue | Where-Object { $_.BusType -eq 'USB' })
+    foreach ($u in $usbDisks) {
+        if ($u.IsReadOnly) { Set-Disk -Number $u.Number -IsReadOnly $false -ErrorAction SilentlyContinue }
+        if ($u.IsOffline)  { Set-Disk -Number $u.Number -IsOffline  $false -ErrorAction SilentlyContinue; $usbOnlined++ }
+    }
+    Write-Ckpt "STEP5E_SAN_USB_DONE ufsPinned=$ufsPinned/$($ufsNonBoot.Count) sanPolicy=$activeSanPolicy usbOnlined=$usbOnlined"
+} catch {
+    Write-Ckpt "STEP5E_SAN_USB_ERR $($_.Exception.Message)"
+    Write-Warning "[WARN][SAN] USB/SAN setup encountered an error (continuing): $($_.Exception.Message)"
+}
 
 # 5. Collect full PnP, GPU, Audio, Input, and Perf telemetry
 Write-Ckpt "STEP6_TELEMETRY"
@@ -209,9 +478,15 @@ foreach ($lf in @(
     if (Test-Path $srcLog) { Copy-Item $srcLog (Join-Path $LogDir $lf) -Force -ErrorAction SilentlyContinue }
 }
 
+if ($script:PendingFileReboot) {
+    Write-Host "[INFO] One or more in-use system binaries were replaced/scheduled; reboot is required for running processes (dwm.exe/explorer.exe) to load the updated binaries."
+}
+if ($script:FileUpdateErrors -gt 0) {
+    Write-Warning "[WARN] WinShengInit completed with $($script:FileUpdateErrors) file update error(s); check $InitLog."
+}
 Write-Host "=== WinSheng Unattended Init Complete ==="
 Stop-Transcript
-Write-Ckpt "STEP9_DONE"
+Write-Ckpt "STEP9_DONE errs=$($script:FileUpdateErrors) pendingReboot=$($script:PendingFileReboot)"
 
 # 6. Mirror telemetry to FAT32 WINSTAGE volume (if mounted) & run unattended E2E stress if flagged
 $stageDrv = $null
@@ -235,8 +510,9 @@ if (Test-Path 'C:\WinSheng\winsheng_e2e_stress.flag') {
     Remove-Item 'C:\WinSheng\winsheng_e2e_stress.flag' -Force -ErrorAction SilentlyContinue
     $runStress = $true
 }
-# Clear any RunOnce entries before rebooting so update-drivers can never loop
+# Clear any RunOnce / one-shot SYSTEM task entries before rebooting so update-drivers/init can never loop
 Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce' -Name '!WinShengDriverUpdate','WinShengDriverUpdate','!WinShengTelemetry' -ErrorAction SilentlyContinue
+Unregister-ScheduledTask -TaskName 'WinShengInitSystem' -Confirm:$false -ErrorAction SilentlyContinue
 
 if ($runStress) {
     if (Test-Path 'C:\WinSheng\WinShengStress.ps1') {

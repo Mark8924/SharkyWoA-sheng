@@ -302,6 +302,9 @@ if not errorlevel 1 (
     reg add "HKLM\\OFF_SYS\\ControlSet001\\Control\\Session Manager\\Power" /v HiberbootEnabled /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
     reg add "HKLM\\OFF_SYS\\ControlSet001\\Control\\Power" /v HibernateEnabled /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
     reg add "HKLM\\OFF_SYS\\ControlSet001\\Control\\Power" /v HibernateEnabledDefault /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
+    reg add "HKLM\\OFF_SYS\\ControlSet001\\Control\\usbflags" /v DisableHCS0Idle /t REG_DWORD /d 1 /f >> "%LOG%" 2>&1
+    reg add "HKLM\\OFF_SYS\\ControlSet001\\Services\\USB\\Parameters" /v DisableLPM /t REG_DWORD /d 1 /f >> "%LOG%" 2>&1
+    reg add "HKLM\\OFF_SYS\\ControlSet001\\Services\\USBHUB3\\Parameters" /v DisableLPM /t REG_DWORD /d 1 /f >> "%LOG%" 2>&1
     if exist "W:\\Windows\\System32\\drivers\\WinShengGptGuard.sys" (
         if exist X:\\Windows\\System32\\WinShengGptFix.exe (
             X:\\Windows\\System32\\WinShengGptFix.exe --install-filter OFF_SYS\\ControlSet001 >> "%LOG%" 2>&1
@@ -580,6 +583,9 @@ if not errorlevel 1 (
     reg add "HKLM\\OFF_SYS\\ControlSet001\\Control\\Session Manager\\Power" /v HiberbootEnabled /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
     reg add "HKLM\\OFF_SYS\\ControlSet001\\Control\\Power" /v HibernateEnabled /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
     reg add "HKLM\\OFF_SYS\\ControlSet001\\Control\\Power" /v HibernateEnabledDefault /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
+    reg add "HKLM\\OFF_SYS\\ControlSet001\\Control\\usbflags" /v DisableHCS0Idle /t REG_DWORD /d 1 /f >> "%LOG%" 2>&1
+    reg add "HKLM\\OFF_SYS\\ControlSet001\\Services\\USB\\Parameters" /v DisableLPM /t REG_DWORD /d 1 /f >> "%LOG%" 2>&1
+    reg add "HKLM\\OFF_SYS\\ControlSet001\\Services\\USBHUB3\\Parameters" /v DisableLPM /t REG_DWORD /d 1 /f >> "%LOG%" 2>&1
     reg add "HKLM\\OFF_SYS\\ControlSet001\\Services\\WinShengInit" /v Type /t REG_DWORD /d 16 /f >> "%LOG%" 2>&1
     reg add "HKLM\\OFF_SYS\\ControlSet001\\Services\\WinShengInit" /v Start /t REG_DWORD /d 2 /f >> "%LOG%" 2>&1
     reg add "HKLM\\OFF_SYS\\ControlSet001\\Services\\WinShengInit" /v ErrorControl /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
