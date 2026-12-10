@@ -514,10 +514,11 @@ try {
             ) -join "`r`n"
             Set-Content -LiteralPath $smVbs -Value $vbsBody -Encoding Ascii
 
-            # Locale-independent BUILTIN\Users (S-1-5-32-545) so every interactive desktop user gets the tray icon at logon
+            # Locale-independent BUILTIN\Users (S-1-5-32-545) with Highest RunLevel (zero-UAC)
+            # so posture switching (PNP0C60 + HKLM SlatePolicy) works directly from the tray menu.
             $usersGroup = (New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')).Translate([System.Security.Principal.NTAccount]).Value
             $smTrigger   = New-ScheduledTaskTrigger -AtLogOn
-            $smPrincipal = New-ScheduledTaskPrincipal -GroupId $usersGroup -RunLevel Limited
+            $smPrincipal = New-ScheduledTaskPrincipal -GroupId $usersGroup -RunLevel Highest
             $smAction    = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\wscript.exe" -Argument "//B //Nologo `"$smVbs`""
             $smSettings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([timespan]::Zero) -MultipleInstances IgnoreNew -RestartInterval (New-TimeSpan -Minutes 1) -RestartCount 5
             Register-ScheduledTask -TaskName $smTask -Trigger $smTrigger -Action $smAction -Principal $smPrincipal -Settings $smSettings -Force -ErrorAction Stop | Out-Null
