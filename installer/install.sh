@@ -41,7 +41,7 @@ Usage: ./install.sh [options]
   --action install|update-drivers
                             Action: fresh install or update all drivers + UEFI (default: interactive prompt)
   --update-drivers          Shorthand for --action update-drivers (update all drivers + UEFI)
-  --ram 8|12                Tablet RAM variant: 8GB or 12GB (selects UEFI memory map, default: interactive prompt)
+  --ram 8|12|16             Tablet RAM variant (selects UEFI memory map, default: interactive prompt)
   --mode dual|single        Layout mode (default: interactive prompt)
   --win-gb <GB>             Windows partition size in GB for dual-boot fresh install (default: 64)
   --repartition yes|no      Resize userdata in dual-boot fresh install (default: yes)
@@ -51,7 +51,7 @@ Usage: ./install.sh [options]
   --iso <path/to/win11.iso> Path to local Windows 11 ARM64 ISO (if omitted, can auto-download en-US from Microsoft CDN)
   --download-iso            Automatically download official en-US Windows 11 ARM64 ISO from Microsoft CDN
   --index <N>               WIM edition index for fresh install (default: auto-detect Pro / IoT Enterprise LTSC from ISO)
-  --uefi <path/to/uefi.img> Override UEFI image (default: dist/UEFI-sheng.img or dist/UEFI-sheng-12gb.img)
+  --uefi <path/to/uefi.img> Override UEFI image (default: selected dist/UEFI-sheng image)
   --flash-uefi dualboot|auto|legacy-slot|no
                             UEFI flash mode:
                               dualboot    = (recommended permanent install; alias: yes) Single-slot Multi-OS Sharky Boot Menu (patches active HyperOS boot_<slot> in-place inside WinPE, preserving stock HyperOS kernel & returning to Sharky Boot Menu on every reboot!)
@@ -273,10 +273,12 @@ if [[ "$NON_INTERACTIVE" == "0" ]]; then
     echo "Select tablet RAM variant / 请选择平板内存版本 (UEFI Memory Map):"
     echo "  1) 8GB RAM  (UEFI-sheng.img)"
     echo "  2) 12GB RAM (UEFI-sheng-12gb.img)"
-    read -rp "Enter choice [1/2] (default 1): " ram_choice
+    echo "  3) 16GB RAM (UEFI-sheng-16gb.img)"
+    read -rp "Enter choice [1/2/3] (default 1): " ram_choice
     case "${ram_choice:-1}" in
       1) RAM_GB="8" ;;
       2) RAM_GB="12" ;;
+      3) RAM_GB="16" ;;
       *) echo "[ERROR] Invalid choice"; exit 1 ;;
     esac
   fi
@@ -402,13 +404,15 @@ if [[ "$ACTION" != "install" && "$ACTION" != "update-drivers" ]]; then
   exit 1
 fi
 RAM_GB="${RAM_GB:-8}"
-if [[ "$RAM_GB" != "8" && "$RAM_GB" != "12" ]]; then
-  echo "[ERROR] Invalid --ram '$RAM_GB' (expected '8' or '12')."
+if [[ "$RAM_GB" != "8" && "$RAM_GB" != "12" && "$RAM_GB" != "16" ]]; then
+  echo "[ERROR] Invalid --ram '$RAM_GB' (expected '8', '12', or '16')."
   exit 1
 fi
 if [[ -z "$UEFI_IMG" ]]; then
   if [[ "$RAM_GB" == "12" ]]; then
     UEFI_IMG="$REPO_ROOT/dist/UEFI-sheng-12gb.img"
+  elif [[ "$RAM_GB" == "16" ]]; then
+    UEFI_IMG="$REPO_ROOT/dist/UEFI-sheng-16gb.img"
   else
     UEFI_IMG="$REPO_ROOT/dist/UEFI-sheng.img"
   fi
@@ -416,6 +420,8 @@ fi
 DUALBOOT_SHIM="$REPO_ROOT/dist/BootShim.Dualboot.bin"
 if [[ "$RAM_GB" == "12" ]]; then
   UEFI_FD="$REPO_ROOT/dist/SILICIUM_UEFI_12GB.fd"
+elif [[ "$RAM_GB" == "16" ]]; then
+  UEFI_FD="$REPO_ROOT/dist/SILICIUM_UEFI_16GB.fd"
 else
   UEFI_FD="$REPO_ROOT/dist/SILICIUM_UEFI.fd"
 fi

@@ -8,7 +8,7 @@ Modular open-source UEFI (**Sharky Boot Menu**), ACPI, signed ARM64 kernel drive
 > **Only prerequisite:** bring your own **Windows 11 26H2 ARM64 ISO**.
 
 > [!NOTE]
-> **RAM Variants:** The installer bundles UEFI memory maps for both **8GB RAM** (`dist/UEFI-sheng.img`) and **12GB RAM** (`dist/UEFI-sheng-12gb.img`). Select your variant interactively at launch or pass `--ram 8` / `--ram 12`. 16GB units are not yet adapted.
+> **RAM Variants:** The installer supports **8GB**, **12GB**, and **16GB** UEFI memory-map images (`dist/UEFI-sheng.img`, `dist/UEFI-sheng-12gb.img`, and `dist/UEFI-sheng-16gb.img`). Select a variant interactively or pass `--ram 8`, `--ram 12`, or `--ram 16`.
 
 ## Cloning with Submodules
 
@@ -76,6 +76,7 @@ The interactive installer supports three workflows:
 ## Local Toolchains
 
 - **UEFI**: `docker exec winuefi-builder bash /winuefi/scripts/build_local.sh` (~11s)
+- **16GB UEFI image and firmware**: Download `UEFI-sheng-16gb.img` and `SILICIUM_UEFI_16GB.fd` from the `uefi-sheng-artifacts` artifact produced by the UEFI-sheng GitHub Actions workflow, then place them in `dist/` for the installer.
 - **Adreno 740 KMD**: `bash drivers/adreno740/scripts/build_kmd_local.sh` (~4s, Clang + `lld-link` + WDK 10.0.26100 + `osslsigncode`)
 - **Modular SM8550 Drivers**: `python3 scripts/build_all_drivers.py` (~5s)
 

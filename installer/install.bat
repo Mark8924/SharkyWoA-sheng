@@ -157,7 +157,7 @@ echo   --release-dir ^<dir^>       Path to extracted SharkyWoA-sheng folder
 echo   --action install^|update-drivers
 echo                             Action: fresh install or update all drivers + UEFI ^(default: interactive prompt^)
 echo   --update-drivers          Shorthand for --action update-drivers ^(update all drivers + UEFI^)
-echo   --ram 8^|12                Tablet RAM variant: 8GB or 12GB ^(selects UEFI memory map, default: interactive prompt^)
+echo   --ram 8^|12^|16             Tablet RAM variant ^(selects UEFI memory map, default: interactive prompt^)
 echo   --mode dual^|single        Layout mode ^(default: interactive prompt^)
 echo   --win-gb ^<GB^>             Windows partition size in GB for dual-boot fresh install ^(min 32, default 64^)
 echo   --repartition yes^|no      Resize userdata in dual-boot fresh install ^(default: yes^)
@@ -167,7 +167,7 @@ echo   --pass ^<password^>         Windows password ^(empty allowed for auto-log
 echo   --iso ^<path\to\win11.iso^> Path to local Windows 11 ARM64 ISO
 echo   --download-iso            Auto-download official en-US Windows 11 ARM64 ISO from Microsoft CDN
 echo   --index ^<N^>               WIM/ESD edition index for fresh install ^(default: auto-detect Pro / IoT Enterprise LTSC^)
-echo   --uefi ^<path\to\uefi.img^> Override UEFI image ^(default: dist\UEFI-sheng.img or dist\UEFI-sheng-12gb.img^)
+echo   --uefi ^<path\to\uefi.img^> Override UEFI image ^(default: selected dist\UEFI-sheng image^)
 echo   --flash-uefi dualboot^|auto^|legacy-slot^|no  dualboot=single-slot multi-OS ^(alias: yes^), auto=in-place update, legacy-slot=2-slot, no=temp boot
 echo   --non-interactive         Do not prompt or pause ^(use CLI flags / defaults^)
 echo   --dry-run                 Generate payload and winstage.img only; do not touch tablet
@@ -313,9 +313,9 @@ if "%NON_INTERACTIVE%"=="0" (
         echo Select tablet RAM variant ^(UEFI Memory Map^):
         echo   1^) 8GB RAM  ^(UEFI-sheng.img^)
         echo   2^) 12GB RAM ^(UEFI-sheng-12gb.img^)
-        echo   Note: 16GB RAM variant is NOT supported yet.
+        echo   3^) 16GB RAM ^(UEFI-sheng-16gb.img^)
         set "RAM_CHOICE="
-        set /p "RAM_CHOICE=Enter choice [1/2] (default 1): "
+        set /p "RAM_CHOICE=Enter choice [1/2/3] (default 1): "
         call :resolve_ram_choice
         if errorlevel 1 (
             call :maybe_pause
@@ -324,8 +324,8 @@ if "%NON_INTERACTIVE%"=="0" (
     )
 )
 if not defined RAM_GB set "RAM_GB=8"
-if not "%RAM_GB%"=="8" if not "%RAM_GB%"=="12" (
-    echo [ERROR] Invalid --ram "%RAM_GB%". Expected "8" or "12" ^(16GB is not supported yet^).
+if not "%RAM_GB%"=="8" if not "%RAM_GB%"=="12" if not "%RAM_GB%"=="16" (
+    echo [ERROR] Invalid --ram "%RAM_GB%". Expected "8", "12", or "16".
     call :maybe_pause
     exit /b 1
 )
@@ -335,6 +335,8 @@ if defined UEFI_IMG_OVERRIDE (
 ) else (
     if "%RAM_GB%"=="12" (
         set "UEFI_IMG=%REPO_ROOT%\dist\UEFI-sheng-12gb.img"
+    ) else if "%RAM_GB%"=="16" (
+        set "UEFI_IMG=%REPO_ROOT%\dist\UEFI-sheng-16gb.img"
     ) else (
         set "UEFI_IMG=%REPO_ROOT%\dist\UEFI-sheng.img"
     )
@@ -343,6 +345,8 @@ for %%F in ("%UEFI_IMG%") do set "UEFI_BASENAME=%%~nxF"
 set "DUALBOOT_SHIM=%REPO_ROOT%\dist\BootShim.Dualboot.bin"
 if "%RAM_GB%"=="12" (
     set "UEFI_FD=%REPO_ROOT%\dist\SILICIUM_UEFI_12GB.fd"
+) else if "%RAM_GB%"=="16" (
+    set "UEFI_FD=%REPO_ROOT%\dist\SILICIUM_UEFI_16GB.fd"
 ) else (
     set "UEFI_FD=%REPO_ROOT%\dist\SILICIUM_UEFI.fd"
 )
@@ -936,7 +940,7 @@ echo [ERROR] SharkyWoA release files were not found next to this script!
 echo         Expected layout:
 echo           ^<SharkyWoA-sheng^>\installer\generate_payload.py
 echo           ^<SharkyWoA-sheng^>\installer\gen_dual_gpt.py
-echo           ^<SharkyWoA-sheng^>\dist\UEFI-sheng.img ^(8GB^) / UEFI-sheng-12gb.img ^(12GB^)
+echo           ^<SharkyWoA-sheng^>\dist\UEFI-sheng.img ^(8GB^) / UEFI-sheng-12gb.img ^(12GB^) / UEFI-sheng-16gb.img ^(16GB^)
 echo           ^<SharkyWoA-sheng^>\dist\drivers\
 echo         Tip: Keep this install.bat inside "SharkyWoA-sheng\installer\", or pass --release-dir ^<extracted_folder^>.
 if "%NON_INTERACTIVE%"=="1" exit /b 1
@@ -1040,7 +1044,11 @@ if "%RAM_CHOICE%"=="2" (
     set "RAM_GB=12"
     exit /b 0
 )
-echo [ERROR] Invalid choice "%RAM_CHOICE%". Enter 1 for 8GB RAM or 2 for 12GB RAM.
+if "%RAM_CHOICE%"=="3" (
+    set "RAM_GB=16"
+    exit /b 0
+)
+echo [ERROR] Invalid choice "%RAM_CHOICE%". Enter 1 for 8GB, 2 for 12GB, or 3 for 16GB RAM.
 exit /b 1
 
 :resolve_mode_choice

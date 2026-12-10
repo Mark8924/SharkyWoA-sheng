@@ -142,11 +142,12 @@ static void test_gpt_parsing_and_pelba_drift(void) {
 }
 
 static void test_real_uefi_images(void) {
-    const char *paths[2] = {
+    const char *paths[3] = {
         "dist/UEFI-sheng.img",
-        "dist/UEFI-sheng-12gb.img"
+        "dist/UEFI-sheng-12gb.img",
+        "dist/UEFI-sheng-16gb.img"
     };
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 3; i++) {
         FILE *f = fopen(paths[i], "rb");
         if (!f) {
             printf("[SKIP] real image %s not present (gitignored dist/)\n", paths[i]);
