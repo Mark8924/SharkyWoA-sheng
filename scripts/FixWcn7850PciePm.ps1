@@ -42,6 +42,14 @@
 #      or WLAN-AutoConfig) calls 0x140075468(NULL) -> ldr x0, [x0, #0x10] -> BSOD 0x1000007E
 #      (0xC0000005). Setting EnableSecondaryStation=0 cleanly disables the Secondary STA port
 #      without affecting primary Wi-Fi 7 (802.11be) or Bluetooth.
+#   6. In qcwlanhmt8380.sys (PAGE:0x14043902c..0x140439154), TxRxDpcEnable defaults to 3 (direct
+#      TX/RX DPC mode), registering ISR/DPC pairs (0x1402352d0/0x1402350d0, 0x140235550/0x140235390)
+#      that gate MSI queuing behind a per-vector ctx->dpc_pending flag and re-queue
+#      WdfInterruptQueueDpcForIsr from EvtInterruptDpc without checking its return value. Under
+#      high-rate / bursty RX on SM8550 GICv2m, a lost re-queue leaves ctx->dpc_pending stuck at 1,
+#      permanently stalling that REO2SW ring -> RXDMA2REO full -> all 222 RXDMA_SFM buffers
+#      exhausted -> whal_reo.c:968 RDDM crash (or persistent post-recovery speed collapse). Setting
+#      TxRxDpcEnable=0 switches to atomic ISR 0x1402359d0 + NICEvtInterruptDpc 0x140235720.
 param([switch]$AsSystem, [switch]$NoReboot)
 
 $ErrorActionPreference = 'Continue'
@@ -162,6 +170,7 @@ foreach ($dev in $wcnDevs) {
 #    - Keep coherent DMA rings below 4 GiB (DmaAddressWidth=35, NumOfMapRegisters=64, RxBufferBudget=4096),
 #      matching Linux mainline ath12k dma_set_coherent_mask(32) on SM8550 (Bank 1 starts at 0x8_8000_0000)
 #    - Spread RX interrupts across SM8550 BIG/PRIME cores (*RSS=1, *NumRSSQueues=4, *RssBaseProcNumber=4)
+#    - Disable direct TX/RX DPC (TxRxDpcEnable=0) to prevent REO2SW MSI lockup & whal_reo.c:968 crashes
 #    - Set RecoveryPolicy=3 (in-driver silent software recovery: avoids RecoveryPolicy=1 0x14B BSOD,
 #      RecoveryPolicy=2 uncoordinated PCIe FLR, and RecoveryPolicy=4 WdfDeviceFailedAttemptRestart PCIe0 hang)
 #    - Disable OS & driver-internal PCIe/ASPM/S0Idle/S0D3Cold/SoC-retention power states
@@ -227,6 +236,9 @@ foreach ($sub in (Get-ChildItem $netClass -ErrorAction SilentlyContinue)) {
         New-ItemProperty -Path $sub.PSPath -Name 'DmaAddressWidth'           -PropertyType DWord  -Value 35     -Force | Out-Null
         New-ItemProperty -Path $sub.PSPath -Name 'NumOfMapRegisters'         -PropertyType DWord  -Value 64     -Force | Out-Null
         New-ItemProperty -Path $sub.PSPath -Name 'RxBufferBudget'            -PropertyType DWord  -Value 4096   -Force | Out-Null
+        # Disable direct TX/RX DPC queuing (TxRxDpcEnable=3 default has a ctx->dpc_pending lockup race on SM8550
+        # GICv2m that permanently stalls REO2SW rings -> RXDMA2REO full -> SFM=222 -> whal_reo.c:968 RDDM crash)
+        New-ItemProperty -Path $sub.PSPath -Name 'TxRxDpcEnable'             -PropertyType DWord  -Value 0      -Force | Out-Null
 
         # Offload & RSS stability (hardware RSC/LSO v2 ON to cut packet/DPC rate under CPU load;
         # RSS=1 spread across SM8550 BIG/PRIME cores CPU4..7; keep Wi-Fi 7 11be enabled)
@@ -242,7 +254,7 @@ foreach ($sub in (Get-ChildItem $netClass -ErrorAction SilentlyContinue)) {
         # Clear any v1.1.10-pre MloSupportLinkNum=1 override so Wi-Fi 7 MLO uses driver default (2)
         Remove-ItemProperty -Path $sub.PSPath -Name 'MloSupportLinkNum' -ErrorAction SilentlyContinue
 
-        Log ("[OK] NIC Class hardened: {0} ({1}: DMA=35b MapReg=64 RxBudget=4096 PCIEPolicy=1 RecoveryPolicy=3 S0Idle=0 S0D3Cold=0 QPower=0 ModDTIM=1 FT=0 KeepAlive=15 SecSta=0 MAC={2} NoRet=1 RSC=1 LSO=1 RSS=1/Q4/CPU4+ Mode=0/11be AutoReboot=1)" -f $sub.PSChildName, $props.DriverDesc, $curMac)
+        Log ("[OK] NIC Class hardened: {0} ({1}: DMA=35b MapReg=64 RxBudget=4096 TxRxDpc=0 PCIEPolicy=1 RecoveryPolicy=3 S0Idle=0 S0D3Cold=0 QPower=0 ModDTIM=1 FT=0 KeepAlive=15 SecSta=0 MAC={2} NoRet=1 RSC=1 LSO=1 RSS=1/Q4/CPU4+ Mode=0/11be AutoReboot=1)" -f $sub.PSChildName, $props.DriverDesc, $curMac)
     }
 }
 
