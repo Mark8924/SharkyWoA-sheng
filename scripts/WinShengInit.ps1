@@ -453,6 +453,88 @@ try {
     Write-Warning "[WARN][SAN] USB/SAN setup encountered an error (continuing): $($_.Exception.Message)"
 }
 
+# 4f. Build & auto-register the unified bottom-right ShengSurfaceMode tray utility
+#     (Second-screen-only Touchpad/Pen Tablet switcher, Pen area & side buttons, and WN8030 keyboard backlight)
+Write-Ckpt "STEP5F_SURFACE_MODE"
+try {
+    $smDir = 'C:\WinSheng\tools\surface-mode'
+    $smSrc = Join-Path $smDir 'ShengSurfaceMode.cs'
+    $smExe = Join-Path $smDir 'ShengSurfaceMode.exe'
+    $smSha = Join-Path $smDir 'ShengSurfaceMode.cs.sha256'
+    $smVbs = Join-Path $smDir 'Run-SurfaceMode.vbs'
+    $smTask = 'Sheng M80p Surface Mode'
+
+    if ((Test-Path -LiteralPath $smSrc) -or (Test-Path -LiteralPath $smExe)) {
+        $needBuild = $false
+        $srcHash = $null
+        if (Test-Path -LiteralPath $smSrc) {
+            $srcHash = (Get-FileHash -LiteralPath $smSrc -Algorithm SHA256).Hash
+            $prevHash = if (Test-Path -LiteralPath $smSha) { (Get-Content -LiteralPath $smSha -Raw -ErrorAction SilentlyContinue).Trim() } else { '' }
+            if ((-not (Test-Path -LiteralPath $smExe)) -or ($prevHash -ne $srcHash)) {
+                $needBuild = $true
+            }
+        }
+
+        if ($needBuild) {
+            $csc = 'C:\Windows\Microsoft.NET\FrameworkArm64\v4.0.30319\csc.exe'
+            if (-not (Test-Path -LiteralPath $csc)) {
+                $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+            }
+            if (Test-Path -LiteralPath $csc) {
+                $existingTask = Get-ScheduledTask -TaskName $smTask -ErrorAction SilentlyContinue
+                if ($existingTask -and $existingTask.State -eq 'Running') {
+                    Stop-ScheduledTask -TaskName $smTask -ErrorAction SilentlyContinue
+                }
+                Get-Process ShengSurfaceMode -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+                Start-Sleep -Milliseconds 300
+                $tmpExe = Join-Path $smDir 'ShengSurfaceMode.new.exe'
+                Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue
+                $cscOut = & $csc /nologo /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/out:$tmpExe" $smSrc 2>&1
+                if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tmpExe)) {
+                    Move-Item -LiteralPath $tmpExe -Destination $smExe -Force
+                    Set-Content -LiteralPath $smSha -Value $srcHash -Encoding Ascii -NoNewline
+                    Write-Host "[TRAY] Built unified ShengSurfaceMode.exe from source."
+                } else {
+                    Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue
+                    Write-Warning "[WARN][TRAY] csc.exe build failed (rc=$LASTEXITCODE): $($cscOut -join ' ')"
+                }
+            } else {
+                Write-Warning "[WARN][TRAY] .NET csc.exe not found; cannot compile ShengSurfaceMode.cs"
+            }
+        }
+
+        if (Test-Path -LiteralPath $smExe) {
+            $vbsBody = @(
+                'Option Explicit',
+                'Dim shell, fso, exePath',
+                'Set shell = CreateObject("WScript.Shell")',
+                'Set fso = CreateObject("Scripting.FileSystemObject")',
+                'exePath = fso.GetParentFolderName(WScript.ScriptFullName) & "\ShengSurfaceMode.exe"',
+                'WScript.Quit shell.Run("""" & exePath & """", 0, True)'
+            ) -join "`r`n"
+            Set-Content -LiteralPath $smVbs -Value $vbsBody -Encoding Ascii
+
+            # Locale-independent BUILTIN\Users (S-1-5-32-545) so every interactive desktop user gets the tray icon at logon
+            $usersGroup = (New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')).Translate([System.Security.Principal.NTAccount]).Value
+            $smTrigger   = New-ScheduledTaskTrigger -AtLogOn
+            $smPrincipal = New-ScheduledTaskPrincipal -GroupId $usersGroup -RunLevel Limited
+            $smAction    = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\wscript.exe" -Argument "//B //Nologo `"$smVbs`""
+            $smSettings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([timespan]::Zero) -MultipleInstances IgnoreNew -RestartInterval (New-TimeSpan -Minutes 1) -RestartCount 5
+            Register-ScheduledTask -TaskName $smTask -Trigger $smTrigger -Action $smAction -Principal $smPrincipal -Settings $smSettings -Force -ErrorAction Stop | Out-Null
+            Write-Host "[TRAY] Registered auto-start logon task '$smTask' for $usersGroup -> $smExe"
+            Write-Ckpt "STEP5F_SURFACE_MODE_OK built=$needBuild"
+            if ($NoReboot -and (Get-Process explorer -ErrorAction SilentlyContinue)) {
+                Start-ScheduledTask -TaskName $smTask -ErrorAction SilentlyContinue
+            }
+        }
+    } else {
+        Write-Ckpt "STEP5F_SURFACE_MODE_SKIP"
+    }
+} catch {
+    Write-Ckpt "STEP5F_SURFACE_MODE_ERR $($_.Exception.Message)"
+    Write-Warning "[WARN][TRAY] ShengSurfaceMode setup failed (continuing): $($_.Exception.Message)"
+}
+
 # 5. Collect full PnP, GPU, Audio, Input, and Perf telemetry
 Write-Ckpt "STEP6_TELEMETRY"
 Get-PnpDevice | Select-Object Status, Class, FriendlyName, InstanceId, Problem | Export-Csv "$LogDir\pnp_devices.csv" -NoTypeInformation

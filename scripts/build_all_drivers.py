@@ -72,6 +72,16 @@ def main() -> int:
         if target.exists():
             shutil.rmtree(target)
         shutil.copytree(out_dir / "pkg", target)
+        if name == "NovatekTouch":
+            sm_src = drv_dir / "tools" / "surface-mode"
+            if (sm_src / "ShengSurfaceMode.cs").is_file():
+                sm_dst = ROOT / "dist" / "tools" / "surface-mode"
+                sm_dst.mkdir(parents=True, exist_ok=True)
+                for fname in ("ShengSurfaceMode.cs", "Start-SurfaceMode.ps1", "README.md"):
+                    fpath = sm_src / fname
+                    if fpath.is_file():
+                        shutil.copy2(fpath, sm_dst / fname)
+                print(f"[OK] Bundled ShengSurfaceMode sources into {sm_dst}")
     print(f"\n[OK] Packaged modular drivers into {DIST}")
     return 0
 

@@ -1117,6 +1117,21 @@ def main() -> int:
         if src_sub.is_dir():
             shutil.copytree(src_sub, ws_dir / sub, dirs_exist_ok=True, ignore=_ignore_macos_junk)
             print(f"[OK] Bundled {sub}/ from {src_sub}")
+    # Always ensure unified ShengSurfaceMode tray companion source is bundled into WinSheng\tools\surface-mode\
+    sm_dst = ws_dir / "tools" / "surface-mode"
+    if not (sm_dst / "ShengSurfaceMode.cs").is_file() and not (sm_dst / "ShengSurfaceMode.exe").is_file():
+        for sm_cand in (
+            repo_root / "drivers" / "NovatekTouch" / "tools" / "surface-mode",
+            repo_root.parent / "NovatekTouch" / "tools" / "surface-mode",
+        ):
+            if (sm_cand / "ShengSurfaceMode.cs").is_file():
+                sm_dst.mkdir(parents=True, exist_ok=True)
+                for fname in ("ShengSurfaceMode.cs", "Start-SurfaceMode.ps1", "README.md"):
+                    fpath = sm_cand / fname
+                    if fpath.is_file():
+                        shutil.copy2(fpath, sm_dst / fname)
+                print(f"[OK] Bundled unified ShengSurfaceMode tray utility from {sm_cand}")
+                break
     if flash_uefi in ("auto", "dualboot"):
         if args.uefi_img:
             if not args.uefi_img.is_file():
