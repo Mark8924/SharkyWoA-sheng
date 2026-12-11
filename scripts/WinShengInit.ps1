@@ -559,7 +559,9 @@ try {
                 Start-Sleep -Milliseconds 300
                 $tmpExe = Join-Path $smDir 'ShengSurfaceMode.new.exe'
                 Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue
-                $cscOut = & $csc /nologo /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/out:$tmpExe" $smSrc 2>&1
+                $csFiles = @(Get-ChildItem -LiteralPath $smDir -Filter '*.cs' | Sort-Object Name | ForEach-Object { $_.FullName })
+                if ($csFiles.Count -eq 0) { $csFiles = @($smSrc) }
+                $cscOut = & $csc /nologo /target:winexe /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/out:$tmpExe" @csFiles 2>&1
                 if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tmpExe)) {
                     Move-Item -LiteralPath $tmpExe -Destination $smExe -Force
                     Set-Content -LiteralPath $smSha -Value $srcHash -Encoding Ascii -NoNewline

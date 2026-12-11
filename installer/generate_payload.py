@@ -1129,7 +1129,7 @@ def main() -> int:
         ):
             if (sm_cand / "ShengSurfaceMode.cs").is_file():
                 sm_dst.mkdir(parents=True, exist_ok=True)
-                for fname in ("ShengSurfaceMode.cs", "Start-SurfaceMode.ps1", "README.md"):
+                for fname in ("ShengSurfaceMode.cs", "AudioEqForm.cs", "Start-SurfaceMode.ps1", "README.md"):
                     fpath = sm_cand / fname
                     if fpath.is_file():
                         shutil.copy2(fpath, sm_dst / fname)
