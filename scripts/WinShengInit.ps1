@@ -2,14 +2,41 @@
 # Xiaomi Pad 6S Pro 12.4 (sheng, Qualcomm SM8550, Windows 11 26H2 ARM64)
 param(
     [switch]$NoReboot,
-    [switch]$RunAsSystemInternal
+    [switch]$RunAsSystemInternal,
+    [switch]$IfPending
 )
 $ErrorActionPreference = 'Continue'
 $LogDir = 'C:\WinSheng\logs'
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+$PendingFlag = "$LogDir\init_pending.flag"
 $ts = Get-Date -Format 'yyyyMMdd_HHmmss'
 $InitLog = "$LogDir\init_$ts.log"
 $CkptLog = "$LogDir\init_ckpt.log"
+
+if ($IfPending -and (-not (Test-Path -LiteralPath $PendingFlag))) {
+    exit 0
+}
+
+# Serialize concurrent boot-service vs RunOnce fallback invocations with a global mutex
+$script:InitMutex = $null
+$script:InitMutexOwned = $false
+if (-not $RunAsSystemInternal) {
+    try {
+        $createdNew = $false
+        $script:InitMutex = New-Object System.Threading.Mutex($true, 'Global\WinShengInitMutex', [ref]$createdNew)
+        $script:InitMutexOwned = $createdNew
+        if (-not $createdNew) {
+            if (-not $script:InitMutex.WaitOne(0)) {
+                exit 0
+            }
+            $script:InitMutexOwned = $true
+        }
+    } catch {}
+    if ($IfPending -and (-not (Test-Path -LiteralPath $PendingFlag))) {
+        if ($script:InitMutexOwned -and $script:InitMutex) { try { $script:InitMutex.ReleaseMutex() } catch {} }
+        exit 0
+    }
+}
 
 function Write-Ckpt([string]$Msg) {
     try {
@@ -59,17 +86,18 @@ if (-not $isSystem -and -not $RunAsSystemInternal -and $isAdmin) {
     }
 }
 
-if (-not ('WinSheng.NativeFileOps' -as [type])) {
+if (-not ('WinSheng.InitNativeOps' -as [type])) {
     Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 namespace WinSheng {
-    public static class NativeFileOps {
+    public static class InitNativeOps {
         public const uint MOVEFILE_REPLACE_EXISTING      = 0x00000001u;
         public const uint MOVEFILE_DELAY_UNTIL_REBOOT    = 0x00000004u;
         private const uint GENERIC_READ_WRITE            = 0xC0000000u;
         private const uint FILE_SHARE_READ_WRITE         = 0x00000003u;
         private const uint OPEN_EXISTING                 = 3u;
+        private const uint IOCTL_DISK_GET_DISK_ATTRIBUTES = 0x000700F0u;
         private const uint IOCTL_DISK_SET_DISK_ATTRIBUTES = 0x0007C0F4u;
 
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
@@ -84,6 +112,25 @@ namespace WinSheng {
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool CloseHandle(IntPtr hObject);
 
+        public static int GetDiskAttributes(int diskNumber, out long attributes) {
+            attributes = 0L;
+            IntPtr h = CreateFileW(@"\\.\PhysicalDrive" + diskNumber, 0x80000000u, FILE_SHARE_READ_WRITE, IntPtr.Zero, OPEN_EXISTING, 0u, IntPtr.Zero);
+            if (h == IntPtr.Zero || h == new IntPtr(-1)) {
+                return Marshal.GetLastWin32Error();
+            }
+            try {
+                byte[] outBuf = new byte[16]; // sizeof(GET_DISK_ATTRIBUTES) = 16
+                uint returned;
+                if (!DeviceIoControl(h, IOCTL_DISK_GET_DISK_ATTRIBUTES, null, 0u, outBuf, 16u, out returned, IntPtr.Zero)) {
+                    return Marshal.GetLastWin32Error();
+                }
+                attributes = BitConverter.ToInt64(outBuf, 8);
+                return 0;
+            } finally {
+                CloseHandle(h);
+            }
+        }
+
         public static int SetDiskOfflineReadOnlyPersist(int diskNumber) {
             IntPtr h = CreateFileW(@"\\.\PhysicalDrive" + diskNumber, GENERIC_READ_WRITE, FILE_SHARE_READ_WRITE, IntPtr.Zero, OPEN_EXISTING, 0u, IntPtr.Zero);
             if (h == IntPtr.Zero || h == new IntPtr(-1)) {
@@ -92,7 +139,7 @@ namespace WinSheng {
             try {
                 byte[] buf = new byte[40]; // sizeof(SET_DISK_ATTRIBUTES) = 40
                 buf[0]  = 40; // Version
-                buf[4]  = 1;  // Persist = TRUE (sets OfflineReason = User)
+                buf[4]  = 1;  // Persist = TRUE (persists Offline+ReadOnly across reboots and SanPolicy=1)
                 buf[8]  = 3;  // Attributes = DISK_ATTRIBUTE_OFFLINE (1) | DISK_ATTRIBUTE_READ_ONLY (2)
                 buf[16] = 3;  // AttributesMask = 3
                 uint returned;
@@ -170,7 +217,7 @@ function Install-ProtectedFile {
             }
             throw
         }
-        [WinSheng.NativeFileOps]::MoveFileExW($oldTmp, $null, [WinSheng.NativeFileOps]::MOVEFILE_DELAY_UNTIL_REBOOT) | Out-Null
+        [WinSheng.InitNativeOps]::MoveFileExW($oldTmp, $null, [WinSheng.InitNativeOps]::MOVEFILE_DELAY_UNTIL_REBOOT) | Out-Null
         if ((Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash -eq $srcHash) {
             return [pscustomobject]@{ Status = 'ReplacedViaRename'; Hash = $srcHash; Error = $null }
         }
@@ -180,8 +227,8 @@ function Install-ProtectedFile {
     $newTmp = "${Destination}.winsheng_new"
     try {
         Copy-Item -LiteralPath $Source -Destination $newTmp -Force -ErrorAction Stop
-        $flags = [WinSheng.NativeFileOps]::MOVEFILE_REPLACE_EXISTING -bor [WinSheng.NativeFileOps]::MOVEFILE_DELAY_UNTIL_REBOOT
-        if ([WinSheng.NativeFileOps]::MoveFileExW($newTmp, $Destination, $flags)) {
+        $flags = [WinSheng.InitNativeOps]::MOVEFILE_REPLACE_EXISTING -bor [WinSheng.InitNativeOps]::MOVEFILE_DELAY_UNTIL_REBOOT
+        if ([WinSheng.InitNativeOps]::MoveFileExW($newTmp, $Destination, $flags)) {
             return [pscustomobject]@{ Status = 'ScheduledOnReboot'; Hash = $srcHash; Error = $null }
         }
         $lastErr = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
@@ -195,7 +242,8 @@ $script:PendingFileReboot = $false
 $script:FileUpdateErrors  = 0
 
 Write-Ckpt "STEP0_START user=$($curIdentity.Name) sid=$curSid"
-# Immediately disarm the one-shot LocalSystem boot service & legacy RunOnce so init can never loop
+# Immediately disarm the one-shot LocalSystem boot service, pending flag, & RunOnce so init can never loop
+Remove-Item -LiteralPath $PendingFlag -Force -ErrorAction SilentlyContinue
 reg delete "HKLM\SYSTEM\CurrentControlSet\Services\WinShengInit" /f 2>$null | Out-Null
 Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce' -Name '!WinShengDriverUpdate','WinShengDriverUpdate','!WinShengTelemetry' -ErrorAction SilentlyContinue
 Start-Transcript -Path $InitLog -Append
@@ -325,9 +373,11 @@ if (Test-Path 'C:\WinSheng\umd_x86') {
 Remove-Item 'C:\Users\Public\umd.log.enable' -Force -ErrorAction SilentlyContinue
 Remove-Item 'C:\ProgramData\topaz\umd.log.enable' -Force -ErrorAction SilentlyContinue
 
-# 4. Only run pnputil /add-driver /install if any PnP device actually has a problem (WinPE already injected all 13 drivers)
+# 4. Only run pnputil /add-driver /install if any present PnP device actually has a problem (WinPE already injected all 13 drivers)
 Write-Ckpt "STEP5_PNPCHECK"
-$probDevs = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.Problem -ne 0 })
+$probDevs = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object {
+    ($_.Status -eq 'Error') -or ($null -ne $_.Problem -and ([string]$_.Problem -ne 'CM_PROB_NONE') -and ([string]$_.Problem -ne '0'))
+})
 if (($probDevs.Count -gt 0) -and (Test-Path 'C:\WinSheng\drivers')) {
     Write-Ckpt "STEP5B_PNPUTIL_RUN prob=$($probDevs.Count)"
     Write-Host "[DRV] Found $($probDevs.Count) problem device(s); running pnputil /add-driver C:\WinSheng\drivers\*.inf /subdirs /install..."
@@ -382,19 +432,22 @@ foreach ($usbNode in @(
 )) {
     Get-Item -Path $usbNode -ErrorAction SilentlyContinue | ForEach-Object {
         $usbWdfTotal++
-        $wdf = Join-Path $_.PSPath 'Device Parameters\WDF'
-        New-Item -Path $wdf -Force -ErrorAction SilentlyContinue | Out-Null
-        Set-ItemProperty -Path $wdf -Name IdleInWorkingState -Type DWord -Value 0 -ErrorAction SilentlyContinue
-        $vWdf = (Get-ItemProperty -Path $wdf -Name IdleInWorkingState -ErrorAction SilentlyContinue).IdleInWorkingState
+        $dp  = Join-Path $_.PSPath 'Device Parameters'
+        $wdf = Join-Path $dp 'WDF'
+        if (-not (Test-Path -LiteralPath $wdf)) { New-Item -Path $wdf -Force -ErrorAction SilentlyContinue | Out-Null }
+        New-ItemProperty -LiteralPath $wdf -Name IdleInWorkingState -PropertyType DWord -Value 0 -Force -ErrorAction SilentlyContinue | Out-Null
+        New-ItemProperty -LiteralPath $wdf -Name WdfDirectedPowerTransitionEnable -PropertyType DWord -Value 0 -Force -ErrorAction SilentlyContinue | Out-Null
+        $vWdf = (Get-ItemProperty -LiteralPath $wdf -Name IdleInWorkingState -ErrorAction SilentlyContinue).IdleInWorkingState
         if ($vWdf -eq 0) { $usbWdfOk++ } else { Write-Warning "[WARN][USB3] Failed setting IdleInWorkingState=0 at $wdf" }
 
-        $d3 = Join-Path $_.PSPath 'Device Parameters\e5b3b5ac-9725-4f78-963f-03dfb1d828c7'
-        if (Test-Path $d3) {
-            $usbD3Total++
-            Set-ItemProperty -Path $d3 -Name D3ColdSupported -Type DWord -Value 0 -ErrorAction SilentlyContinue
-            $vD3 = (Get-ItemProperty -Path $d3 -Name D3ColdSupported -ErrorAction SilentlyContinue).D3ColdSupported
-            if ($vD3 -eq 0) { $usbD3Ok++ } else { Write-Warning "[WARN][USB3] Failed setting D3ColdSupported=0 at $d3" }
-        }
+        # Unconditionally disable D3Cold on both Device Parameters and GUID_PCI_DEVICE_PARAMETERS
+        New-ItemProperty -LiteralPath $dp -Name D3ColdSupported -PropertyType DWord -Value 0 -Force -ErrorAction SilentlyContinue | Out-Null
+        $d3 = Join-Path $dp 'e5b3b5ac-9725-4f78-963f-03dfb1d828c7'
+        if (-not (Test-Path -LiteralPath $d3)) { New-Item -Path $d3 -Force -ErrorAction SilentlyContinue | Out-Null }
+        $usbD3Total++
+        New-ItemProperty -LiteralPath $d3 -Name D3ColdSupported -PropertyType DWord -Value 0 -Force -ErrorAction SilentlyContinue | Out-Null
+        $vD3 = (Get-ItemProperty -LiteralPath $d3 -Name D3ColdSupported -ErrorAction SilentlyContinue).D3ColdSupported
+        if ($vD3 -eq 0) { $usbD3Ok++ } else { Write-Warning "[WARN][USB3] Failed setting D3ColdSupported=0 at $d3" }
     }
 }
 $vHcIdle  = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\usbflags' -Name DisableHCS0Idle -ErrorAction SilentlyContinue).DisableHCS0Idle
@@ -406,29 +459,46 @@ if (($vHcIdle -ne 1) -or ($vHub3Lpm -ne 1) -or ($usbWdfTotal -gt 0 -and $usbWdfO
     Write-Warning "[WARN][USB3] One or more USB3 PM registry keys failed verification; check permissions."
 }
 
-# 4e. Pin non-boot Android UFS LUNs (LUN 1..5) persistently Offline+ReadOnly (OfflineReason=User),
-#     then switch SanPolicy to OnlineAll (1) so fixed-media USB drives/SSDs auto-mount online+writable
-#     without exposing Android UFS firmware partitions. Falls back to SanPolicy=4 if pinning fails.
+# 4e. Pin non-boot Android UFS LUNs (LUN 1..5) persistently Offline+ReadOnly via
+#     IOCTL_DISK_SET_DISK_ATTRIBUTES (Persist=TRUE), then switch SanPolicy to OnlineAll (1)
+#     so fixed-media USB drives/SSDs auto-mount online+writable without exposing Android UFS
+#     firmware partitions. Falls back to SanPolicy=4 only if pinning genuinely fails.
+#     NOTE: Never check MSFT_Disk.OfflineReason -eq 'User' -- Windows MSFT_Disk defines
+#     OfflineReason=1 ('Policy') for user-requested offline too; verify via IOCTL_DISK_GET_DISK_ATTRIBUTES.
 Write-Ckpt "STEP5E_SAN_USB"
 try {
-    $ufsNonBoot = @(Get-Disk -ErrorAction SilentlyContinue | Where-Object { ($_.BusType -eq 'UFS') -and (-not $_.IsBoot) -and (-not $_.IsSystem) })
+    # Wait briefly for Storage Management (smphost) to warm up when launched from early boot service
+    $ufsNonBoot = @()
+    for ($waitTry = 0; $waitTry -lt 15; $waitTry++) {
+        $allDisks = @(Get-Disk -ErrorAction SilentlyContinue)
+        $ufsNonBoot = @($allDisks | Where-Object { (($_.BusType -eq 'UFS') -or ($_.BusType -eq 19)) -and (-not $_.IsBoot) -and (-not $_.IsSystem) })
+        if ($ufsNonBoot.Count -gt 0) { break }
+        Start-Sleep -Seconds 1
+    }
+
     $ufsPinned = 0
     foreach ($d in $ufsNonBoot) {
-        if ($d.IsOffline -and $d.IsReadOnly -and ($d.OfflineReason -eq 'User')) {
-            $ufsPinned++
-            continue
-        }
-        $rc = [WinSheng.NativeFileOps]::SetDiskOfflineReadOnlyPersist([int]$d.Number)
+        $diskNum = [int]$d.Number
+        $rc = [WinSheng.InitNativeOps]::SetDiskOfflineReadOnlyPersist($diskNum)
         if ($rc -ne 0) {
-            Write-Warning "[WARN][SAN] SetDiskOfflineReadOnlyPersist(Disk $($d.Number)) win32=$rc"
+            Write-Warning "[WARN][SAN] SetDiskOfflineReadOnlyPersist(Disk $diskNum) win32=$rc; trying diskpart fallback"
+            try {
+                @("select disk $diskNum", "offline disk noerr", "attributes disk set readonly noerr") | diskpart | Out-Null
+            } catch {}
+        }
+        [int64]$attrs = 0
+        $grc = [WinSheng.InitNativeOps]::GetDiskAttributes($diskNum, [ref]$attrs)
+        $bothSet = ($grc -eq 0) -and (($attrs -band 3) -eq 3)
+        if ($bothSet) {
+            $ufsPinned++
+        } else {
+            Write-Warning "[WARN][SAN] Disk $diskNum readback failed: setRc=$rc getRc=$grc attrs=0x$($attrs.ToString('X'))"
         }
     }
+
     if ($ufsNonBoot.Count -gt 0) {
         Update-HostStorageCache -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 300
-        $ufsPinned = @(Get-Disk -ErrorAction SilentlyContinue | Where-Object {
-            ($_.BusType -eq 'UFS') -and (-not $_.IsBoot) -and (-not $_.IsSystem) -and $_.IsOffline -and ($_.OfflineReason -eq 'User')
-        }).Count
     }
 
     $activeSanPolicy = 4
@@ -436,13 +506,13 @@ try {
         reg add "HKLM\SYSTEM\CurrentControlSet\Services\partmgr\Parameters" /v SanPolicy /t REG_DWORD /d 1 /f | Out-Null
         "san policy=OnlineAll" | diskpart | Out-Null
         $activeSanPolicy = 1
-        Write-Host "[SAN] Pinned $ufsPinned/$($ufsNonBoot.Count) non-boot UFS LUNs Offline+ReadOnly (User); enabled SanPolicy=1 (OnlineAll) for USB fixed disks."
+        Write-Host "[SAN] Pinned $ufsPinned/$($ufsNonBoot.Count) non-boot UFS LUNs persistently Offline+ReadOnly (IOCTL verified); enabled SanPolicy=1 (OnlineAll) for USB fixed disks."
     } else {
         Write-Host "[SAN] Kept SanPolicy=4 (OfflineInternal) because non-boot UFS pin count was $ufsPinned/$($ufsNonBoot.Count)."
     }
 
     $usbOnlined = 0
-    $usbDisks = @(Get-Disk -ErrorAction SilentlyContinue | Where-Object { $_.BusType -eq 'USB' })
+    $usbDisks = @(Get-Disk -ErrorAction SilentlyContinue | Where-Object { ($_.BusType -eq 'USB') -or ($_.BusType -eq 7) })
     foreach ($u in $usbDisks) {
         if ($u.IsReadOnly) { Set-Disk -Number $u.Number -IsReadOnly $false -ErrorAction SilentlyContinue }
         if ($u.IsOffline)  { Set-Disk -Number $u.Number -IsOffline  $false -ErrorAction SilentlyContinue; $usbOnlined++ }
@@ -594,8 +664,12 @@ if (Test-Path 'C:\WinSheng\winsheng_e2e_stress.flag') {
     $runStress = $true
 }
 # Clear any RunOnce / one-shot SYSTEM task entries before rebooting so update-drivers/init can never loop
+Remove-Item -LiteralPath $PendingFlag -Force -ErrorAction SilentlyContinue
 Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce' -Name '!WinShengDriverUpdate','WinShengDriverUpdate','!WinShengTelemetry' -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName 'WinShengInitSystem' -Confirm:$false -ErrorAction SilentlyContinue
+if ($script:InitMutexOwned -and $script:InitMutex) {
+    try { $script:InitMutex.ReleaseMutex() } catch {}
+}
 
 if ($runStress) {
     if (Test-Path 'C:\WinSheng\WinShengStress.ps1') {

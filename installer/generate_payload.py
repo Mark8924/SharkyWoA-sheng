@@ -569,10 +569,13 @@ if exist "%SRC%\\WinSheng\\drivers\\WinShengGptGuard\\WinShengGptGuard.sys" (
 )
 
 echo [3/7] Updating offline Cert trust, Vulkan ICDs, S4 Hibernate fix, and one-shot LocalSystem finalizer...
+if not exist "%WIN_DRV%\\WinSheng\\logs" mkdir "%WIN_DRV%\\WinSheng\\logs" 2>nul
+echo pending > "%WIN_DRV%\\WinSheng\\logs\\init_pending.flag"
 reg load HKLM\\OFF_SOFT "%WIN_DRV%\\Windows\\System32\\config\\SOFTWARE" >> "%LOG%" 2>&1
 if not errorlevel 1 (
 {cert_reg_cmds}    reg add "HKLM\\OFF_SOFT\\Khronos\\Vulkan\\Drivers" /v "C:\\Windows\\System32\\freedreno_icd.aarch64.json" /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
     reg add "HKLM\\OFF_SOFT\\WOW6432Node\\Khronos\\Vulkan\\Drivers" /v "C:\\Windows\\SysWOW64\\freedreno_icd.x86.json" /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
+    reg add "HKLM\\OFF_SOFT\\Microsoft\\Windows\\CurrentVersion\\RunOnce" /v "!WinShengDriverUpdate" /t REG_SZ /d "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\\WinSheng\\WinShengInit.ps1 -IfPending" /f >> "%LOG%" 2>&1
     reg delete "HKLM\\OFF_SOFT\\Microsoft\\Windows\\CurrentVersion\\RunOnce" /v "WinShengDriverUpdate" /f >> "%LOG%" 2>&1
     reg unload HKLM\\OFF_SOFT >> "%LOG%" 2>&1
 )
@@ -591,7 +594,7 @@ if not errorlevel 1 (
     reg add "HKLM\\OFF_SYS\\ControlSet001\\Services\\WinShengInit" /v ErrorControl /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
     reg add "HKLM\\OFF_SYS\\ControlSet001\\Services\\WinShengInit" /v ObjectName /t REG_SZ /d "LocalSystem" /f >> "%LOG%" 2>&1
     reg add "HKLM\\OFF_SYS\\ControlSet001\\Services\\WinShengInit" /v DependOnService /t REG_MULTI_SZ /d "Winmgmt" /f >> "%LOG%" 2>&1
-    reg add "HKLM\\OFF_SYS\\ControlSet001\\Services\\WinShengInit" /v ImagePath /t REG_EXPAND_SZ /d "C:\\Windows\\System32\\cmd.exe /c start /b C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\\WinSheng\\WinShengInit.ps1" /f >> "%LOG%" 2>&1
+    reg add "HKLM\\OFF_SYS\\ControlSet001\\Services\\WinShengInit" /v ImagePath /t REG_EXPAND_SZ /d "C:\\Windows\\System32\\cmd.exe /c start /min C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\\WinSheng\\WinShengInit.ps1 -IfPending" /f >> "%LOG%" 2>&1
     if exist "%WIN_DRV%\\Windows\\System32\\drivers\\WinShengGptGuard.sys" (
         if exist X:\\Windows\\System32\\WinShengGptFix.exe (
             X:\\Windows\\System32\\WinShengGptFix.exe --install-filter OFF_SYS\\ControlSet001 >> "%LOG%" 2>&1
