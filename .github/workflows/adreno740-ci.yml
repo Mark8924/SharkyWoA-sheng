@@ -300,6 +300,8 @@ jobs:
           exp = subprocess.check_output(["llvm-readobj", "--coff-exports", path], text=True, errors="ignore")
           assert re.search(r"Name:\s*OpenAdapter10_2\b", exp), f"Missing undecorated OpenAdapter10_2!\n{exp}"
           assert "OpenAdapter10_2@" not in exp, f"Decorated OpenAdapter10_2@ found!\n{exp}"
+          assert re.search(r"Name:\s*A740D11SetWsiShell\b", exp), f"Missing undecorated A740D11SetWsiShell!\n{exp}"
+          assert "A740D11SetWsiShell@" not in exp, f"Decorated A740D11SetWsiShell@ found!\n{exp}"
           imp = subprocess.check_output(["llvm-readobj", "--coff-imports", path], text=True, errors="ignore")
           imported_dlls = sorted(set(m.lower() for m in re.findall(r"Name:\s*([^\s]+\.dll)", imp, re.I)))
           print("Imported DLLs (ARM64X D3D11 DXVK):", imported_dlls)
@@ -405,6 +407,8 @@ jobs:
           exp = subprocess.check_output(["llvm-readobj", "--coff-exports", path], text=True, errors="ignore")
           assert re.search(r"Name:\s*OpenAdapter10_2\b", exp), f"Missing undecorated OpenAdapter10_2!\n{exp}"
           assert "OpenAdapter10_2@" not in exp, f"Decorated OpenAdapter10_2@ found!\n{exp}"
+          assert re.search(r"Name:\s*A740D11SetWsiShell\b", exp), f"Missing undecorated A740D11SetWsiShell!\n{exp}"
+          assert "A740D11SetWsiShell@" not in exp, f"Decorated A740D11SetWsiShell@ found!\n{exp}"
           imp = subprocess.check_output(["llvm-readobj", "--coff-imports", path], text=True, errors="ignore")
           imported_dlls = sorted(set(m.lower() for m in re.findall(r"Name:\s*([^\s]+\.dll)", imp, re.I)))
           print("Imported DLLs (x86 WOW64 D3D11 DXVK):", imported_dlls)
@@ -600,7 +604,7 @@ jobs:
           d = sys.argv[1]
           checks = [
               ("vulkan_freedreno.dll", 12 * 1024 * 1024,
-               [b"Turnip Adreno", b"wddm://adreno740", b"D3D11CreateDeviceAndSwapChain", b"\\Adreno740\\shader_cache"],
+               [b"Turnip Adreno", b"wddm://adreno740", b"D3D11CreateDeviceAndSwapChain", b"A740D11SetWsiShell", b"\\Adreno740\\shader_cache"],
                ("vk_icdGetInstanceProcAddr", "vk_icdNegotiateLoaderICDInterfaceVersion")),
               ("adreno740_ogl.dll", 10 * 1024 * 1024,
                [b"vulkan_freedreno.dll", b"\\Adreno740\\shader_cache", b"zink"],
