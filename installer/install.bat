@@ -184,6 +184,24 @@ echo   Windows Host Edition ^(Synced with install.sh^)
 echo ========================================================================
 echo.
 
+REM --- 0. Smart on-tablet detection: offer zero-PC direct Update-OnTablet.bat when run ON the ARM64 tablet ---
+if "%NON_INTERACTIVE%"=="0" if "%DRY_RUN%"=="0" if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" (
+    if exist "%SCRIPT_DIR%..\Update-OnTablet.bat" (
+        if exist "C:\WinSheng" (
+            echo [INFO] Detected that you are running directly ON the ARM64 Xiaomi Pad 6S Pro tablet!
+            echo        You do NOT need a PC, Python, USB cable, or Fastboot to update drivers/tools/UEFI.
+            echo.
+            set "TABLET_HANDOFF="
+            set /p "TABLET_HANDOFF=Run Direct On-Tablet Updater (Update-OnTablet.bat) now? [Y/n]: "
+            if /i not "%TABLET_HANDOFF%"=="n" if /i not "%TABLET_HANDOFF%"=="no" (
+                call "%SCRIPT_DIR%..\Update-OnTablet.bat"
+                exit /b %ERRORLEVEL%
+            )
+            echo.
+        )
+    )
+)
+
 REM --- 1. Discover Python 3.9+ executable (avoid Microsoft Store stub) ---
 set "PYTHON_EXE="
 set "PYTHON_ARG="

@@ -18,13 +18,22 @@ All 18 modular repositories under [`SharkyWoA`](https://github.com/SharkyWoA) (t
 git clone --recurse-submodules https://github.com/SharkyWoA/SharkyWoA-sheng.git
 ```
 
-## One-Click Installer (Dual-Boot or Single-Boot)
+## One-Click Installer & Direct On-Tablet Updater
 
+### Already running Windows on the tablet? (Recommended — Zero PC / Zero Fastboot)
+Download and extract the release ZIP directly on your Xiaomi Pad 6S Pro, then double-click:
+```bat
+Update-OnTablet.bat
+```
+- **No PC, no Python, no USB cable, no Fastboot needed.**
+- Automatically trusts the signing certificate, updates all signed ARM64 drivers (`pnputil`), 64/32-bit GPU/Video UMDs, firmware, `WinShengGptGuard`, `ShengSurfaceMode` tray helper, USB3/Wi-Fi/SAN policy settings (`WinShengInit.ps1`), and optionally updates UEFI / Dual-Boot in-place (`WinShengUefiFlash.exe --auto` with dry-run + readback verification).
+
+### Fresh Install or PC Fastboot Recovery (Dual-Boot or Single-Boot)
 - **macOS / Linux**:
   ```bash
   ./installer/install.sh
   ```
-- **Windows**:
+- **Windows PC**:
   ```bat
   installer\install.bat
   ```
@@ -49,7 +58,7 @@ The interactive installer supports three workflows:
 
 | Component | Repository | Submodule Path | Role |
 |---|---|---|---|
-| GPU KMD | [`SharkyWoA/Adreno740-KMD`](https://github.com/SharkyWoA/Adreno740-KMD) | `drivers/adreno740/kmd` | WDDM 2.7 KMD (`Adreno740.sys` v2.18.1.0): 3048x2032@60/120/144Hz flicker-free Dual-DSI DFPS, zero-copy DPU9 scanout & MPO3 pacing, external DisplayPort + USB3 dock coexistence, second-screen-only pen power-keep, per-device TTBR0 GpuMmu, GMU devfreq DCVS, 4-ring HW preemption, mainline `a7xx_submit`, FIFO syncobj & contiguous timeline semaphores |
+| GPU KMD | [`SharkyWoA/Adreno740-KMD`](https://github.com/SharkyWoA/Adreno740-KMD) | `drivers/adreno740/kmd` | WDDM 2.7 KMD (`Adreno740.sys` v2.18.4.0): 3048x2032@60/120/144Hz flicker-free Dual-DSI DFPS, hardware QSEED4 2K/1080p zero-copy scaling + bilinear fallback, zero-copy DPU9 scanout & MPO3 pacing, high-res Node 0 telemetry pacing, external DisplayPort + USB3 dock coexistence, second-screen-only pen power-keep, per-device TTBR0 GpuMmu, GMU devfreq DCVS, 4-ring HW preemption, mainline `a7xx_submit`, FIFO syncobj & contiguous timeline semaphores |
 | Vulkan & OpenGL UMD | [`SharkyWoA/Adreno740-UMD-Mesa`](https://github.com/SharkyWoA/Adreno740-UMD-Mesa) | `drivers/adreno740/umd/mesa_overlay` | Mesa 27.0 Turnip Vulkan 1.4 ICD (`vulkan_freedreno.dll`) + Zink OpenGL 4.6 WGL ICD (`adreno740_ogl.dll`) + `freedreno/drm/wddm` kernel transport |
 | D3D11 Bridge UMD | [`SharkyWoA/Adreno740-D3D11-DXVK`](https://github.com/SharkyWoA/Adreno740-D3D11-DXVK) | `drivers/adreno740/umd/d3d11` | Pure-DXVK WDDM D3D11 UMD (`adreno740_d3d11umd.dll` ARM64X + `_x86.dll` WOW64) + Iris D3D11VA hardware video bridge (built on **DXVK** `doitsujin/dxvk` & `anonymix007/dxvk` `umd` branch, adapted from `Droid-VM/virtio-d3d11` and Turing Software LLC `triton`) |
 | D3D12 Bridge UMD | [`SharkyWoA/Adreno740-D3D12-VKD3D`](https://github.com/SharkyWoA/Adreno740-D3D12-VKD3D) | `drivers/adreno740/umd/d3d12` | Clean-room WDDM D3D12 <-> `vkd3d-proton` / Turnip UMD bridge (`adreno740_d3d12umd.dll` ARM64X + `_x86.dll` WOW64) |
@@ -64,7 +73,7 @@ The interactive installer supports three workflows:
 | CPU & Thermal | [`SharkyWoA/SM8550Perf`](https://github.com/SharkyWoA/SM8550Perf) | `drivers/SM8550Perf` | 25 ms `schedutil` EPSS DVFS (L3/Silver/Gold/Prime), 14-zone `step_wise` TSENS v2, PCIe0 GIC-600 MSI self-heal, Modern Standby floor parking (`SM8550Perf.sys` v2.3.0.0) |
 | Video Codec | [`SharkyWoA/QcomIris`](https://github.com/SharkyWoA/QcomIris) | `drivers/QcomIris` | SM8550 Iris VPU Gen2 H.264/HEVC/VP9/AV1 HW decode & 10-bit P010 HEVC Main10 encode + D3D11VA/MFT |
 | Wi-Fi 7 & BT | [`SharkyWoA/QcomWcn7850`](https://github.com/SharkyWoA/QcomWcn7850) | `drivers/QcomWcn7850` | Qualcomm WCN7850 PCIe0 Wi-Fi 7 (MHI/GICv2m) + UART14 Bluetooth 5.3 |
-| Audio & ADSP | [`SharkyWoA/QcomAudio`](https://github.com/SharkyWoA/QcomAudio) | `drivers/QcomAudio` | ADSP PIL, AudioReach, WCD9380, 6x CS35L43 speaker amps, PM8550B UCSI/battmgr & Xiaomi MiPPS |
+| Audio & ADSP | [`SharkyWoA/QcomAudio`](https://github.com/SharkyWoA/QcomAudio) | `drivers/QcomAudio` | ADSP PIL, AudioReach, WCD9380, 6x CS35L43 speaker amps with PixelOS `speaker_landscape` fixed-point EQ & tweeter balance (`QcomAudio.sys` v2.3.8.0), PM8550B UCSI/battmgr & Xiaomi MiPPS |
 | Power & Keys | [`SharkyWoA/QcomPower`](https://github.com/SharkyWoA/QcomPower) | `drivers/QcomPower` | Battery class miniport (IPC v2 health/SOH/FG1+FG2 mWh) + GPIO hardware keys |
 | Touch & Pen | [`SharkyWoA/NovatekTouch`](https://github.com/SharkyWoA/NovatekTouch) | `drivers/NovatekTouch` | Novatek NT36532E GENI SPI touchscreen + Xiaomi Pen stylus + GSIV 240 self-heal |
 | Keyboard | [`SharkyWoA/NanosicKeyboard`](https://github.com/SharkyWoA/NanosicKeyboard) | `drivers/NanosicKeyboard` | Nanosic WN8030 POGO keyboard, touchpad, backlight, tablet/desktop mode switcher + shared QTEE RPMB/DevAuth + GSIV 240 self-heal |
