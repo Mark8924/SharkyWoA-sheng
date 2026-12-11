@@ -755,7 +755,10 @@ enum {
     KMD_ALLOC_GDI           = TOPAZGPU_ALLOC_GDI,
     KMD_ALLOC_SYSMEM        = TOPAZGPU_ALLOC_SYSMEM,
     KMD_ALLOC_F_PRIMARY     = TOPAZGPU_ALLOC_F_PRIMARY,
-    KMD_ALLOC_F_D3D12       = TOPAZGPU_ALLOC_F_D3D12
+    KMD_ALLOC_F_D3D12       = TOPAZGPU_ALLOC_F_D3D12,
+    KMD_NR_SCANOUT_HINT     = TOPAZGPU_NR_SCANOUT_HINT,
+    KMD_NR_WAIT_SCANOUT_IDLE = TOPAZGPU_NR_WAIT_SCANOUT_IDLE,
+    KMD_NR_GET_MEM_STATS    = TOPAZGPU_NR_GET_MEM_STATS
 };
 
 #undef TOPAZGPU_ESC_MAGIC
@@ -779,6 +782,9 @@ enum {
 #undef TOPAZGPU_NR_MMAP
 #undef TOPAZGPU_NR_MUNMAP
 #undef TOPAZGPU_NR_GEM_BY_IOVA
+#undef TOPAZGPU_NR_SCANOUT_HINT
+#undef TOPAZGPU_NR_WAIT_SCANOUT_IDLE
+#undef TOPAZGPU_NR_GET_MEM_STATS
 #undef TOPAZGPU_ALLOC_MAGIC
 #undef TOPAZGPU_ALLOC_UMD
 #undef TOPAZGPU_ALLOC_SHAREDPRIMARY
@@ -792,12 +798,14 @@ enum {
 #define topazgpu_version     umd_topazgpu_version
 #define topazgpu_mmap        umd_topazgpu_mmap
 #define topazgpu_gem_by_iova umd_topazgpu_gem_by_iova
+#define topazgpu_mem_stats   umd_topazgpu_mem_stats
 #define topazgpu_escape      umd_topazgpu_escape
 #define topazgpu_alloc       umd_topazgpu_alloc
 #include "../umd/mesa_overlay/overlay/src/freedreno/drm/wddm/topazgpu_escape.h"
 #undef topazgpu_version
 #undef topazgpu_mmap
 #undef topazgpu_gem_by_iova
+#undef topazgpu_mem_stats
 #undef topazgpu_escape
 #undef topazgpu_alloc
 
@@ -842,4 +850,15 @@ void test_topazgpu_escape_abi_parity(void)
     assert(offsetof(struct topazgpu_escape, size)  == offsetof(struct umd_topazgpu_escape, size));
     assert(offsetof(struct topazgpu_escape, ret)   == offsetof(struct umd_topazgpu_escape, ret));
     assert(offsetof(struct topazgpu_escape, data)  == offsetof(struct umd_topazgpu_escape, data));
+
+    assert(KMD_NR_SCANOUT_HINT      == TOPAZGPU_NR_SCANOUT_HINT);
+    assert(KMD_NR_WAIT_SCANOUT_IDLE == TOPAZGPU_NR_WAIT_SCANOUT_IDLE);
+    assert(KMD_NR_GET_MEM_STATS     == TOPAZGPU_NR_GET_MEM_STATS);
+    assert(sizeof(struct topazgpu_mem_stats) == 32u);
+    assert(sizeof(struct topazgpu_mem_stats) == sizeof(struct umd_topazgpu_mem_stats));
+    assert(offsetof(struct topazgpu_mem_stats, bo_bytes)       == offsetof(struct umd_topazgpu_mem_stats, bo_bytes));
+    assert(offsetof(struct topazgpu_mem_stats, dontneed_bytes) == offsetof(struct umd_topazgpu_mem_stats, dontneed_bytes));
+    assert(offsetof(struct topazgpu_mem_stats, max_bo_bytes)   == offsetof(struct umd_topazgpu_mem_stats, max_bo_bytes));
+    assert(offsetof(struct topazgpu_mem_stats, bo_count)       == offsetof(struct umd_topazgpu_mem_stats, bo_count));
+    assert(offsetof(struct topazgpu_mem_stats, reserved)       == offsetof(struct umd_topazgpu_mem_stats, reserved));
 }
