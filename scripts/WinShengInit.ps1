@@ -538,7 +538,12 @@ try {
         $needBuild = $false
         $srcHash = $null
         if (Test-Path -LiteralPath $smSrc) {
-            $srcHash = (Get-FileHash -LiteralPath $smSrc -Algorithm SHA256).Hash
+            $csListForHash = @(Get-ChildItem -LiteralPath $smDir -Filter '*.cs' | Sort-Object Name)
+            $hashParts = @()
+            foreach ($cf in $csListForHash) {
+                $hashParts += ($cf.Name + ':' + (Get-FileHash -LiteralPath $cf.FullName -Algorithm SHA256).Hash)
+            }
+            $srcHash = ($hashParts -join ';')
             $prevHash = if (Test-Path -LiteralPath $smSha) { (Get-Content -LiteralPath $smSha -Raw -ErrorAction SilentlyContinue).Trim() } else { '' }
             if ((-not (Test-Path -LiteralPath $smExe)) -or ($prevHash -ne $srcHash)) {
                 $needBuild = $true

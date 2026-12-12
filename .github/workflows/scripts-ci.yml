@@ -141,7 +141,7 @@ jobs:
           $outTools = Join-Path $PWD "built_tools"
           New-Item -ItemType Directory -Force -Path "$outTools\surface-mode", "$outTools\pen" | Out-Null
 
-          & "$fw\csc.exe" /nologo /target:winexe /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/out:$outTools\surface-mode\ShengSurfaceMode.exe" "drivers\NovatekTouch\tools\surface-mode\ShengSurfaceMode.cs" "drivers\NovatekTouch\tools\surface-mode\AudioEqForm.cs"
+          & "$fw\csc.exe" /nologo /target:winexe /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/out:$outTools\surface-mode\ShengSurfaceMode.exe" "drivers\NovatekTouch\tools\surface-mode\ShengSurfaceMode.cs" "drivers\NovatekTouch\tools\surface-mode\AudioEqForm.cs" "drivers\NovatekTouch\tools\surface-mode\GraphicsCompatForm.cs"
           if ($LASTEXITCODE -ne 0) { throw "ShengSurfaceMode.exe build failed!" }
 
           & "$fw\csc.exe" /nologo "/out:$outTools\pen\M80pPressureBridge.exe" "drivers\NovatekTouch\tools\M80pPressureBridge.cs"
