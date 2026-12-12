@@ -4,6 +4,7 @@ WDK="${WDK_ROOT:-$HOME/.winsheng_wdk/c}"
 VER="$(ls "$WDK/Include" | head -n 1)"
 CC="${WIN_CC:-/opt/homebrew/opt/llvm/bin/clang}"
 LLD="${WIN_LLD:-/opt/homebrew/bin/lld-link}"
+RC="${WIN_RC:-/opt/homebrew/opt/llvm/bin/llvm-rc}"
 OSSL="${OSSLSIGNCODE:-/opt/homebrew/bin/osslsigncode}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$ROOT/kmd/src"
@@ -18,6 +19,7 @@ if [ -z "${CERT_DIR:-}" ]; then
   fi
 fi
 mkdir -p "$OUT"
+rm -f "$OUT"/*.obj "$OUT"/*.res "$OUT/Adreno740_unsigned.sys" "$OUT/Adreno740.sys"
 
 CFLAGS=(
   --target=aarch64-pc-windows-msvc
@@ -35,10 +37,15 @@ CFLAGS=(
   -isystem "$WDK/Include/$VER/km/crt"
 )
 
-for f in a740_sched.c ddi.c disp.c dp.c eng.c hw.c log.c msm.c; do
+for f in a740_sched.c ddi.c disp.c disp_mpo.c dp.c eng.c hw.c log.c msm.c; do
   "$CC" "${CFLAGS[@]}" -c "$SRC/$f" -o "$OUT/${f%.c}.obj"
 done
 "$CC" --target=aarch64-pc-windows-msvc -c "$SRC/smc_arm64.S" -o "$OUT/smc_arm64.obj"
+RES_ARGS=()
+if [ -f "$SRC/adreno740.rc" ] && [ -x "$RC" ]; then
+  "$RC" -FO "$OUT/adreno740.res" -- "$SRC/adreno740.rc"
+  RES_ARGS=("$OUT/adreno740.res")
+fi
 
 "$LLD" /NOLOGO /DRIVER /SUBSYSTEM:NATIVE,10.00 /OSVERSION:10.0 \
   /BASE:0x1C0000000 /DYNAMICBASE /HIGHENTROPYVA /FIXED:NO /NXCOMPAT \
@@ -46,6 +53,7 @@ done
   /ENTRY:GsDriverEntry \
   /OUT:"$OUT/Adreno740_unsigned.sys" \
   "$OUT"/*.obj \
+  "${RES_ARGS[@]}" \
   "$WDK/Lib/$VER/km/arm64/ntoskrnl.lib" \
   "$WDK/Lib/$VER/km/arm64/hal.lib" \
   "$WDK/Lib/$VER/km/arm64/displib.lib" \
