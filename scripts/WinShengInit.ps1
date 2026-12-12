@@ -608,6 +608,41 @@ try {
     Write-Warning "[WARN][TRAY] ShengSurfaceMode setup failed (continuing): $($_.Exception.Message)"
 }
 
+# 5G. Optional FPC1553 fingerprint driver (WBDI) — install only when the package ships
+Write-Ckpt "STEP5G_FPC"
+try {
+    $fpcDir = 'C:\WinSheng\drivers\FpcFingerprint'
+    $fpcInf = Join-Path $fpcDir 'WinShengFpc.inf'
+    if (Test-Path $fpcInf) {
+        $fpcLog = Join-Path $LogDir 'winsheng_fpc.txt'
+        $engSrc = Join-Path $fpcDir 'WinShengFpcEngine.dll'
+        $engDstDir = 'C:\Windows\System32\WinBioPlugins'
+        if (Test-Path $engSrc) {
+            New-Item -ItemType Directory -Force -Path $engDstDir | Out-Null
+            Copy-Item $engSrc (Join-Path $engDstDir 'WinShengFpcEngine.dll') -Force -ErrorAction SilentlyContinue
+        }
+        $fpcCer = Get-ChildItem $fpcDir -Filter '*.cer' -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($fpcCer) {
+            certutil -addstore -f ROOT $fpcCer.FullName *>> $fpcLog
+            certutil -addstore -f TrustedPublisher $fpcCer.FullName *>> $fpcLog
+        }
+        $fpcFw = Join-Path $fpcDir 'fpcsheng.elf'
+        if (Test-Path $fpcFw) {
+            Copy-Item $fpcFw 'C:\Windows\System32\drivers\fpcsheng.elf' -Force -ErrorAction SilentlyContinue
+        }
+        pnputil /add-driver $fpcInf /install *>> $fpcLog
+        $fpcMk = Join-Path $fpcDir 'create_root_dev.ps1'
+        if (Test-Path $fpcMk) { & $fpcMk *>> $fpcLog }
+        & net.exe start WbioSrvc *>> $fpcLog
+        Write-Ckpt "STEP5G_FPC_OK"
+    } else {
+        Write-Ckpt "STEP5G_FPC_SKIP"
+    }
+} catch {
+    Write-Ckpt "STEP5G_FPC_ERR $($_.Exception.Message)"
+    Write-Warning "[WARN][FPC] fingerprint driver install failed (continuing): $($_.Exception.Message)"
+}
+
 # 5. Collect full PnP, GPU, Audio, Input, and Perf telemetry
 Write-Ckpt "STEP6_TELEMETRY"
 Get-PnpDevice | Select-Object Status, Class, FriendlyName, InstanceId, Problem | Export-Csv "$LogDir\pnp_devices.csv" -NoTypeInformation
