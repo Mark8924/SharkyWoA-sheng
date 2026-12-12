@@ -34,7 +34,8 @@ jobs:
               throw "$rel must not have UTF-8 BOM!"
             }
             $txt = [Text.Encoding]::UTF8.GetString($bytes)
-            if ($txt -match '(?i)\bnet\s+session\b') {
+            $codeLines = ($txt -split "`r?`n") | Where-Object { $_ -notmatch '^\s*(REM\b|::)' }
+            if (($codeLines -join "`n") -match '(?i)\bnet\s+session\b') {
               throw "$rel still uses fragile 'net session'!"
             }
             $lfOnly = ($txt -replace "`r`n", "") -match "`n"
