@@ -789,12 +789,17 @@ try {
             certutil -addstore -f ROOT $fpcCer.FullName *>> $fpcLog
             certutil -addstore -f TrustedPublisher $fpcCer.FullName *>> $fpcLog
         }
-        # Stop WbioSrvc before replacing WinShengFpcEngine.dll so upgrades never hit a locked DLL
-        & net.exe stop WbioSrvc *>> $fpcLog
-        Start-Sleep -Milliseconds 600
-        Get-CimInstance Win32_Service -Filter "Name='WbioSrvc'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.ProcessId -gt 0 } |
-            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        # Stop WbioSrvc cleanly (no-op if not running) before replacing WinShengFpcEngine.dll
+        try {
+            $wbio = Get-Service -Name 'WbioSrvc' -ErrorAction SilentlyContinue
+            if ($wbio -and $wbio.Status -ne 'Stopped') {
+                Stop-Service -Name 'WbioSrvc' -Force -ErrorAction SilentlyContinue
+                Start-Sleep -Milliseconds 600
+            }
+            Get-CimInstance Win32_Service -Filter "Name='WbioSrvc'" -ErrorAction SilentlyContinue |
+                Where-Object { $_.ProcessId -gt 0 } |
+                ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        } catch {}
         $engSrc = Join-Path $fpcDir 'WinShengFpcEngine.dll'
         $engDstDir = 'C:\Windows\System32\WinBioPlugins'
         if (Test-Path $engSrc) {
@@ -820,7 +825,11 @@ try {
             & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $fpcMk *>> $fpcLog
             & pnputil /add-driver $fpcInf /install *>> $fpcLog
         }
-        & net.exe start WbioSrvc *>> $fpcLog
+        try {
+            Start-Service -Name 'WbioSrvc' -ErrorAction SilentlyContinue
+            $wbioAfter = Get-Service -Name 'WbioSrvc' -ErrorAction SilentlyContinue
+            Add-Content -Path $fpcLog -Value ("WbioSrvc status: " + $(if ($wbioAfter) { $wbioAfter.Status } else { 'missing' })) -ErrorAction SilentlyContinue
+        } catch {}
         Write-Ckpt "STEP5G_FPC_OK"
     } else {
         Write-Ckpt "STEP5G_FPC_SKIP"

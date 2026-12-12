@@ -169,10 +169,16 @@ try {
         Where-Object { $_.CommandLine -match 'Watch-PenDock\.ps1|Start-PenBridge\.ps1|Start-PenButtons\.ps1' } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath (Join-Path $srcDrivers 'FpcFingerprint\WinShengFpc.inf')) {
-        & net.exe stop WbioSrvc 2>$null | Out-Null
-        Get-CimInstance Win32_Service -Filter "Name='WbioSrvc'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.ProcessId -gt 0 } |
-            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        try {
+            $wbio = Get-Service -Name 'WbioSrvc' -ErrorAction SilentlyContinue
+            if ($wbio -and $wbio.Status -ne 'Stopped') {
+                Stop-Service -Name 'WbioSrvc' -Force -ErrorAction SilentlyContinue
+                Start-Sleep -Milliseconds 500
+            }
+            Get-CimInstance Win32_Service -Filter "Name='WbioSrvc'" -ErrorAction SilentlyContinue |
+                Where-Object { $_.ProcessId -gt 0 } |
+                ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        } catch {}
     }
     Start-Sleep -Milliseconds 400
 
