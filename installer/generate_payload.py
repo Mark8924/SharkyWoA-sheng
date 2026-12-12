@@ -1135,6 +1135,27 @@ def main() -> int:
                         shutil.copy2(fpath, sm_dst / fname)
                 print(f"[OK] Bundled unified ShengSurfaceMode tray utility from {sm_cand}")
                 break
+    # Always ensure Focus Pen (M80p) pairing, pressure bridge, buttons, and dock tools are bundled into WinSheng\tools\pen\
+    pen_dst = ws_dir / "tools" / "pen"
+    if not (pen_dst / "FindFocusPen.cs").is_file() and not (pen_dst / "FindFocusPen.exe").is_file():
+        for pen_cand in (
+            repo_root / "drivers" / "NovatekTouch" / "tools",
+            repo_root.parent / "NovatekTouch" / "tools",
+        ):
+            if (pen_cand / "FindFocusPen.cs").is_file():
+                pen_dst.mkdir(parents=True, exist_ok=True)
+                for rel in (
+                    "FindFocusPen.cs", "M80pPressureBridge.cs", "Start-PenBridge.ps1",
+                    "Pair-FocusPen.ps1", "Run-PenTask.vbs",
+                    "pen-buttons/M80pPenButtons.cs", "pen-buttons/Start-PenButtons.ps1",
+                    "pen-dock/ReadPenBattery.cs", "pen-dock/Watch-PenDock.ps1",
+                    "pen-dock/Get-PenDockState.ps1", "pen-dock/PenPlacement.ps1", "pen-dock/PenTelemetry.ps1",
+                ):
+                    fpath = pen_cand / rel
+                    if fpath.is_file():
+                        shutil.copy2(fpath, pen_dst / fpath.name)
+                print(f"[OK] Bundled Focus Pen (M80p) tools from {pen_cand}")
+                break
     if flash_uefi in ("auto", "dualboot"):
         if args.uefi_img:
             if not args.uefi_img.is_file():

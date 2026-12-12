@@ -608,31 +608,218 @@ try {
     Write-Warning "[WARN][TRAY] ShengSurfaceMode setup failed (continuing): $($_.Exception.Message)"
 }
 
-# 5G. Optional FPC1553 fingerprint driver (WBDI) — install only when the package ships
+# 4f2. Build & auto-register Xiaomi Focus Pen (M80p) pairing, pressure bridge, side buttons, and dock tools
+Write-Ckpt "STEP5F2_PEN_TOOLS"
+try {
+    $penDir = 'C:\WinSheng\tools\pen'
+    if (Test-Path -LiteralPath $penDir) {
+        $fwDir = 'C:\Windows\Microsoft.NET\FrameworkArm64\v4.0.30319'
+        if (-not (Test-Path -LiteralPath (Join-Path $fwDir 'csc.exe'))) {
+            $fwDir = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319'
+        }
+        $cscPen = Join-Path $fwDir 'csc.exe'
+        $winMeta = 'C:\Windows\System32\WinMetadata'
+
+        $penBuildSpecs = @(
+            @{
+                Src = 'M80pPressureBridge.cs'
+                Exe = 'M80pPressureBridge.exe'
+                Args = @('/nologo')
+            },
+            @{
+                Src = 'M80pPenButtons.cs'
+                Exe = 'M80pPenButtons.exe'
+                Args = @('/nologo', '/reference:System.Windows.Forms.dll')
+            },
+            @{
+                Src = 'FindFocusPen.cs'
+                Exe = 'FindFocusPen.exe'
+                Args = @(
+                    '/nologo', '/codepage:65001', '/reference:System.Windows.Forms.dll',
+                    "/r:$fwDir\System.Runtime.dll",
+                    "/r:$fwDir\System.Runtime.InteropServices.WindowsRuntime.dll",
+                    "/r:$fwDir\System.Runtime.WindowsRuntime.dll",
+                    "/r:$winMeta\Windows.Foundation.winmd",
+                    "/r:$winMeta\Windows.Devices.winmd"
+                )
+            },
+            @{
+                Src = 'ReadPenBattery.cs'
+                Exe = 'ReadPenBattery.exe'
+                Args = @(
+                    '/nologo',
+                    "/r:$fwDir\System.Runtime.dll",
+                    "/r:$fwDir\System.Runtime.InteropServices.WindowsRuntime.dll",
+                    "/r:$fwDir\System.Runtime.WindowsRuntime.dll",
+                    "/r:$winMeta\Windows.Foundation.winmd",
+                    "/r:$winMeta\Windows.Devices.winmd",
+                    "/r:$winMeta\Windows.Storage.winmd"
+                )
+            }
+        )
+
+        $penBuilt = 0
+        foreach ($spec in $penBuildSpecs) {
+            $srcPath = Join-Path $penDir $spec.Src
+            $exePath = Join-Path $penDir $spec.Exe
+            $shaPath = "$srcPath.sha256"
+            $needPenBuild = $false
+            $srcHash = $null
+            if (Test-Path -LiteralPath $srcPath) {
+                $srcHash = (Get-FileHash -LiteralPath $srcPath -Algorithm SHA256).Hash
+                $prevHash = if (Test-Path -LiteralPath $shaPath) { (Get-Content -LiteralPath $shaPath -Raw -ErrorAction SilentlyContinue).Trim() } else { '' }
+                if ((-not (Test-Path -LiteralPath $exePath)) -or ($prevHash -ne $srcHash)) {
+                    $needPenBuild = $true
+                }
+            }
+            if ($needPenBuild -and (Test-Path -LiteralPath $cscPen)) {
+                $procBase = [System.IO.Path]::GetFileNameWithoutExtension($spec.Exe)
+                Get-Process -Name $procBase -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+                Start-Sleep -Milliseconds 150
+                $tmpOut = "$exePath.new"
+                Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue
+                $cArgs = @($spec.Args) + @("/out:$tmpOut", $srcPath)
+                $cOut = & $cscPen @cArgs 2>&1
+                if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tmpOut)) {
+                    Move-Item -LiteralPath $tmpOut -Destination $exePath -Force
+                    Set-Content -LiteralPath $shaPath -Value $srcHash -Encoding Ascii -NoNewline
+                    $penBuilt++
+                    Write-Host "[PEN] Built $($spec.Exe) from source."
+                } else {
+                    Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue
+                    Write-Warning "[WARN][PEN] Failed to compile $($spec.Src) (rc=$LASTEXITCODE): $($cOut -join ' ')"
+                }
+            }
+        }
+
+        # Ensure silent VBS launcher exists
+        $penVbs = Join-Path $penDir 'Run-PenTask.vbs'
+        if (-not (Test-Path -LiteralPath $penVbs)) {
+            $penVbsBody = @(
+                'Set shell = CreateObject("WScript.Shell")',
+                'command = "powershell.exe -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File """ & WScript.Arguments(0) & """"',
+                'For i = 1 To WScript.Arguments.Count - 1',
+                '    command = command & " " & WScript.Arguments(i)',
+                'Next',
+                'shell.Run command, 0, False'
+            ) -join "`r`n"
+            Set-Content -LiteralPath $penVbs -Value $penVbsBody -Encoding Ascii
+        }
+
+        # Ensure clickable Pair-FocusPen.bat + Start Menu shortcut so users always have a clear entry point
+        $pairBat = Join-Path $penDir 'Pair-FocusPen.bat'
+        $pairBatBody = @(
+            '@echo off',
+            'setlocal',
+            'chcp 65001 >nul',
+            'title Xiaomi Focus Pen Pairing (Sheng)',
+            'echo ============================================================',
+            'echo   Xiaomi Focus Pen (M80p) Bluetooth LE Pairing Utility',
+            'echo ============================================================',
+            'echo.',
+            'if exist "%~dp0FindFocusPen.exe" (',
+            '    "%~dp0FindFocusPen.exe" --select',
+            ') else (',
+            '    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0Pair-FocusPen.ps1"',
+            ')',
+            'echo.',
+            'pause'
+        ) -join "`r`n"
+        Set-Content -LiteralPath $pairBat -Value $pairBatBody -Encoding Ascii
+
+        try {
+            $smPrograms = 'C:\ProgramData\Microsoft\Windows\Start Menu\Programs'
+            if (Test-Path -LiteralPath $smPrograms) {
+                $wsh = New-Object -ComObject WScript.Shell
+                $lnk = $wsh.CreateShortcut((Join-Path $smPrograms 'Xiaomi Focus Pen Pairing.lnk'))
+                $lnk.TargetPath = $pairBat
+                $lnk.WorkingDirectory = $penDir
+                $lnk.Description = 'Pair or reconnect Xiaomi Focus Pen (M80p) over Bluetooth LE'
+                $lnk.Save()
+            }
+        } catch {
+            Write-Warning "[WARN][PEN] Could not create Start Menu shortcut: $($_.Exception.Message)"
+        }
+
+        # Register Focus Pen logon tasks for BUILTIN\Users (locale-independent S-1-5-32-545)
+        $penUsersGroup = (New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')).Translate([System.Security.Principal.NTAccount]).Value
+        $penTrigger    = New-ScheduledTaskTrigger -AtLogOn
+        $penPrincipal  = New-ScheduledTaskPrincipal -GroupId $penUsersGroup -RunLevel Limited
+        $penSettings   = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([timespan]::Zero) -MultipleInstances IgnoreNew -RestartInterval (New-TimeSpan -Minutes 1) -RestartCount 5
+
+        $penTasks = @(
+            @{ Name = 'Sheng M80p Pressure Bridge';       Script = 'Start-PenBridge.ps1';  Args = '-Watch'; Req = 'M80pPressureBridge.exe' },
+            @{ Name = 'Sheng M80p Pen Buttons';           Script = 'Start-PenButtons.ps1'; Args = '';       Req = 'M80pPenButtons.exe' },
+            @{ Name = 'Sheng M80p Pen Dock Notifications'; Script = 'Watch-PenDock.ps1';    Args = '';       Req = 'FindFocusPen.exe' }
+        )
+        $penRegistered = 0
+        foreach ($pt in $penTasks) {
+            $scriptFull = Join-Path $penDir $pt.Script
+            $reqFull    = Join-Path $penDir $pt.Req
+            if ((Test-Path -LiteralPath $scriptFull) -and (Test-Path -LiteralPath $reqFull)) {
+                $vbsArgs = "//B //Nologo `"$penVbs`" `"$scriptFull`""
+                if (-not [string]::IsNullOrWhiteSpace($pt.Args)) { $vbsArgs += " $($pt.Args)" }
+                $act = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\wscript.exe" -Argument $vbsArgs
+                Register-ScheduledTask -TaskName $pt.Name -Trigger $penTrigger -Action $act -Principal $penPrincipal -Settings $penSettings -Force -ErrorAction Stop | Out-Null
+                $penRegistered++
+                Write-Host "[PEN] Registered auto-start logon task '$($pt.Name)' -> $scriptFull"
+                if ($NoReboot -and (Get-Process explorer -ErrorAction SilentlyContinue)) {
+                    Start-ScheduledTask -TaskName $pt.Name -ErrorAction SilentlyContinue
+                }
+            }
+        }
+        Write-Ckpt "STEP5F2_PEN_TOOLS_OK built=$penBuilt tasks=$penRegistered"
+    } else {
+        Write-Ckpt "STEP5F2_PEN_TOOLS_SKIP"
+    }
+} catch {
+    Write-Ckpt "STEP5F2_PEN_TOOLS_ERR $($_.Exception.Message)"
+    Write-Warning "[WARN][PEN] Focus Pen tools setup failed (continuing): $($_.Exception.Message)"
+}
+
+# 5G. Optional FPC1553 fingerprint driver (WBDI) - install only when the package ships
 Write-Ckpt "STEP5G_FPC"
 try {
     $fpcDir = 'C:\WinSheng\drivers\FpcFingerprint'
     $fpcInf = Join-Path $fpcDir 'WinShengFpc.inf'
     if (Test-Path $fpcInf) {
         $fpcLog = Join-Path $LogDir 'winsheng_fpc.txt'
-        $engSrc = Join-Path $fpcDir 'WinShengFpcEngine.dll'
-        $engDstDir = 'C:\Windows\System32\WinBioPlugins'
-        if (Test-Path $engSrc) {
-            New-Item -ItemType Directory -Force -Path $engDstDir | Out-Null
-            Copy-Item $engSrc (Join-Path $engDstDir 'WinShengFpcEngine.dll') -Force -ErrorAction SilentlyContinue
-        }
         $fpcCer = Get-ChildItem $fpcDir -Filter '*.cer' -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($fpcCer) {
             certutil -addstore -f ROOT $fpcCer.FullName *>> $fpcLog
             certutil -addstore -f TrustedPublisher $fpcCer.FullName *>> $fpcLog
         }
+        # Stop WbioSrvc before replacing WinShengFpcEngine.dll so upgrades never hit a locked DLL
+        & net.exe stop WbioSrvc *>> $fpcLog
+        Start-Sleep -Milliseconds 600
+        Get-CimInstance Win32_Service -Filter "Name='WbioSrvc'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.ProcessId -gt 0 } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        $engSrc = Join-Path $fpcDir 'WinShengFpcEngine.dll'
+        $engDstDir = 'C:\Windows\System32\WinBioPlugins'
+        if (Test-Path $engSrc) {
+            New-Item -ItemType Directory -Force -Path $engDstDir | Out-Null
+            $engDst = Join-Path $engDstDir 'WinShengFpcEngine.dll'
+            try {
+                Copy-Item $engSrc $engDst -Force -ErrorAction Stop
+            } catch {
+                $oldEng = "$engDst.old"
+                Remove-Item $oldEng -Force -ErrorAction SilentlyContinue
+                Move-Item $engDst $oldEng -Force -ErrorAction SilentlyContinue
+                Copy-Item $engSrc $engDst -Force -ErrorAction SilentlyContinue
+            }
+        }
         $fpcFw = Join-Path $fpcDir 'fpcsheng.elf'
+        if (-not (Test-Path $fpcFw)) { $fpcFw = 'C:\WinSheng\firmware\fpcsheng.elf' }
         if (Test-Path $fpcFw) {
             Copy-Item $fpcFw 'C:\Windows\System32\drivers\fpcsheng.elf' -Force -ErrorAction SilentlyContinue
         }
-        pnputil /add-driver $fpcInf /install *>> $fpcLog
+        & pnputil /add-driver $fpcInf /install *>> $fpcLog
         $fpcMk = Join-Path $fpcDir 'create_root_dev.ps1'
-        if (Test-Path $fpcMk) { & $fpcMk *>> $fpcLog }
+        if (Test-Path $fpcMk) {
+            & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $fpcMk *>> $fpcLog
+            & pnputil /add-driver $fpcInf /install *>> $fpcLog
+        }
         & net.exe start WbioSrvc *>> $fpcLog
         Write-Ckpt "STEP5G_FPC_OK"
     } else {
@@ -662,7 +849,7 @@ foreach ($lf in @(
     'adreno740.log','adreno740_d3d12.log','gpu_verify.log','sm8550_perf.log','qcom_audio.log',
     'winsheng_kbd.log','winsheng_touch.log','winsheng_sensors.log','winsheng_usb.log',
     'winsheng_iris.log','winsheng_cam.log','winsheng_bt.log','winsheng_keys.log','winsheng_pwr.log',
-    'wcn7850_pm_fix.log'
+    'winsheng_fpc.log','winsheng_eng.log','wcn7850_pm_fix.log'
 )) {
     $srcLog = Join-Path 'C:\Users\Public' $lf
     if (Test-Path $srcLog) { Copy-Item $srcLog (Join-Path $LogDir $lf) -Force -ErrorAction SilentlyContinue }

@@ -6,13 +6,17 @@ on:
     paths:
       - 'Update-OnTablet.bat'
       - 'scripts/Update-OnTablet.ps1'
+      - 'scripts/WinShengInit.ps1'
       - 'installer/install.bat'
+      - 'drivers/NovatekTouch'
       - '.github/workflows/scripts-ci.yml'
   pull_request:
     paths:
       - 'Update-OnTablet.bat'
       - 'scripts/Update-OnTablet.ps1'
+      - 'scripts/WinShengInit.ps1'
       - 'installer/install.bat'
+      - 'drivers/NovatekTouch'
       - '.github/workflows/scripts-ci.yml'
   workflow_dispatch:
 
@@ -21,6 +25,11 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Checkout NovatekTouch submodule for pen & tray tool verification
+        shell: pwsh
+        run: |
+          git submodule update --init --depth 1 drivers/NovatekTouch
 
       - name: Verify Update-OnTablet.bat and install.bat on real Windows (including LanmanServer-stopped & special-char paths)
         shell: pwsh
@@ -47,15 +56,28 @@ jobs:
           }
           Write-Host "[PASS] Static CRLF / no-BOM / no-net-session / no-self-loop checks passed."
 
-          # 2. Parse-check Update-OnTablet.ps1 with PowerShell AST parser
-          $tokens = $null; $errs = $null
-          [void][System.Management.Automation.Language.Parser]::ParseFile(
-            (Resolve-Path "scripts\Update-OnTablet.ps1").Path, [ref]$tokens, [ref]$errs
+          # 2. Parse-check Update-OnTablet.ps1, WinShengInit.ps1, and Focus Pen scripts with PowerShell AST parser
+          $psChecks = @(
+            "scripts\Update-OnTablet.ps1",
+            "scripts\WinShengInit.ps1",
+            "drivers\NovatekTouch\tools\Start-PenBridge.ps1",
+            "drivers\NovatekTouch\tools\Pair-FocusPen.ps1",
+            "drivers\NovatekTouch\tools\pen-buttons\Start-PenButtons.ps1",
+            "drivers\NovatekTouch\tools\pen-dock\Watch-PenDock.ps1",
+            "drivers\NovatekTouch\tools\pen-dock\Get-PenDockState.ps1",
+            "drivers\NovatekTouch\tools\pen-dock\PenPlacement.ps1",
+            "drivers\NovatekTouch\tools\pen-dock\PenTelemetry.ps1"
           )
-          if ($errs -and $errs.Count -gt 0) {
-            throw "Update-OnTablet.ps1 syntax errors: $($errs | Out-String)"
+          foreach ($psRel in $psChecks) {
+            $tokens = $null; $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path $psRel).Path, [ref]$tokens, [ref]$errs
+            )
+            if ($errs -and $errs.Count -gt 0) {
+              throw "$psRel syntax errors: $($errs | Out-String)"
+            }
           }
-          Write-Host "[PASS] Update-OnTablet.ps1 AST parse check passed."
+          Write-Host "[PASS] All $($psChecks.Count) PowerShell scripts passed AST parse check."
 
           # 3. Copy Update-OnTablet.bat + stub Update-OnTablet.ps1 into a nasty path with spaces, Chinese, parens, and apostrophe
           $stage = "C:\Temp\O'Brien 小米平板 6S Pro (v1.8.0)"
@@ -112,4 +134,33 @@ jobs:
           # 4. Verify installer\install.bat :check_is_admin and --help
           $out5 = & cmd.exe /c "`"$PWD\installer\install.bat`" --help" 2>&1
           if ($LASTEXITCODE -ne 0) { throw "install.bat --help failed!" }
-          Write-Host "[PASS] ALL WINDOWS UAC & BAT VERIFICATION TESTS PASSED!"
+
+          # 5. Build and verify ShengSurfaceMode.exe + all 4 Focus Pen C# tools with real .NET csc.exe
+          $fw = "$env:windir\Microsoft.NET\Framework64\v4.0.30319"
+          $meta = "$env:windir\System32\WinMetadata"
+          $outTools = Join-Path $PWD "built_tools"
+          New-Item -ItemType Directory -Force -Path "$outTools\surface-mode", "$outTools\pen" | Out-Null
+
+          & "$fw\csc.exe" /nologo /target:winexe /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/out:$outTools\surface-mode\ShengSurfaceMode.exe" "drivers\NovatekTouch\tools\surface-mode\ShengSurfaceMode.cs" "drivers\NovatekTouch\tools\surface-mode\AudioEqForm.cs"
+          if ($LASTEXITCODE -ne 0) { throw "ShengSurfaceMode.exe build failed!" }
+
+          & "$fw\csc.exe" /nologo "/out:$outTools\pen\M80pPressureBridge.exe" "drivers\NovatekTouch\tools\M80pPressureBridge.cs"
+          if ($LASTEXITCODE -ne 0) { throw "M80pPressureBridge.exe build failed!" }
+
+          & "$fw\csc.exe" /nologo /reference:System.Windows.Forms.dll "/out:$outTools\pen\M80pPenButtons.exe" "drivers\NovatekTouch\tools\pen-buttons\M80pPenButtons.cs"
+          if ($LASTEXITCODE -ne 0) { throw "M80pPenButtons.exe build failed!" }
+
+          & "$fw\csc.exe" /nologo /codepage:65001 /reference:System.Windows.Forms.dll "/out:$outTools\pen\FindFocusPen.exe" "/r:$fw\System.Runtime.dll" "/r:$fw\System.Runtime.InteropServices.WindowsRuntime.dll" "/r:$fw\System.Runtime.WindowsRuntime.dll" "/r:$meta\Windows.Foundation.winmd" "/r:$meta\Windows.Devices.winmd" "drivers\NovatekTouch\tools\FindFocusPen.cs"
+          if ($LASTEXITCODE -ne 0) { throw "FindFocusPen.exe build failed!" }
+
+          & "$fw\csc.exe" /nologo "/out:$outTools\pen\ReadPenBattery.exe" "/r:$fw\System.Runtime.dll" "/r:$fw\System.Runtime.InteropServices.WindowsRuntime.dll" "/r:$fw\System.Runtime.WindowsRuntime.dll" "/r:$meta\Windows.Foundation.winmd" "/r:$meta\Windows.Devices.winmd" "/r:$meta\Windows.Storage.winmd" "drivers\NovatekTouch\tools\pen-dock\ReadPenBattery.cs"
+          if ($LASTEXITCODE -ne 0) { throw "ReadPenBattery.exe build failed!" }
+
+          Write-Host "[PASS] ALL WINDOWS UAC, BAT, PS1, AND PEN/TRAY C# BUILD TESTS PASSED!"
+
+      - name: Upload built pen & tray tools
+        uses: actions/upload-artifact@v4
+        with:
+          name: winsheng-pen-tools
+          path: built_tools/
+          retention-days: 7

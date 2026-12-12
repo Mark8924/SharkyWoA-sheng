@@ -82,6 +82,28 @@ def main() -> int:
                     if fpath.is_file():
                         shutil.copy2(fpath, sm_dst / fname)
                 print(f"[OK] Bundled ShengSurfaceMode sources into {sm_dst}")
+            pen_src = drv_dir / "tools"
+            if (pen_src / "FindFocusPen.cs").is_file():
+                pen_dst = ROOT / "dist" / "tools" / "pen"
+                pen_dst.mkdir(parents=True, exist_ok=True)
+                pen_files = [
+                    pen_src / "FindFocusPen.cs",
+                    pen_src / "M80pPressureBridge.cs",
+                    pen_src / "Start-PenBridge.ps1",
+                    pen_src / "Pair-FocusPen.ps1",
+                    pen_src / "Run-PenTask.vbs",
+                    pen_src / "pen-buttons" / "M80pPenButtons.cs",
+                    pen_src / "pen-buttons" / "Start-PenButtons.ps1",
+                    pen_src / "pen-dock" / "ReadPenBattery.cs",
+                    pen_src / "pen-dock" / "Watch-PenDock.ps1",
+                    pen_src / "pen-dock" / "Get-PenDockState.ps1",
+                    pen_src / "pen-dock" / "PenPlacement.ps1",
+                    pen_src / "pen-dock" / "PenTelemetry.ps1",
+                ]
+                for fpath in pen_files:
+                    if fpath.is_file():
+                        shutil.copy2(fpath, pen_dst / fpath.name)
+                print(f"[OK] Bundled Focus Pen tools into {pen_dst}")
     print(f"\n[OK] Packaged modular drivers into {DIST}")
     return 0
 

@@ -156,14 +156,23 @@ try {
 
     # 3. Stop running WinSheng helper apps so tool binaries can be replaced cleanly
     Write-Step "[2/6] Staging drivers, firmware, UMDs, tools, and init scripts to C:\WinSheng..."
-    foreach ($tName in @('Sheng M80p Surface Mode', 'Sheng M80p Pressure Bridge', 'Sheng M80p Pen Buttons')) {
+    foreach ($tName in @('Sheng M80p Surface Mode', 'Sheng M80p Pressure Bridge', 'Sheng M80p Pen Buttons', 'Sheng M80p Pen Dock Notifications')) {
         $tsk = Get-ScheduledTask -TaskName $tName -ErrorAction SilentlyContinue
         if ($tsk -and $tsk.State -eq 'Running') {
             Stop-ScheduledTask -TaskName $tName -ErrorAction SilentlyContinue
         }
     }
-    foreach ($pName in @('ShengSurfaceMode', 'M80pPressureBridge', 'M80pPenButtons')) {
+    foreach ($pName in @('ShengSurfaceMode', 'M80pPressureBridge', 'M80pPenButtons', 'FindFocusPen', 'ReadPenBattery')) {
         Get-Process -Name $pName -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    }
+    Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -match 'Watch-PenDock\.ps1|Start-PenBridge\.ps1|Start-PenButtons\.ps1' } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath (Join-Path $srcDrivers 'FpcFingerprint\WinShengFpc.inf')) {
+        & net.exe stop WbioSrvc 2>$null | Out-Null
+        Get-CimInstance Win32_Service -Filter "Name='WbioSrvc'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.ProcessId -gt 0 } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     }
     Start-Sleep -Milliseconds 400
 
@@ -319,6 +328,12 @@ try {
     Write-Host ("  USB SanPolicy  : {0} (1 = OnlineAll for Fixed USB3 drives)" -f $sanVal)
     $trayProc = Get-Process -Name ShengSurfaceMode -ErrorAction SilentlyContinue | Select-Object -First 1
     Write-Host ("  Tray Helper    : {0}" -f $(if ($trayProc) { "Running (PID $($trayProc.Id))" } else { "Registered (starts at next logon)" }))
+    $penTaskCnt = @(Get-ScheduledTask -TaskName 'Sheng M80p Pressure Bridge','Sheng M80p Pen Buttons','Sheng M80p Pen Dock Notifications' -ErrorAction SilentlyContinue).Count
+    Write-Host ("  Focus Pen Tools: {0}/3 logon tasks registered (Pair via Tray menu or Start Menu)" -f $penTaskCnt)
+    $fpcDev = Get-PnpDevice -Class Biometric -ErrorAction SilentlyContinue | Where-Object { $_.HardwareID -contains 'ROOT\SHENG_FPC' } | Select-Object -First 1
+    if ($fpcDev) {
+        Write-Host ("  Fingerprint    : {0} ({1})" -f $fpcDev.FriendlyName, $fpcDev.Status)
+    }
     Write-Host ("  Driver Errors  : {0}" -f $drvFailed.Count)
     Write-Host ("  Reboot Needed  : {0}" -f $(if ($needsReboot) { 'Yes (recommended so updated UMDs/drivers reload cleanly)' } else { 'Optional' }))
 
