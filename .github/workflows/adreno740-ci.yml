@@ -1027,6 +1027,7 @@ jobs:
           cd /tmp/vkd3d-proton
           meson setup build-arm64x --cross-file /tmp/vkd3d-arm64x.ini \
             -Dbuildtype=release \
+            -Db_ndebug=true \
             -Denable_tests=false \
             -Denable_extras=false \
             -Denable_trace=false \
@@ -1037,7 +1038,7 @@ jobs:
         run: |
           WDK_INC=$(ls -d /tmp/wdk/c/Include/* | head -n 1)
           mkdir -p "$GITHUB_WORKSPACE/out/d3d12-arm64x" /tmp/d12_obj
-          aarch64-w64-mingw32-clang++ -marm64x -O2 -std=c++14 -fno-exceptions -fno-rtti \
+          aarch64-w64-mingw32-clang++ -marm64x -O2 -DNDEBUG -std=c++14 -fno-exceptions -fno-rtti \
             -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
             -I"$GITHUB_WORKSPACE/drivers/adreno740/umd/d3d12" \
             -I"$GITHUB_WORKSPACE/kmd" \
@@ -1167,6 +1168,7 @@ jobs:
           cd /tmp/vkd3d-proton
           meson setup build-x86 --cross-file /tmp/vkd3d-x86.ini \
             -Dbuildtype=release \
+            -Db_ndebug=true \
             -Denable_tests=false \
             -Denable_extras=false \
             -Denable_trace=false \
@@ -1177,7 +1179,7 @@ jobs:
         run: |
           WDK_INC=$(ls -d /tmp/wdk/c/Include/* | head -n 1)
           mkdir -p "$GITHUB_WORKSPACE/out/d3d12-x86-wow64" /tmp/d12_obj_x86
-          i686-w64-mingw32-clang++ -O2 -std=c++14 -fno-exceptions -fno-rtti \
+          i686-w64-mingw32-clang++ -O2 -DNDEBUG -msse2 -mfpmath=sse -std=c++14 -fno-exceptions -fno-rtti \
             -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
             -I"$GITHUB_WORKSPACE/drivers/adreno740/umd/d3d12" \
             -I"$GITHUB_WORKSPACE/kmd" \
