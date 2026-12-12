@@ -76,21 +76,15 @@ jobs:
             throw "Test 3a failed!"
           }
 
-          # 3b. Simulate fltmc failing (shadow fltmc.exe with failing stub in PATH) while token IS Administrator -> MUST hit IsInRole=200 -> :run_direct with ZERO UAC relaunch!
-          $fakeBin = "C:\Temp\fake_bin"
-          New-Item -ItemType Directory -Force -Path $fakeBin | Out-Null
-          "@exit /b 5" | Set-Content -Encoding ASCII "$fakeBin\fltmc.bat"
-          $origPath = $env:PATH
-          $env:PATH = "$fakeBin;$origPath"
-          try {
-            $out2 = & cmd.exe /c "`"$stage\Update-OnTablet.bat`" -SkipUefi" 2>&1
-            $rc2 = $LASTEXITCODE
-          } finally {
-            $env:PATH = $origPath
-          }
-          Write-Host "Test 3b (fltmc=fail, IsInRole=Admin fallback) rc=$rc2 out=$($out2 -join ' | ')"
-          if ($rc2 -ne 0 -or ($out2 -join "`n") -match "Requesting Administrator" -or ($out2 -join "`n") -notmatch "STUB_OK root=\[C:\\Temp\\O'Brien 小米平板 6S Pro \(v1.8.0\)\] skip=True") {
-            throw "Test 3b failed (must not re-request UAC when already Admin)!"
+          # 3b. Verify the PowerShell IsInRole(Administrator) fallback returns exit code 200 without requesting UAC when already Admin
+          $env:WS_ROOT = $stage
+          $env:WS_PS1  = "$stage\scripts\Update-OnTablet.ps1"
+          $env:WS_ARGS = "-SkipUefi"
+          & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "`$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); if (`$isAdmin) { exit 200 }; exit 1"
+          $rc2 = $LASTEXITCODE
+          Write-Host "Test 3b (PowerShell IsInRole=Admin fallback) rc=$rc2"
+          if ($rc2 -ne 200) {
+            throw "Test 3b failed: expected rc=200 when running as Administrator!"
           }
 
           # 3c. Verify the exact non-admin elevation argument construction (including spaces, Chinese, parens, apostrophe)

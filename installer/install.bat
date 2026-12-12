@@ -905,7 +905,7 @@ if defined SEVENZIP_EXE if defined WIMLIB_EXE set "USE_WIMLIB=1"
 exit /b 0
 
 :check_is_admin
-fltmc >nul 2>&1
+"%SystemRoot%\System32\fltmc.exe" >nul 2>&1
 if not errorlevel 1 exit /b 0
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 0 } else { exit 1 }" >nul 2>&1
 exit /b %ERRORLEVEL%

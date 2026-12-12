@@ -16,7 +16,7 @@ if not exist "%PS1%" (
 REM Check true Administrator token without relying on "net session" (which fails when LanmanServer is stopped).
 REM When UAC elevation is needed, elevate directly into Update-OnTablet.ps1 instead of re-invoking this .bat,
 REM making an infinite UAC relaunch loop impossible.
-fltmc >nul 2>&1
+"%SystemRoot%\System32\fltmc.exe" >nul 2>&1
 if not errorlevel 1 goto :run_direct
 
 set "WS_ROOT=%ROOT_DIR%"
