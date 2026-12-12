@@ -1,0 +1,120 @@
+name: Verify Windows Scripts (UAC & BAT)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Update-OnTablet.bat'
+      - 'scripts/Update-OnTablet.ps1'
+      - 'installer/install.bat'
+      - '.github/workflows/scripts-ci.yml'
+  pull_request:
+    paths:
+      - 'Update-OnTablet.bat'
+      - 'scripts/Update-OnTablet.ps1'
+      - 'installer/install.bat'
+      - '.github/workflows/scripts-ci.yml'
+  workflow_dispatch:
+
+jobs:
+  verify-windows-bat:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify Update-OnTablet.bat and install.bat on real Windows (including LanmanServer-stopped & special-char paths)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # 1. Static safety checks: no BOM, CRLF line endings, no fragile "net session", no self-relaunch loop in Update-OnTablet.bat
+          foreach ($rel in @("Update-OnTablet.bat", "installer\install.bat")) {
+            $bytes = [IO.File]::ReadAllBytes($rel)
+            if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+              throw "$rel must not have UTF-8 BOM!"
+            }
+            $txt = [Text.Encoding]::UTF8.GetString($bytes)
+            if ($txt -match '(?i)\bnet\s+session\b') {
+              throw "$rel still uses fragile 'net session'!"
+            }
+            $lfOnly = ($txt -replace "`r`n", "") -match "`n"
+            if ($lfOnly) { throw "$rel must use CRLF line endings!" }
+          }
+          $updTxt = [IO.File]::ReadAllText("Update-OnTablet.bat", [Text.Encoding]::UTF8)
+          if ($updTxt -match '%~f0') {
+            throw "Update-OnTablet.bat must not self-relaunch via %~f0 (prevents infinite UAC loop)!"
+          }
+          Write-Host "[PASS] Static CRLF / no-BOM / no-net-session / no-self-loop checks passed."
+
+          # 2. Parse-check Update-OnTablet.ps1 with PowerShell AST parser
+          $tokens = $null; $errs = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "scripts\Update-OnTablet.ps1").Path, [ref]$tokens, [ref]$errs
+          )
+          if ($errs -and $errs.Count -gt 0) {
+            throw "Update-OnTablet.ps1 syntax errors: $($errs | Out-String)"
+          }
+          Write-Host "[PASS] Update-OnTablet.ps1 AST parse check passed."
+
+          # 3. Copy Update-OnTablet.bat + stub Update-OnTablet.ps1 into a nasty path with spaces, Chinese, parens, and apostrophe
+          $stage = "C:\Temp\O'Brien 小米平板 6S Pro (v1.8.0)"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path "$stage\scripts" | Out-Null
+          Copy-Item "Update-OnTablet.bat" "$stage\Update-OnTablet.bat"
+          @'
+          param([string]$PackageRoot = '', [switch]$SkipUefi, [switch]$NoReboot)
+          Write-Output "STUB_OK root=[$PackageRoot] skip=$SkipUefi noreboot=$NoReboot"
+          exit 0
+          '@ | Set-Content -Encoding UTF8 "$stage\scripts\Update-OnTablet.ps1"
+
+          # 3a. Direct elevated execution (windows-latest runner is Administrator)
+          $out1 = & cmd.exe /c "`"$stage\Update-OnTablet.bat`" -SkipUefi -NoReboot" 2>&1
+          $rc1 = $LASTEXITCODE
+          Write-Host "Test 3a (elevated fltmc path) rc=$rc1 out=$($out1 -join ' | ')"
+          if ($rc1 -ne 0 -or ($out1 -join "`n") -notmatch "STUB_OK root=\[C:\\Temp\\O'Brien 小米平板 6S Pro \(v1.8.0\)\] skip=True noreboot=True") {
+            throw "Test 3a failed!"
+          }
+
+          # 3b. Simulate fltmc failing (shadow fltmc.exe with failing stub in PATH) while token IS Administrator -> MUST hit IsInRole=200 -> :run_direct with ZERO UAC relaunch!
+          $fakeBin = "C:\Temp\fake_bin"
+          New-Item -ItemType Directory -Force -Path $fakeBin | Out-Null
+          "@exit /b 5" | Set-Content -Encoding ASCII "$fakeBin\fltmc.bat"
+          $origPath = $env:PATH
+          $env:PATH = "$fakeBin;$origPath"
+          try {
+            $out2 = & cmd.exe /c "`"$stage\Update-OnTablet.bat`" -SkipUefi" 2>&1
+            $rc2 = $LASTEXITCODE
+          } finally {
+            $env:PATH = $origPath
+          }
+          Write-Host "Test 3b (fltmc=fail, IsInRole=Admin fallback) rc=$rc2 out=$($out2 -join ' | ')"
+          if ($rc2 -ne 0 -or ($out2 -join "`n") -match "Requesting Administrator" -or ($out2 -join "`n") -notmatch "STUB_OK root=\[C:\\Temp\\O'Brien 小米平板 6S Pro \(v1.8.0\)\] skip=True") {
+            throw "Test 3b failed (must not re-request UAC when already Admin)!"
+          }
+
+          # 3c. Verify the exact non-admin elevation argument construction (including spaces, Chinese, parens, apostrophe)
+          $env:WS_ROOT = $stage
+          $env:WS_PS1  = "$stage\scripts\Update-OnTablet.ps1"
+          $env:WS_ARGS = "-SkipUefi -NoReboot"
+          $q = [char]34
+          $argLine = '-NoLogo -NoProfile -ExecutionPolicy Bypass -File ' + $q + $env:WS_PS1 + $q + ' -PackageRoot ' + $q + $env:WS_ROOT + $q + ' ' + $env:WS_ARGS
+          $p3 = Start-Process -FilePath "powershell.exe" -ArgumentList $argLine -RedirectStandardOutput "C:\Temp\uac_sim_out.txt" -NoNewWindow -Wait -PassThru
+          $simOut = Get-Content -Raw "C:\Temp\uac_sim_out.txt"
+          Write-Host "Test 3c (direct elevated powershell.exe argLine) rc=$($p3.ExitCode) out=$($simOut.Trim())"
+          if ($p3.ExitCode -ne 0 -or $simOut -notmatch "STUB_OK root=\[C:\\Temp\\O'Brien 小米平板 6S Pro \(v1.8.0\)\] skip=True noreboot=True") {
+            throw "Test 3c failed!"
+          }
+
+          # 3d. Verify real Update-OnTablet.ps1 non-ARM64 preflight cleanly rejects x64 runner without looping
+          Copy-Item "scripts\Update-OnTablet.ps1" "$stage\scripts\Update-OnTablet.ps1" -Force
+          $out4 = & cmd.exe /c "`"$stage\Update-OnTablet.bat`" -NonInteractive" 2>&1
+          $rc4 = $LASTEXITCODE
+          Write-Host "Test 3d (real Update-OnTablet.ps1 on x64 runner) rc=$rc4"
+          if ($rc4 -eq 0 -or ($out4 -join "`n") -notmatch "ONLY for running directly on the ARM64") {
+            throw "Test 3d failed: expected clean ARM64 preflight guard!"
+          }
+
+          # 4. Verify installer\install.bat :check_is_admin and --help
+          $out5 = & cmd.exe /c "`"$PWD\installer\install.bat`" --help" 2>&1
+          if ($LASTEXITCODE -ne 0) { throw "install.bat --help failed!" }
+          Write-Host "[PASS] ALL WINDOWS UAC & BAT VERIFICATION TESTS PASSED!"

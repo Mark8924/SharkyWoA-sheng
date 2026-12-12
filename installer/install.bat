@@ -245,7 +245,7 @@ if "%USE_WIMLIB%"=="1" (
 ) else if "%NEED_ISO_ENGINE%"=="0" (
     echo [OK] Dry-run without ISO: skipping WIM/ISO engine check and UAC elevation.
 ) else (
-    net session >nul 2>&1
+    call :check_is_admin
     if errorlevel 1 (
         if "%WS_ELEVATED%"=="1" (
             echo [ERROR] Administrator privileges are still unavailable after UAC elevation.
@@ -903,6 +903,12 @@ if not defined WIMLIB_EXE if exist "%SCRIPT_DIR%..\..\tools\wimlib\wimlib-imagex
 
 if defined SEVENZIP_EXE if defined WIMLIB_EXE set "USE_WIMLIB=1"
 exit /b 0
+
+:check_is_admin
+fltmc >nul 2>&1
+if not errorlevel 1 exit /b 0
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 0 } else { exit 1 }" >nul 2>&1
+exit /b %ERRORLEVEL%
 
 :elevate_uac
 powershell -NoProfile -ExecutionPolicy Bypass -Command "try { $q = [char]34; $inner = $q + $env:BAT_SELF + $q + ' --ws-elevated --ws-cwd ' + $q + $env:BAT_ORIG_CWD + $q; if ($env:BAT_RAW_ARGS) { $inner = $inner + ' ' + $env:BAT_RAW_ARGS }; $argLine = '/c ' + $q + $inner + $q; $p = Start-Process -FilePath 'cmd.exe' -ArgumentList $argLine -Verb RunAs -Wait -PassThru; exit $p.ExitCode } catch { Write-Host '[ERROR] UAC elevation failed or was cancelled.'; exit 1 }"
