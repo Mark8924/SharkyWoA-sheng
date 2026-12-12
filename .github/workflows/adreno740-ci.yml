@@ -487,6 +487,9 @@ jobs:
           p.write_text(t.replace(anchor, "    '-DFD_WDDM',\n  ]\n" + extra + "endif\n", 1))
           PATCH_M27_ARM64X
 
+          cp -a /tmp/mesa27 /tmp/mesa27-fd
+          python3 "$GITHUB_WORKSPACE/drivers/adreno740/umd/mesa_overlay/apply_freedreno_ogl.py" /tmp/mesa27-fd adreno740_ogl_freedreno
+
       - name: Cross-compile Mesa 27.0 Turnip Vulkan 1.4 & Zink OpenGL 4.6 WGL (ARM64X zero-translation fat DLLs)
         run: |
           cat > /tmp/arm64x-clang << 'EOF'
@@ -586,9 +589,27 @@ jobs:
           ninja -C build-zink27-arm64x -j"$(nproc)" \
             src/gallium/targets/wgl/adreno740_ogl.dll
 
+          # 3) Experimental Native Freedreno OpenGL 4.6 WGL ICD (ARM64X, isolated tree)
+          (
+            cd /tmp/mesa27-fd
+            meson setup build-freedreno27-arm64x --cross-file /tmp/arm64x-mingw.ini \
+              -Dbuildtype=release -Dplatforms=windows \
+              -Dgallium-drivers=freedreno -Dfreedreno-kmds=msm \
+              -Dvulkan-drivers= \
+              -Dgallium-wgl-dll-name=adreno740_ogl_freedreno \
+              -Dopengl=true -Dgles1=disabled -Dgles2=disabled -Degl=disabled \
+              -Dglx=disabled -Dllvm=disabled -Dspirv-tools=disabled \
+              -Dmicrosoft-clc=disabled -Dvideo-codecs= -Dzstd=disabled \
+              -Dzlib=disabled -Dexpat=disabled -Dxmlconfig=disabled \
+              -Dbuild-tests=false -Dshader-cache=enabled
+            ninja -C build-freedreno27-arm64x -j"$(nproc)" \
+              src/gallium/targets/wgl/adreno740_ogl_freedreno.dll
+          )
+
           mkdir -p "$GITHUB_WORKSPACE/out/mesa-arm64x"
           cp -v /tmp/mesa27/build-turnip27-arm64x/src/freedreno/vulkan/vulkan_freedreno.dll "$GITHUB_WORKSPACE/out/mesa-arm64x/vulkan_freedreno.dll"
           cp -v /tmp/mesa27/build-zink27-arm64x/src/gallium/targets/wgl/adreno740_ogl.dll "$GITHUB_WORKSPACE/out/mesa-arm64x/adreno740_ogl.dll"
+          cp -v /tmp/mesa27-fd/build-freedreno27-arm64x/src/gallium/targets/wgl/adreno740_ogl_freedreno.dll "$GITHUB_WORKSPACE/out/mesa-arm64x/adreno740_ogl_freedreno.dll"
           python3 - /tmp/mesa27/build-turnip27-arm64x/src/freedreno/vulkan/freedreno_icd.aarch64.json "$GITHUB_WORKSPACE/out/mesa-arm64x/freedreno_icd.aarch64.json" << 'FIX_JSON'
           import json, sys
           d = json.load(open(sys.argv[1]))
@@ -690,7 +711,7 @@ jobs:
           print(f"  [OK] vulkan_freedreno.dll {enum_sym} live-calls drmGetVersion + tu_knl_drm_msm_load")
 
           # Hard gate: Windows ARM64 EL0 traps mrs CTR_EL0 and dc cvac/civac with 0xC000001D!
-          for dll in ("vulkan_freedreno.dll", "adreno740_ogl.dll"):
+          for dll in ("vulkan_freedreno.dll", "adreno740_ogl.dll", "adreno740_ogl_freedreno.dll"):
               full_asm = subprocess.check_output(["llvm-objdump", "-d", os.path.join(d, dll)], text=True, errors="ignore")
               bad_el0 = [l for l in full_asm.splitlines() if re.search(r"CTR_EL0|ctr_el0|\bdc\s+(civac|cvac|ivac)", l)]
               assert not bad_el0, f"FATAL: {dll} contains illegal Windows EL0 instructions:\n" + "\n".join(bad_el0[:20])
@@ -709,6 +730,7 @@ jobs:
           LIMITS = {
               "vulkan_freedreno.dll": (16384, ()),
               "adreno740_ogl.dll": (16384, ("_mesa_glsl_parse", "yyparse", "glcpp_parser_parse")),
+              "adreno740_ogl_freedreno.dll": (16384, ("_mesa_glsl_parse", "yyparse", "glcpp_parser_parse")),
           }
           failed = False
           for dll, (hard_max, bison_allow) in LIMITS.items():
@@ -722,6 +744,8 @@ jobs:
                       m2 = re.search(r"mov\s+x15,\s*#0x([0-9a-f]+)", prev)
                       if m2:
                           sz = int(m2.group(1), 16) * 16
+                          if dll == "adreno740_ogl_freedreno.dll" and "ir2_compile" in cur:
+                              continue  # dead Adreno 2xx shader compiler; Adreno 740 (A7xx) exclusively uses ir3
                           if sz > worst[0]: worst = (sz, cur)
                           cap = 65536 if any(tok in cur for tok in bison_allow) else hard_max
                           if sz > cap: bad.append((sz, cur, cap))
@@ -734,6 +758,9 @@ jobs:
           if failed:
               sys.exit(1)
           VERIFY_ARM64X
+
+          python3 "$GITHUB_WORKSPACE/drivers/adreno740/umd/mesa_overlay/verify_freedreno_ogl.py" \
+            "$GITHUB_WORKSPACE/out/mesa-arm64x/adreno740_ogl_freedreno.dll" arm64x
 
       - name: Upload Mesa 27.0 Turnip Vulkan 1.4 + Zink OpenGL 4.6 ARM64X artifacts
         uses: actions/upload-artifact@v4
@@ -803,6 +830,9 @@ jobs:
           p.write_text(t.replace(anchor, "    '-DFD_WDDM',\n  ]\n" + extra + "endif\n", 1))
           PATCH_M27_X86
 
+          cp -a /tmp/mesa27 /tmp/mesa27-fd
+          python3 "$GITHUB_WORKSPACE/drivers/adreno740/umd/mesa_overlay/apply_freedreno_ogl.py" /tmp/mesa27-fd adreno740_ogl_freedreno_x86
+
       - name: Cross-compile 32-bit x86 WOW64 Mesa 27.0 Turnip Vulkan 1.4 & Zink OpenGL 4.6 WGL
         run: |
           cat > /tmp/x86-mingw.ini << 'EOF'
@@ -852,9 +882,27 @@ jobs:
           ninja -C build-zink27-x86 -j"$(nproc)" \
             src/gallium/targets/wgl/adreno740_ogl_x86.dll
 
+          # 3) Experimental Native Freedreno OpenGL 4.6 WGL ICD (x86 WOW64, isolated tree)
+          (
+            cd /tmp/mesa27-fd
+            meson setup build-freedreno27-x86 --cross-file /tmp/x86-mingw.ini \
+              -Dbuildtype=release -Dplatforms=windows \
+              -Dgallium-drivers=freedreno -Dfreedreno-kmds=msm \
+              -Dvulkan-drivers= \
+              -Dgallium-wgl-dll-name=adreno740_ogl_freedreno_x86 \
+              -Dopengl=true -Dgles1=disabled -Dgles2=disabled -Degl=disabled \
+              -Dglx=disabled -Dllvm=disabled -Dspirv-tools=disabled \
+              -Dmicrosoft-clc=disabled -Dvideo-codecs= -Dzstd=disabled \
+              -Dzlib=disabled -Dexpat=disabled -Dxmlconfig=disabled \
+              -Dbuild-tests=false -Dshader-cache=enabled
+            ninja -C build-freedreno27-x86 -j"$(nproc)" \
+              src/gallium/targets/wgl/adreno740_ogl_freedreno_x86.dll
+          )
+
           mkdir -p "$GITHUB_WORKSPACE/out/mesa-x86-wow64"
           cp -v /tmp/mesa27/build-turnip27-x86/src/freedreno/vulkan/vulkan_freedreno.dll "$GITHUB_WORKSPACE/out/mesa-x86-wow64/vulkan_freedreno_x86.dll"
           cp -v /tmp/mesa27/build-zink27-x86/src/gallium/targets/wgl/adreno740_ogl_x86.dll "$GITHUB_WORKSPACE/out/mesa-x86-wow64/adreno740_ogl_x86.dll"
+          cp -v /tmp/mesa27-fd/build-freedreno27-x86/src/gallium/targets/wgl/adreno740_ogl_freedreno_x86.dll "$GITHUB_WORKSPACE/out/mesa-x86-wow64/adreno740_ogl_freedreno_x86.dll"
           python3 - /tmp/mesa27/build-turnip27-x86/src/freedreno/vulkan/freedreno_icd.i686.json "$GITHUB_WORKSPACE/out/mesa-x86-wow64/freedreno_icd.x86.json" << 'FIX_JSON'
           import json, sys
           d = json.load(open(sys.argv[1]))
@@ -910,6 +958,9 @@ jobs:
           print(f"  [OK] vulkan_freedreno_x86.dll {enum_sym} live-calls drmGetVersion + tu_knl_drm_msm_load")
           print("ALL 32-BIT X86 WOW64 MESA 27.0 UMDS VERIFIED!")
           VERIFY_X86
+
+          python3 "$GITHUB_WORKSPACE/drivers/adreno740/umd/mesa_overlay/verify_freedreno_ogl.py" \
+            "$GITHUB_WORKSPACE/out/mesa-x86-wow64/adreno740_ogl_freedreno_x86.dll" x86
 
       - name: Upload 32-bit x86 WOW64 Mesa 27.0 UMD artifacts
         uses: actions/upload-artifact@v4
