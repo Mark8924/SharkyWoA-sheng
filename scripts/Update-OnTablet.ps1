@@ -240,6 +240,14 @@ try {
             Write-Host "[OK] Staged $($m.Label) -> $($m.Dst)"
         }
     }
+    # Mirror ShengControlCenter publish dir cleanly so removed legacy x64 WebView2 files do not linger across upgrades
+    $srcScc = Join-Path $srcTools 'surface-mode-winui3'
+    if (Test-Path -LiteralPath $srcScc) {
+        & robocopy $srcScc 'C:\WinSheng\tools\surface-mode-winui3' /MIR /R:3 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+        if ($LASTEXITCODE -ge 8) {
+            throw "robocopy /MIR failed for surface-mode-winui3 (rc=$LASTEXITCODE)"
+        }
+    }
     foreach ($sf in @('WinShengInit.ps1', 'FixWcn7850PciePm.ps1', 'Configure-GptGuard.ps1', 'WinShengStress.ps1')) {
         $sp = Join-Path $srcScripts $sf
         if (Test-Path -LiteralPath $sp) {
