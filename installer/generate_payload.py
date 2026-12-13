@@ -1115,7 +1115,7 @@ def main() -> int:
     gpt_guard_ps1 = repo_root / "scripts" / "Configure-GptGuard.ps1"
     if gpt_guard_ps1.is_file():
         shutil.copy2(gpt_guard_ps1, ws_dir / "Configure-GptGuard.ps1")
-    for sub in ("drivers", "firmware", "umd", "umd_x86", "tools"):
+    for sub in ("drivers", "firmware", "umd", "umd_x86", "tools", "compat"):
         src_sub = repo_root / "dist" / sub
         if src_sub.is_dir():
             shutil.copytree(src_sub, ws_dir / sub, dirs_exist_ok=True, ignore=_ignore_macos_junk)

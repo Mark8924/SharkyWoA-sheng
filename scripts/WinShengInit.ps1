@@ -523,10 +523,12 @@ try {
     Write-Warning "[WARN][SAN] USB/SAN setup encountered an error (continuing): $($_.Exception.Message)"
 }
 
-# 4f. Build & auto-register the unified bottom-right ShengSurfaceMode tray utility
-#     (Second-screen-only Touchpad/Pen Tablet switcher, Pen area & side buttons, and WN8030 keyboard backlight)
+# 4f. Register unified bottom-right ShengControlCenter (WinUI 3) or fallback ShengSurfaceMode tray utility
+#     (Display/scaling, Pro EQ/DSP, Per-game DXVK & zero-reboot OpenGL switcher, FPS HUD, Pen & Keyboard)
 Write-Ckpt "STEP5F_SURFACE_MODE"
 try {
+    $ccDir = 'C:\WinSheng\tools\surface-mode-winui3'
+    $ccExe = Join-Path $ccDir 'ShengControlCenter.exe'
     $smDir = 'C:\WinSheng\tools\surface-mode'
     $smSrc = Join-Path $smDir 'ShengSurfaceMode.cs'
     $smExe = Join-Path $smDir 'ShengSurfaceMode.exe'
@@ -534,7 +536,27 @@ try {
     $smVbs = Join-Path $smDir 'Run-SurfaceMode.vbs'
     $smTask = 'Sheng M80p Surface Mode'
 
-    if ((Test-Path -LiteralPath $smSrc) -or (Test-Path -LiteralPath $smExe)) {
+    if (Test-Path -LiteralPath $ccExe) {
+        $existingTask = Get-ScheduledTask -TaskName $smTask -ErrorAction SilentlyContinue
+        if ($existingTask -and $existingTask.State -eq 'Running') {
+            Stop-ScheduledTask -TaskName $smTask -ErrorAction SilentlyContinue
+        }
+        Get-Process ShengSurfaceMode,ShengControlCenter,PresentMon -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 300
+
+        # Locale-independent BUILTIN\Users (S-1-5-32-545) with Highest RunLevel (zero-UAC)
+        $usersGroup  = (New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')).Translate([System.Security.Principal.NTAccount]).Value
+        $smTrigger   = New-ScheduledTaskTrigger -AtLogOn
+        $smPrincipal = New-ScheduledTaskPrincipal -GroupId $usersGroup -RunLevel Highest
+        $smAction    = New-ScheduledTaskAction -Execute $ccExe -WorkingDirectory $ccDir
+        $smSettings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([timespan]::Zero) -MultipleInstances IgnoreNew -RestartInterval (New-TimeSpan -Minutes 1) -RestartCount 5
+        Register-ScheduledTask -TaskName $smTask -Trigger $smTrigger -Action $smAction -Principal $smPrincipal -Settings $smSettings -Force -ErrorAction Stop | Out-Null
+        Write-Host "[TRAY] Registered WinUI 3 Control Center logon task '$smTask' for $usersGroup -> $ccExe"
+        Write-Ckpt "STEP5F_SURFACE_MODE_OK mode=winui3"
+        if ($NoReboot -and (Get-Process explorer -ErrorAction SilentlyContinue)) {
+            Start-ScheduledTask -TaskName $smTask -ErrorAction SilentlyContinue
+        }
+    } elseif ((Test-Path -LiteralPath $smSrc) -or (Test-Path -LiteralPath $smExe)) {
         $needBuild = $false
         $srcHash = $null
         if (Test-Path -LiteralPath $smSrc) {
