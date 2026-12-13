@@ -1,54 +1,54 @@
 [submodule "drivers/adreno740/kmd"]
 	path = drivers/adreno740/kmd
-	url = ../Adreno740-KMD.git
+	url = https://github.com/SharkyWoA/Adreno740-KMD.git
 [submodule "drivers/adreno740/umd/mesa_overlay"]
 	path = drivers/adreno740/umd/mesa_overlay
-	url = ../Adreno740-UMD-Mesa.git
+	url = https://github.com/Mark8924/Adreno740-UMD-Mesa.git
 [submodule "drivers/adreno740/umd/d3d11"]
 	path = drivers/adreno740/umd/d3d11
-	url = ../Adreno740-D3D11-DXVK.git
+	url = https://github.com/Mark8924/Adreno740-D3D11-DXVK.git
 [submodule "drivers/adreno740/umd/d3d12"]
 	path = drivers/adreno740/umd/d3d12
-	url = ../Adreno740-D3D12-VKD3D.git
+	url = https://github.com/SharkyWoA/Adreno740-D3D12-VKD3D.git
 [submodule "drivers/SM8550Perf"]
 	path = drivers/SM8550Perf
-	url = ../SM8550Perf.git
+	url = https://github.com/SharkyWoA/SM8550Perf.git
 [submodule "drivers/QcomAudio"]
 	path = drivers/QcomAudio
-	url = ../QcomAudio.git
+	url = https://github.com/SharkyWoA/QcomAudio.git
 [submodule "drivers/QcomPower"]
 	path = drivers/QcomPower
-	url = ../QcomPower.git
+	url = https://github.com/SharkyWoA/QcomPower.git
 [submodule "drivers/QcomUsb"]
 	path = drivers/QcomUsb
-	url = ../QcomUsb.git
+	url = https://github.com/SharkyWoA/QcomUsb.git
 [submodule "drivers/QcomWcn7850"]
 	path = drivers/QcomWcn7850
-	url = ../QcomWcn7850.git
+	url = https://github.com/SharkyWoA/QcomWcn7850.git
 [submodule "drivers/QcomSensors"]
 	path = drivers/QcomSensors
-	url = ../QcomSensors.git
+	url = https://github.com/SharkyWoA/QcomSensors.git
 [submodule "drivers/QcomCamera"]
 	path = drivers/QcomCamera
-	url = ../QcomCamera.git
+	url = https://github.com/SharkyWoA/QcomCamera.git
 [submodule "drivers/QcomIris"]
 	path = drivers/QcomIris
-	url = ../QcomIris.git
+	url = https://github.com/SharkyWoA/QcomIris.git
 [submodule "drivers/NanosicKeyboard"]
 	path = drivers/NanosicKeyboard
-	url = ../NanosicKeyboard.git
+	url = https://github.com/SharkyWoA/NanosicKeyboard.git
 [submodule "drivers/NovatekTouch"]
 	path = drivers/NovatekTouch
-	url = ../NovatekTouch.git
+	url = https://github.com/Mark8924/NovatekTouch.git
 [submodule "kit/SM8550Kit"]
 	path = kit/SM8550Kit
-	url = ../SM8550Kit.git
+	url = https://github.com/SharkyWoA/SM8550Kit.git
 [submodule "uefi/UEFI-sheng"]
 	path = uefi/UEFI-sheng
-	url = ../UEFI-sheng.git
+	url = https://github.com/SharkyWoA/UEFI-sheng.git
 [submodule "drivers/GptGuard"]
 	path = drivers/GptGuard
-	url = ../GptGuard.git
+	url = https://github.com/SharkyWoA/GptGuard.git
 [submodule "drivers/FpcFingerprint"]
 	path = drivers/FpcFingerprint
-	url = ../FpcFingerprint.git
+	url = https://github.com/SharkyWoA/FpcFingerprint.git
