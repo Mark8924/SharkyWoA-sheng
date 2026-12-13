@@ -1,6 +1,6 @@
 [submodule "drivers/adreno740/kmd"]
 	path = drivers/adreno740/kmd
-	url = https://github.com/SharkyWoA/Adreno740-KMD.git
+	url = https://github.com/Mark8924/Adreno740-KMD.git
 [submodule "drivers/adreno740/umd/mesa_overlay"]
 	path = drivers/adreno740/umd/mesa_overlay
 	url = https://github.com/Mark8924/Adreno740-UMD-Mesa.git
