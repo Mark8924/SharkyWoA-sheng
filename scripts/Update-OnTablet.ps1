@@ -125,7 +125,9 @@ try {
 
     # 2. Trust signing certificates & ensure test signing is enabled BEFORE pnputil
     Write-Step "[1/6] Ensuring Test Signing and trusting WinSheng certificates..."
-    & bcdedit /set testsigning on | Out-Null
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { & bcdedit /set testsigning on 2>&1 | Out-Null } finally { $ErrorActionPreference = $prevEap }
     $certsTrusted = 0
     $trustedThumbs = @{}
     function Add-TrustedCert([Security.Cryptography.X509Certificates.X509Certificate2]$CertObj, [string]$CerPath, [string]$Label) {
@@ -133,10 +135,16 @@ try {
         $okRoot = $false
         $okPub  = $false
         if ($CerPath -and (Test-Path -LiteralPath $CerPath)) {
-            & certutil -addstore -f ROOT $CerPath | Out-Null
-            if ($LASTEXITCODE -eq 0) { $okRoot = $true }
-            & certutil -addstore -f TrustedPublisher $CerPath | Out-Null
-            if ($LASTEXITCODE -eq 0) { $okPub = $true }
+            $pEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                & certutil -addstore -f ROOT $CerPath 2>&1 | Out-Null
+                if ($LASTEXITCODE -eq 0) { $okRoot = $true }
+                & certutil -addstore -f TrustedPublisher $CerPath 2>&1 | Out-Null
+                if ($LASTEXITCODE -eq 0) { $okPub = $true }
+            } finally {
+                $ErrorActionPreference = $pEap
+            }
         }
         if ($CertObj -and (-not $okRoot -or -not $okPub)) {
             foreach ($stName in @([Security.Cryptography.X509Certificates.StoreName]::Root, [Security.Cryptography.X509Certificates.StoreName]::TrustedPublisher)) {
@@ -162,8 +170,14 @@ try {
             $x509 = New-Object Security.Cryptography.X509Certificates.X509Certificate2($cf.FullName)
             if (Add-TrustedCert -CertObj $x509 -CerPath $cf.FullName -Label "certificate file $($cf.Name)") { $certsTrusted++ }
         } catch {
-            & certutil -addstore -f ROOT $cf.FullName | Out-Null
-            & certutil -addstore -f TrustedPublisher $cf.FullName | Out-Null
+            $pEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                & certutil -addstore -f ROOT $cf.FullName 2>&1 | Out-Null
+                & certutil -addstore -f TrustedPublisher $cf.FullName 2>&1 | Out-Null
+            } finally {
+                $ErrorActionPreference = $pEap
+            }
             Write-Host "[OK] Trusted certificate file: $($cf.Name)"
             $certsTrusted++
         }
@@ -265,8 +279,14 @@ try {
 
     foreach ($inf in $orderedInfs) {
         $rel = $inf.FullName.Substring('C:\WinSheng\drivers\'.Length)
-        $out = & pnputil /add-driver $inf.FullName /install 2>&1
-        $rc = $LASTEXITCODE
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $out = & pnputil /add-driver $inf.FullName /install 2>&1
+            $rc = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
         switch ($rc) {
             0    { $drvInstalled++; Write-Host ("[OK]     {0} (installed/updated)" -f $rel) }
             259  { $drvUpToDate++;  Write-Host ("[OK]     {0} (already up to date)" -f $rel) }
@@ -277,7 +297,9 @@ try {
             }
         }
     }
-    & pnputil /scan-devices | Out-Null
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { & pnputil /scan-devices 2>&1 | Out-Null } finally { $ErrorActionPreference = $prevEap }
     Write-Host ("[DRV] Summary: installed={0}, upToDate={1}, pendingReboot={2}, failed={3}" -f $drvInstalled, $drvUpToDate, $drvReboot, $drvFailed.Count)
 
     # 5. Run WinShengInit.ps1 -NoReboot synchronously (GptGuard, Firmware, UMDs, Wi-Fi PM, USB3 PM, SanPolicy=1, Tray Tool)
@@ -321,8 +343,14 @@ try {
             }
         }
         Write-Host "[UEFI] Running lossless dry-run verification first..."
-        $dryOut = & $flashExe --auto $uefiImg $shimBin $uefiFd --dry-run 2>&1
-        $dryRc = $LASTEXITCODE
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $dryOut = & $flashExe --auto $uefiImg $shimBin $uefiFd --dry-run 2>&1
+            $dryRc = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
         $dryOut | ForEach-Object { Write-Host "  $_" }
         if ($dryRc -eq 2) {
             Write-Warning "[UEFI] Safely skipped by WinShengUefiFlash (rc=2, no existing UEFI/Dualboot slot found)."
@@ -347,8 +375,14 @@ try {
                 }
             }
             try {
-                $flashOut = & $flashExe --auto $uefiImg $shimBin $uefiFd 2>&1
-                $flashRc = $LASTEXITCODE
+                $prevEap = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                try {
+                    $flashOut = & $flashExe --auto $uefiImg $shimBin $uefiFd 2>&1
+                    $flashRc = $LASTEXITCODE
+                } finally {
+                    $ErrorActionPreference = $prevEap
+                }
                 $flashOut | ForEach-Object { Write-Host "  $_" }
                 if ($flashRc -ne 0) {
                     throw "WinShengUefiFlash failed (rc=$flashRc)"
@@ -405,19 +439,14 @@ try {
 }
 
 if ($exitCode -eq 0 -and -not $NoReboot) {
-    if ($NonInteractive) {
-        if ($needsReboot) {
-            Write-Host "[REBOOT] Rebooting tablet in 5 seconds..."
-            & shutdown /r /t 5 /f /c "SharkyWoA-sheng on-tablet update complete" | Out-Null
-        }
-    } else {
-        Write-Host ""
-        $reb = Read-Host "Reboot now to apply all updated drivers and UMDs? [Y/n]"
-        if ([string]::IsNullOrWhiteSpace($reb) -or $reb -match '^(y|yes)$') {
-            & shutdown /r /t 3 /f /c "SharkyWoA-sheng on-tablet update complete" | Out-Null
-            exit 0
-        }
+    Write-Host ""
+    Write-Host "[REBOOT] Update complete! Rebooting automatically in 5 seconds (Ctrl+C to cancel)..." -ForegroundColor Cyan
+    for ($s = 5; $s -ge 1; $s--) {
+        Write-Host ("  Rebooting in {0}s..." -f $s)
+        Start-Sleep -Seconds 1
     }
+    & shutdown.exe /r /t 0 /f /c "SharkyWoA-sheng on-tablet update complete" | Out-Null
+    exit 0
 }
 
 Pause-IfInteractive
