@@ -1,0 +1,68 @@
+name: Build Native ARM64 PresentMon
+
+on:
+  push:
+    branches: [ci/build-presentmon-arm64]
+  workflow_dispatch:
+
+jobs:
+  build-presentmon-arm64:
+    runs-on: windows-latest
+    steps:
+      - name: Locate or install VS ARM64 MSVC C++ build tools
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -property installationPath | Select-Object -First 1
+          $armCl = Get-ChildItem "$vsPath\VC\Tools\MSVC\*\bin\Hostx64\arm64\cl.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $armCl) {
+              $vsInstaller = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vs_installer.exe"
+              $p = Start-Process -FilePath $vsInstaller -ArgumentList @(
+                  'modify', '--installPath', "`"$vsPath`"", '--quiet', '--norestart', '--nocache',
+                  '--add', 'Microsoft.VisualStudio.Component.VC.Tools.ARM64'
+              ) -Wait -PassThru -NoNewWindow
+              if ($p.ExitCode -notin 0, 3010) { throw "vs_installer exited $($p.ExitCode)" }
+          }
+          $msbuild = Join-Path $vsPath 'MSBuild\Current\Bin\MSBuild.exe'
+          $toolsets = Get-ChildItem "$vsPath\MSBuild\Microsoft\VC" -Directory | Sort-Object Name -Descending
+          Write-Host ("VS={0} Toolsets={1}" -f $vsPath, ($toolsets.Name -join ','))
+          $ts = if ($toolsets.Name -contains 'v180') { 'v145' } else { 'v143' }
+          "MSBUILD=$msbuild" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TOOLSET=$ts" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Clone & patch PresentMon v2.2.0 for v2.3+ CSV header parity
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git clone --depth 1 --branch v2.2.0 https://github.com/GameTechDev/PresentMon.git C:\pm
+          # Emit v2.3+ CSV column names (MsBetweenPresents, MsCPUBusy, MsGPUBusy) for 100% drop-in parity
+          $csv = 'C:\pm\PresentMon\CsvOutput.cpp'
+          $txt = Get-Content -LiteralPath $csv -Raw
+          $txt = $txt.Replace('L",FrameTime"', 'L",MsBetweenPresents"')
+          $txt = $txt.Replace('L",CPUBusy"', 'L",MsCPUBusy"')
+          $txt = $txt.Replace('L",GPUBusy"', 'L",MsGPUBusy"')
+          Set-Content -LiteralPath $csv -Value $txt -NoNewline
+
+      - name: Build PresentMon.vcxproj (Release|ARM64)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & $env:MSBUILD 'C:\pm\PresentMon\PresentMon.vcxproj' /p:Configuration=Release /p:Platform=ARM64 "/p:PlatformToolset=$env:TOOLSET" /p:TreatWarningAsError=false /m /v:minimal
+          if ($LASTEXITCODE -ne 0) { throw "MSBuild failed rc=$LASTEXITCODE" }
+          $exe = Get-ChildItem 'C:\pm\build\Release' -Filter 'PresentMon*ARM64*.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $exe) { $exe = Get-ChildItem 'C:\pm\build' -Recurse -Filter 'PresentMon*.exe' | Select-Object -First 1 }
+          if (-not $exe) { throw "PresentMon ARM64 exe not found!" }
+          $b = [System.IO.File]::ReadAllBytes($exe.FullName)
+          $pe = [BitConverter]::ToInt32($b, 0x3C)
+          $mach = [BitConverter]::ToUInt16($b, $pe + 4)
+          Write-Host ("Built: {0} ({1} bytes) PE_Machine=0x{2:X4}" -f $exe.FullName, $exe.Length, $mach)
+          if ($mach -ne 0xAA64) { throw ("Expected ARM64 (0xAA64), got 0x{0:X4}" -f $mach) }
+          New-Item -ItemType Directory -Force 'C:\pm_out' | Out-Null
+          Copy-Item $exe.FullName 'C:\pm_out\PresentMon.exe' -Force
+
+      - name: Upload PresentMon-arm64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: presentmon-arm64
+          path: C:\pm_out\PresentMon.exe
