@@ -673,7 +673,9 @@ try {
                     "/r:$fwDir\System.Runtime.WindowsRuntime.dll",
                     "/r:$winMeta\Windows.Foundation.winmd",
                     "/r:$winMeta\Windows.Data.winmd",
-                    "/r:$winMeta\Windows.UI.winmd"
+                    "/r:$winMeta\Windows.UI.winmd",
+                    "/r:$winMeta\Windows.Devices.winmd",
+                    "/r:$winMeta\Windows.Storage.winmd"
                 )
             },
             @{
