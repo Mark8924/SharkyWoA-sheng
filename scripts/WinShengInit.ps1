@@ -651,12 +651,25 @@ try {
             @{
                 Src = 'M80pPressureBridge.cs'
                 Exe = 'M80pPressureBridge.exe'
-                Args = @('/nologo')
+                Args = @('/nologo', '/target:winexe')
             },
             @{
                 Src = 'M80pPenButtons.cs'
                 Exe = 'M80pPenButtons.exe'
-                Args = @('/nologo', '/reference:System.Windows.Forms.dll')
+                Args = @('/nologo', '/target:winexe', '/reference:System.Windows.Forms.dll')
+            },
+            @{
+                Src = 'M80pPenDock.cs'
+                Exe = 'M80pPenDock.exe'
+                Args = @(
+                    '/nologo', '/target:winexe', '/codepage:65001',
+                    "/r:$fwDir\System.Runtime.dll",
+                    "/r:$fwDir\System.Runtime.InteropServices.WindowsRuntime.dll",
+                    "/r:$fwDir\System.Runtime.WindowsRuntime.dll",
+                    "/r:$winMeta\Windows.Foundation.winmd",
+                    "/r:$winMeta\Windows.Data.winmd",
+                    "/r:$winMeta\Windows.UI.winmd"
+                )
             },
             @{
                 Src = 'FindFocusPen.cs'
@@ -768,28 +781,37 @@ try {
             Write-Warning "[WARN][PEN] Could not create Start Menu shortcut: $($_.Exception.Message)"
         }
 
+        # Stop any legacy PowerShell/wscript polling pen watchers before registering direct WinExe tasks
+        Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+            Where-Object {
+                ($_.Name -eq 'powershell.exe' -or $_.Name -eq 'wscript.exe') -and
+                ($_.CommandLine -match 'Watch-PenDock\.ps1|Start-PenBridge\.ps1|Start-PenButtons\.ps1|Run-PenTask\.vbs')
+            } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+
         # Register Focus Pen logon tasks for BUILTIN\Users (locale-independent S-1-5-32-545)
+        # Launch zero-polling event-driven native ARM64 WinExes directly (no wscript/powershell hosts).
         $penUsersGroup = (New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')).Translate([System.Security.Principal.NTAccount]).Value
         $penTrigger    = New-ScheduledTaskTrigger -AtLogOn
         $penPrincipal  = New-ScheduledTaskPrincipal -GroupId $penUsersGroup -RunLevel Limited
         $penSettings   = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([timespan]::Zero) -MultipleInstances IgnoreNew -RestartInterval (New-TimeSpan -Minutes 1) -RestartCount 5
 
         $penTasks = @(
-            @{ Name = 'Sheng M80p Pressure Bridge';       Script = 'Start-PenBridge.ps1';  Args = '-Watch'; Req = 'M80pPressureBridge.exe' },
-            @{ Name = 'Sheng M80p Pen Buttons';           Script = 'Start-PenButtons.ps1'; Args = '';       Req = 'M80pPenButtons.exe' },
-            @{ Name = 'Sheng M80p Pen Dock Notifications'; Script = 'Watch-PenDock.ps1';    Args = '';       Req = 'FindFocusPen.exe' }
+            @{ Name = 'Sheng M80p Pressure Bridge';       Exe = 'M80pPressureBridge.exe'; Args = '--watch' },
+            @{ Name = 'Sheng M80p Pen Buttons';           Exe = 'M80pPenButtons.exe';     Args = '--watch' },
+            @{ Name = 'Sheng M80p Pen Dock Notifications'; Exe = 'M80pPenDock.exe';        Args = '' }
         )
         $penRegistered = 0
         foreach ($pt in $penTasks) {
-            $scriptFull = Join-Path $penDir $pt.Script
-            $reqFull    = Join-Path $penDir $pt.Req
-            if ((Test-Path -LiteralPath $scriptFull) -and (Test-Path -LiteralPath $reqFull)) {
-                $vbsArgs = "//B //Nologo `"$penVbs`" `"$scriptFull`""
-                if (-not [string]::IsNullOrWhiteSpace($pt.Args)) { $vbsArgs += " $($pt.Args)" }
-                $act = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\wscript.exe" -Argument $vbsArgs
+            $exeFull = Join-Path $penDir $pt.Exe
+            if (Test-Path -LiteralPath $exeFull) {
+                $act = if ([string]::IsNullOrWhiteSpace($pt.Args)) {
+                    New-ScheduledTaskAction -Execute $exeFull
+                } else {
+                    New-ScheduledTaskAction -Execute $exeFull -Argument $pt.Args
+                }
                 Register-ScheduledTask -TaskName $pt.Name -Trigger $penTrigger -Action $act -Principal $penPrincipal -Settings $penSettings -Force -ErrorAction Stop | Out-Null
                 $penRegistered++
-                Write-Host "[PEN] Registered auto-start logon task '$($pt.Name)' -> $scriptFull"
+                Write-Host "[PEN] Registered zero-polling auto-start task '$($pt.Name)' -> $exeFull $($pt.Args)"
                 if ($NoReboot -and (Get-Process explorer -ErrorAction SilentlyContinue)) {
                     Start-ScheduledTask -TaskName $pt.Name -ErrorAction SilentlyContinue
                 }

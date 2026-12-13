@@ -163,11 +163,14 @@ try {
             Stop-ScheduledTask -TaskName $tName -ErrorAction SilentlyContinue
         }
     }
-    foreach ($pName in @('ShengControlCenter', 'ShengSurfaceMode', 'PresentMon', 'M80pPressureBridge', 'M80pPenButtons', 'FindFocusPen', 'ReadPenBattery')) {
+    foreach ($pName in @('ShengControlCenter', 'ShengSurfaceMode', 'PresentMon', 'M80pPressureBridge', 'M80pPenButtons', 'M80pPenDock', 'FindFocusPen', 'ReadPenBattery')) {
         Get-Process -Name $pName -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     }
-    Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -match 'Watch-PenDock\.ps1|Start-PenBridge\.ps1|Start-PenButtons\.ps1' } |
+    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+        Where-Object {
+            ($_.Name -eq 'powershell.exe' -or $_.Name -eq 'wscript.exe') -and
+            ($_.CommandLine -match 'Watch-PenDock\.ps1|Start-PenBridge\.ps1|Start-PenButtons\.ps1|Run-PenTask\.vbs')
+        } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath (Join-Path $srcDrivers 'FpcFingerprint\WinShengFpc.inf')) {
         try {
