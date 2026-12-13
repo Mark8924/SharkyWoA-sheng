@@ -758,7 +758,14 @@ enum {
     KMD_ALLOC_F_D3D12       = TOPAZGPU_ALLOC_F_D3D12,
     KMD_NR_SCANOUT_HINT     = TOPAZGPU_NR_SCANOUT_HINT,
     KMD_NR_WAIT_SCANOUT_IDLE = TOPAZGPU_NR_WAIT_SCANOUT_IDLE,
-    KMD_NR_GET_MEM_STATS    = TOPAZGPU_NR_GET_MEM_STATS
+    KMD_NR_GET_MEM_STATS    = TOPAZGPU_NR_GET_MEM_STATS,
+    KMD_NR_WAIT_SCANOUT_IDLE_V2 = TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2,
+    KMD_SCANOUT_RETIRED     = TOPAZGPU_SCANOUT_RETIRED,
+    KMD_SCANOUT_BUSY        = TOPAZGPU_SCANOUT_BUSY,
+    KMD_SCANOUT_TIMEOUT     = TOPAZGPU_SCANOUT_TIMEOUT,
+    KMD_SCANOUT_INVALID_ALLOC = TOPAZGPU_SCANOUT_INVALID_ALLOC,
+    KMD_SCANOUT_DEVICE_LOST = TOPAZGPU_SCANOUT_DEVICE_LOST,
+    KMD_SCANOUT_F_POLL_ONLY = TOPAZGPU_SCANOUT_F_POLL_ONLY
 };
 
 #undef TOPAZGPU_ESC_MAGIC
@@ -785,6 +792,13 @@ enum {
 #undef TOPAZGPU_NR_SCANOUT_HINT
 #undef TOPAZGPU_NR_WAIT_SCANOUT_IDLE
 #undef TOPAZGPU_NR_GET_MEM_STATS
+#undef TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2
+#undef TOPAZGPU_SCANOUT_RETIRED
+#undef TOPAZGPU_SCANOUT_BUSY
+#undef TOPAZGPU_SCANOUT_TIMEOUT
+#undef TOPAZGPU_SCANOUT_INVALID_ALLOC
+#undef TOPAZGPU_SCANOUT_DEVICE_LOST
+#undef TOPAZGPU_SCANOUT_F_POLL_ONLY
 #undef TOPAZGPU_ALLOC_MAGIC
 #undef TOPAZGPU_ALLOC_UMD
 #undef TOPAZGPU_ALLOC_SHAREDPRIMARY
@@ -799,6 +813,7 @@ enum {
 #define topazgpu_mmap        umd_topazgpu_mmap
 #define topazgpu_gem_by_iova umd_topazgpu_gem_by_iova
 #define topazgpu_mem_stats   umd_topazgpu_mem_stats
+#define topazgpu_wait_scanout_idle_v2 umd_topazgpu_wait_scanout_idle_v2
 #define topazgpu_escape      umd_topazgpu_escape
 #define topazgpu_alloc       umd_topazgpu_alloc
 #include "../umd/mesa_overlay/overlay/src/freedreno/drm/wddm/topazgpu_escape.h"
@@ -806,6 +821,7 @@ enum {
 #undef topazgpu_mmap
 #undef topazgpu_gem_by_iova
 #undef topazgpu_mem_stats
+#undef topazgpu_wait_scanout_idle_v2
 #undef topazgpu_escape
 #undef topazgpu_alloc
 
@@ -854,6 +870,22 @@ void test_topazgpu_escape_abi_parity(void)
     assert(KMD_NR_SCANOUT_HINT      == TOPAZGPU_NR_SCANOUT_HINT);
     assert(KMD_NR_WAIT_SCANOUT_IDLE == TOPAZGPU_NR_WAIT_SCANOUT_IDLE);
     assert(KMD_NR_GET_MEM_STATS     == TOPAZGPU_NR_GET_MEM_STATS);
+    assert(KMD_NR_WAIT_SCANOUT_IDLE_V2 == TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2);
+    assert(KMD_SCANOUT_RETIRED      == TOPAZGPU_SCANOUT_RETIRED);
+    assert(KMD_SCANOUT_BUSY         == TOPAZGPU_SCANOUT_BUSY);
+    assert(KMD_SCANOUT_TIMEOUT      == TOPAZGPU_SCANOUT_TIMEOUT);
+    assert(KMD_SCANOUT_INVALID_ALLOC == TOPAZGPU_SCANOUT_INVALID_ALLOC);
+    assert(KMD_SCANOUT_DEVICE_LOST  == TOPAZGPU_SCANOUT_DEVICE_LOST);
+    assert(KMD_SCANOUT_F_POLL_ONLY  == TOPAZGPU_SCANOUT_F_POLL_ONLY);
+    assert(sizeof(struct topazgpu_wait_scanout_idle_v2) == 32u);
+    assert(sizeof(struct topazgpu_wait_scanout_idle_v2) == sizeof(struct umd_topazgpu_wait_scanout_idle_v2));
+    assert(offsetof(struct topazgpu_wait_scanout_idle_v2, handle)         == offsetof(struct umd_topazgpu_wait_scanout_idle_v2, handle));
+    assert(offsetof(struct topazgpu_wait_scanout_idle_v2, timeout_ms)     == offsetof(struct umd_topazgpu_wait_scanout_idle_v2, timeout_ms));
+    assert(offsetof(struct topazgpu_wait_scanout_idle_v2, flags)          == offsetof(struct umd_topazgpu_wait_scanout_idle_v2, flags));
+    assert(offsetof(struct topazgpu_wait_scanout_idle_v2, result)         == offsetof(struct umd_topazgpu_wait_scanout_idle_v2, result));
+    assert(offsetof(struct topazgpu_wait_scanout_idle_v2, reason)         == offsetof(struct umd_topazgpu_wait_scanout_idle_v2, reason));
+    assert(offsetof(struct topazgpu_wait_scanout_idle_v2, reserved)       == offsetof(struct umd_topazgpu_wait_scanout_idle_v2, reserved));
+    assert(offsetof(struct topazgpu_wait_scanout_idle_v2, present_serial) == offsetof(struct umd_topazgpu_wait_scanout_idle_v2, present_serial));
     assert(sizeof(struct topazgpu_mem_stats) == 32u);
     assert(sizeof(struct topazgpu_mem_stats) == sizeof(struct umd_topazgpu_mem_stats));
     assert(offsetof(struct topazgpu_mem_stats, bo_bytes)       == offsetof(struct umd_topazgpu_mem_stats, bo_bytes));
