@@ -935,6 +935,94 @@ try {
     Write-Warning "[WARN][PEN] Focus Pen tools setup failed (continuing): $($_.Exception.Message)"
 }
 
+# 5F3. Enable Windows 11 "Optimizations for windowed games" (SwapEffectUpgradeEnable=1) by default.
+#      Respects existing explicit user preference (SwapEffectUpgradeEnable=0 or =1) if already set.
+#      Applies to loaded interactive user hives and C:\Users\Default\NTUSER.DAT (for fresh installs).
+Write-Ckpt "STEP5F3_WINDOWED_GAME_OPT"
+try {
+    function Set-WindowedGameOptDefault {
+        param([Parameter(Mandatory)][string]$RegKeyPath)
+        if (-not (Test-Path -LiteralPath $RegKeyPath)) {
+            New-Item -Path $RegKeyPath -Force -ErrorAction Stop | Out-Null
+        }
+        $cur = (Get-ItemProperty -LiteralPath $RegKeyPath -Name 'DirectXUserGlobalSettings' -ErrorAction SilentlyContinue).DirectXUserGlobalSettings
+        if ($null -eq $cur) { $cur = '' } else { $cur = [string]$cur }
+        $parts = New-Object System.Collections.Generic.List[string]
+        foreach ($raw in ($cur -split ';')) {
+            $t = $raw.Trim()
+            if ($t.Length -gt 0) {
+                if ($t -match '^SwapEffectUpgradeEnable=') {
+                    return $false
+                }
+                $parts.Add($t)
+            }
+        }
+        $parts.Add('SwapEffectUpgradeEnable=1')
+        $newVal = ($parts -join ';') + ';'
+        New-ItemProperty -LiteralPath $RegKeyPath -Name 'DirectXUserGlobalSettings' -Value $newVal -PropertyType String -Force -ErrorAction Stop | Out-Null
+        return $true
+    }
+
+    $wgoSubKey = 'Software\Microsoft\DirectX\UserGpuPreferences'
+    $wgoApplied = 0
+
+    # Current user hive (when running interactively / elevated via Update-OnTablet, not LocalSystem)
+    try {
+        $curSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        if ($curSid -like 'S-1-5-21-*') {
+            if (Set-WindowedGameOptDefault -RegKeyPath "HKCU:\$wgoSubKey") { $wgoApplied++ }
+        }
+    } catch {}
+
+    # All loaded normal user hives under HKEY_USERS
+    foreach ($uKey in (Get-ChildItem -Path 'Registry::HKEY_USERS' -ErrorAction SilentlyContinue)) {
+        if ($uKey.PSChildName -like 'S-1-5-21-*' -and $uKey.PSChildName -notlike '*_Classes') {
+            try {
+                if (Set-WindowedGameOptDefault -RegKeyPath "Registry::HKEY_USERS\$($uKey.PSChildName)\$wgoSubKey") {
+                    $wgoApplied++
+                }
+            } catch {}
+        }
+    }
+
+    # Default user profile hive so newly created Windows accounts inherit SwapEffectUpgradeEnable=1
+    $defNtUser = 'C:\Users\Default\NTUSER.DAT'
+    if (Test-Path -LiteralPath $defNtUser) {
+        $mountKey = 'HKU\WinShengDefaultHive'
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $loaded = $false
+        try {
+            & reg.exe load $mountKey $defNtUser 2>&1 | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                $loaded = $true
+                if (Set-WindowedGameOptDefault -RegKeyPath "Registry::HKEY_USERS\WinShengDefaultHive\$wgoSubKey") {
+                    $wgoApplied++
+                }
+            }
+        } finally {
+            if ($loaded) {
+                [GC]::Collect()
+                [GC]::WaitForPendingFinalizers()
+                & reg.exe unload $mountKey 2>&1 | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                    Start-Sleep -Milliseconds 300
+                    [GC]::Collect()
+                    [GC]::WaitForPendingFinalizers()
+                    & reg.exe unload $mountKey 2>&1 | Out-Null
+                }
+            }
+            $ErrorActionPreference = $prevEap
+        }
+    }
+
+    Write-Host "[GFX] Windowed Game Optimization default enabled (hives updated: $wgoApplied)"
+    Write-Ckpt "STEP5F3_WINDOWED_GAME_OPT_OK applied=$wgoApplied"
+} catch {
+    Write-Ckpt "STEP5F3_WINDOWED_GAME_OPT_ERR $($_.Exception.Message)"
+    Write-Warning "[WARN][GFX] Windowed Game Optimization default failed (continuing): $($_.Exception.Message)"
+}
+
 # 5G. Optional FPC1553 fingerprint driver (WBDI) - install only when the package ships
 Write-Ckpt "STEP5G_FPC"
 try {
