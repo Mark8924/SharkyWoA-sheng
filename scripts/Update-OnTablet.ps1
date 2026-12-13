@@ -56,6 +56,7 @@ $srcFw      = Join-Path $distDir 'firmware'
 $srcUmd     = Join-Path $distDir 'umd'
 $srcUmd32   = Join-Path $distDir 'umd_x86'
 $srcTools   = Join-Path $distDir 'tools'
+$srcCompat  = Join-Path $distDir 'compat'
 $srcScripts = Join-Path $PackageRoot 'scripts'
 
 if (-not (Test-Path -LiteralPath $srcDrivers)) {
@@ -162,7 +163,7 @@ try {
             Stop-ScheduledTask -TaskName $tName -ErrorAction SilentlyContinue
         }
     }
-    foreach ($pName in @('ShengSurfaceMode', 'M80pPressureBridge', 'M80pPenButtons', 'FindFocusPen', 'ReadPenBattery')) {
+    foreach ($pName in @('ShengControlCenter', 'ShengSurfaceMode', 'PresentMon', 'M80pPressureBridge', 'M80pPenButtons', 'FindFocusPen', 'ReadPenBattery')) {
         Get-Process -Name $pName -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     }
     Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
@@ -188,7 +189,8 @@ try {
         @{ Src = $srcFw;      Dst = 'C:\WinSheng\firmware'; Label = 'firmware' },
         @{ Src = $srcUmd;     Dst = 'C:\WinSheng\umd';      Label = 'umd (ARM64)' },
         @{ Src = $srcUmd32;   Dst = 'C:\WinSheng\umd_x86';  Label = 'umd_x86 (WOW64)' },
-        @{ Src = $srcTools;   Dst = 'C:\WinSheng\tools';    Label = 'tools' }
+        @{ Src = $srcTools;   Dst = 'C:\WinSheng\tools';    Label = 'tools' },
+        @{ Src = $srcCompat;  Dst = 'C:\WinSheng\compat';   Label = 'compat (per-game DX packs)' }
     )
     foreach ($m in $stageMap) {
         if (Test-Path -LiteralPath $m.Src) {
@@ -332,8 +334,8 @@ try {
     Write-Host ("  PnP Problems   : {0}" -f $probNow.Count)
     $sanVal = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\partmgr\Parameters' -Name SanPolicy -ErrorAction SilentlyContinue).SanPolicy
     Write-Host ("  USB SanPolicy  : {0} (1 = OnlineAll for Fixed USB3 drives)" -f $sanVal)
-    $trayProc = Get-Process -Name ShengSurfaceMode -ErrorAction SilentlyContinue | Select-Object -First 1
-    Write-Host ("  Tray Helper    : {0}" -f $(if ($trayProc) { "Running (PID $($trayProc.Id))" } else { "Registered (starts at next logon)" }))
+    $trayProc = Get-Process -Name ShengControlCenter,ShengSurfaceMode -ErrorAction SilentlyContinue | Select-Object -First 1
+    Write-Host ("  Control Center : {0}" -f $(if ($trayProc) { "$($trayProc.ProcessName) Running (PID $($trayProc.Id))" } else { "Registered (starts at next logon)" }))
     $penTaskCnt = @(Get-ScheduledTask -TaskName 'Sheng M80p Pressure Bridge','Sheng M80p Pen Buttons','Sheng M80p Pen Dock Notifications' -ErrorAction SilentlyContinue).Count
     Write-Host ("  Focus Pen Tools: {0}/3 logon tasks registered (Pair via Tray menu or Start Menu)" -f $penTaskCnt)
     $fpcDev = Get-PnpDevice -Class Biometric -ErrorAction SilentlyContinue | Where-Object { $_.HardwareID -contains 'ROOT\SHENG_FPC' } | Select-Object -First 1
