@@ -399,6 +399,11 @@ if (Test-Path $wcnPmScript) {
     try {
         & $wcnPmScript -NoReboot
         Write-Host "[WIFI] WCN7850 PCIe/NDIS power management hardened (exit=$LASTEXITCODE)."
+        if ((Test-Path -LiteralPath 'C:\Users\Public\wcn7850_pm_fix.log') -and
+            (Select-String -Path 'C:\Users\Public\wcn7850_pm_fix.log' -Pattern 'WCN7850_REBOOT_REQUIRED=1' -Quiet -ErrorAction SilentlyContinue)) {
+            $script:PendingFileReboot = $true
+            Write-Host "[WIFI] WCN7850 registry settings were updated; one reboot is required for Wi-Fi hardening to take effect."
+        }
     } catch {
         Write-Ckpt "STEP5C_WCN7850_ERR $($_.Exception.Message)"
         Write-Warning "[WARN] FixWcn7850PciePm.ps1 failed (continuing init): $($_.Exception.Message)"

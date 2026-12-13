@@ -176,6 +176,7 @@ foreach ($dev in $wcnDevs) {
 #    - Disable OS & driver-internal PCIe/ASPM/S0Idle/S0D3Cold/SoC-retention power states
 #    - Enable hardware RSC/LSO v2 offloads, keep Wi-Fi 7 (11be) enabled
 New-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl' -Name 'AutoReboot' -PropertyType DWord -Value 1 -Force -ErrorAction SilentlyContinue | Out-Null
+$wcnChanged = $false
 $netClass = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}'
 foreach ($sub in (Get-ChildItem $netClass -ErrorAction SilentlyContinue)) {
     if ($sub.PSChildName -notmatch '^\d{4}$') { continue }
@@ -186,6 +187,17 @@ foreach ($sub in (Get-ChildItem $netClass -ErrorAction SilentlyContinue)) {
         if ($ndi -and $ndi.Service -eq 'qcwlan') { $isQc = $true }
     }
     if ($isQc) {
+        $expectedDwords = @{
+            RecoveryPolicy = 3; PCIEPolicy = 1; ASPMValue = 0; S0D3ColdEnable = 0; S0IdleEnable = 0;
+            psQpower = 0; ftEnable = 0; EnableSecondaryStation = 0; DmaAddressWidth = 35; TxRxDpcEnable = 0
+        }
+        foreach ($kv in $expectedDwords.GetEnumerator()) {
+            $curVal = $props.($kv.Key)
+            if ($null -eq $curVal -or ([int]$curVal -ne [int]$kv.Value)) { $wcnChanged = $true }
+        }
+        if ([string]::IsNullOrWhiteSpace([string]$props.NetworkAddress) -or ([string]$props.NetworkAddress -notmatch '^[0-9A-Fa-f]{12}$')) {
+            $wcnChanged = $true
+        }
         # OS-level power & wake hardening
         New-ItemProperty -Path $sub.PSPath -Name '*IdleRestriction'          -PropertyType String -Value '1'    -Force | Out-Null
         New-ItemProperty -Path $sub.PSPath -Name '*WakeOnMagicPacket'        -PropertyType String -Value '0'    -Force | Out-Null
@@ -276,6 +288,7 @@ if ($selfPath -and (Test-Path 'C:\WinSheng') -and ($selfPath -ne $installedPath)
     Copy-Item -Path $selfPath -Destination $installedPath -Force -ErrorAction SilentlyContinue
 }
 
+Log ("WCN7850_REBOOT_REQUIRED={0}" -f $(if ($wcnChanged) { 1 } else { 0 }))
 Log '=== FixWcn7850PciePm DONE ==='
 if ((-not $AsSystem) -and (-not $NoReboot)) {
     Log '[INFO] Rebooting Windows in 5s so updated WCN7850 DMA & power settings take effect...'
