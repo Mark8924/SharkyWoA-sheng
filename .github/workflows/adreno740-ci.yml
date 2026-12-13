@@ -848,6 +848,8 @@ jobs:
           windres = 'i686-w64-mingw32-windres'
           pkg-config = 'pkg-config'
           [built-in options]
+          c_args = ['-O3', '-msse4.1', '-mfpmath=sse']
+          cpp_args = ['-O3', '-msse4.1', '-mfpmath=sse']
           c_link_args = ['-Wl,--allow-multiple-definition', '-Wl,--kill-at']
           cpp_link_args = ['-Wl,--allow-multiple-definition', '-Wl,--kill-at']
           [host_machine]
