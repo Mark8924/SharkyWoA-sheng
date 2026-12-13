@@ -35,6 +35,7 @@ echo [2/5] Copying Native Pure-DXVK D3D11 + D3D12 + Mesa 27.0 Turnip Vulkan 1.4 
 copy /y "%payload%Drivers\Adreno740\adreno740_d3d11umd.dll" "%target%\Windows\System32\" >>"%log%" 2>&1
 copy /y "%payload%Drivers\Adreno740\adreno740_d3d12umd.dll" "%target%\Windows\System32\" >>"%log%" 2>&1
 copy /y "%payload%Drivers\Adreno740\adreno740_ogl.dll" "%target%\Windows\System32\" >>"%log%" 2>&1
+if exist "%payload%Drivers\Adreno740\adreno740_ogl_zink.dll" copy /y "%payload%Drivers\Adreno740\adreno740_ogl_zink.dll" "%target%\Windows\System32\" >>"%log%" 2>&1
 if exist "%payload%Drivers\Adreno740\adreno740_ogl_freedreno.dll" copy /y "%payload%Drivers\Adreno740\adreno740_ogl_freedreno.dll" "%target%\Windows\System32\" >>"%log%" 2>&1
 copy /y "%payload%Drivers\Adreno740\vulkan_freedreno.dll" "%target%\Windows\System32\" >>"%log%" 2>&1
 copy /y "%payload%Drivers\Adreno740\freedreno_icd.aarch64.json" "%target%\Windows\System32\" >>"%log%" 2>&1
