@@ -135,26 +135,37 @@ jobs:
           $out5 = & cmd.exe /c "`"$PWD\installer\install.bat`" --help" 2>&1
           if ($LASTEXITCODE -ne 0) { throw "install.bat --help failed!" }
 
-          # 5. Build and verify ShengSurfaceMode.exe + all 4 Focus Pen C# tools with real .NET csc.exe
+          # 5. Build and verify ShengSurfaceMode.exe + all 5 Focus Pen C# tools with ARM64-preferred manifest
           $fw = "$env:windir\Microsoft.NET\Framework64\v4.0.30319"
           $meta = "$env:windir\System32\WinMetadata"
+          $arm64Manifest = "drivers\NovatekTouch\tools\arm64-preferred.manifest"
           $outTools = Join-Path $PWD "built_tools"
           New-Item -ItemType Directory -Force -Path "$outTools\surface-mode", "$outTools\pen" | Out-Null
 
-          & "$fw\csc.exe" /nologo /target:winexe /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/out:$outTools\surface-mode\ShengSurfaceMode.exe" "drivers\NovatekTouch\tools\surface-mode\ShengSurfaceMode.cs" "drivers\NovatekTouch\tools\surface-mode\AudioEqForm.cs" "drivers\NovatekTouch\tools\surface-mode\GraphicsCompatForm.cs" "drivers\NovatekTouch\tools\surface-mode\FpsHudForm.cs"
+          & "$fw\csc.exe" /nologo /platform:anycpu "/win32manifest:$arm64Manifest" /target:winexe /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/out:$outTools\surface-mode\ShengSurfaceMode.exe" "drivers\NovatekTouch\tools\surface-mode\ShengSurfaceMode.cs" "drivers\NovatekTouch\tools\surface-mode\AudioEqForm.cs" "drivers\NovatekTouch\tools\surface-mode\GraphicsCompatForm.cs" "drivers\NovatekTouch\tools\surface-mode\FpsHudForm.cs"
           if ($LASTEXITCODE -ne 0) { throw "ShengSurfaceMode.exe build failed!" }
 
-          & "$fw\csc.exe" /nologo "/out:$outTools\pen\M80pPressureBridge.exe" "drivers\NovatekTouch\tools\M80pPressureBridge.cs"
+          & "$fw\csc.exe" /nologo /platform:anycpu "/win32manifest:$arm64Manifest" /target:winexe "/out:$outTools\pen\M80pPressureBridge.exe" "drivers\NovatekTouch\tools\M80pPressureBridge.cs"
           if ($LASTEXITCODE -ne 0) { throw "M80pPressureBridge.exe build failed!" }
 
-          & "$fw\csc.exe" /nologo /reference:System.Windows.Forms.dll "/out:$outTools\pen\M80pPenButtons.exe" "drivers\NovatekTouch\tools\pen-buttons\M80pPenButtons.cs"
+          & "$fw\csc.exe" /nologo /platform:anycpu "/win32manifest:$arm64Manifest" /target:winexe /reference:System.Windows.Forms.dll "/out:$outTools\pen\M80pPenButtons.exe" "drivers\NovatekTouch\tools\pen-buttons\M80pPenButtons.cs"
           if ($LASTEXITCODE -ne 0) { throw "M80pPenButtons.exe build failed!" }
 
-          & "$fw\csc.exe" /nologo /codepage:65001 /reference:System.Windows.Forms.dll "/out:$outTools\pen\FindFocusPen.exe" "/r:$fw\System.Runtime.dll" "/r:$fw\System.Runtime.InteropServices.WindowsRuntime.dll" "/r:$fw\System.Runtime.WindowsRuntime.dll" "/r:$meta\Windows.Foundation.winmd" "/r:$meta\Windows.Devices.winmd" "drivers\NovatekTouch\tools\FindFocusPen.cs"
+          & "$fw\csc.exe" /nologo /platform:anycpu "/win32manifest:$arm64Manifest" /target:winexe /codepage:65001 "/out:$outTools\pen\M80pPenDock.exe" "/r:$fw\System.Runtime.dll" "/r:$fw\System.Runtime.InteropServices.WindowsRuntime.dll" "/r:$fw\System.Runtime.WindowsRuntime.dll" "/r:$meta\Windows.Foundation.winmd" "/r:$meta\Windows.Data.winmd" "/r:$meta\Windows.UI.winmd" "/r:$meta\Windows.Devices.winmd" "/r:$meta\Windows.Storage.winmd" "drivers\NovatekTouch\tools\pen-dock\M80pPenDock.cs"
+          if ($LASTEXITCODE -ne 0) { throw "M80pPenDock.exe build failed!" }
+
+          & "$fw\csc.exe" /nologo /platform:anycpu "/win32manifest:$arm64Manifest" /codepage:65001 /reference:System.Windows.Forms.dll "/out:$outTools\pen\FindFocusPen.exe" "/r:$fw\System.Runtime.dll" "/r:$fw\System.Runtime.InteropServices.WindowsRuntime.dll" "/r:$fw\System.Runtime.WindowsRuntime.dll" "/r:$meta\Windows.Foundation.winmd" "/r:$meta\Windows.Devices.winmd" "drivers\NovatekTouch\tools\FindFocusPen.cs"
           if ($LASTEXITCODE -ne 0) { throw "FindFocusPen.exe build failed!" }
 
-          & "$fw\csc.exe" /nologo "/out:$outTools\pen\ReadPenBattery.exe" "/r:$fw\System.Runtime.dll" "/r:$fw\System.Runtime.InteropServices.WindowsRuntime.dll" "/r:$fw\System.Runtime.WindowsRuntime.dll" "/r:$meta\Windows.Foundation.winmd" "/r:$meta\Windows.Devices.winmd" "/r:$meta\Windows.Storage.winmd" "drivers\NovatekTouch\tools\pen-dock\ReadPenBattery.cs"
+          & "$fw\csc.exe" /nologo /platform:anycpu "/win32manifest:$arm64Manifest" "/out:$outTools\pen\ReadPenBattery.exe" "/r:$fw\System.Runtime.dll" "/r:$fw\System.Runtime.InteropServices.WindowsRuntime.dll" "/r:$fw\System.Runtime.WindowsRuntime.dll" "/r:$meta\Windows.Foundation.winmd" "/r:$meta\Windows.Devices.winmd" "/r:$meta\Windows.Storage.winmd" "drivers\NovatekTouch\tools\pen-dock\ReadPenBattery.cs"
           if ($LASTEXITCODE -ne 0) { throw "ReadPenBattery.exe build failed!" }
+
+          foreach ($exePath in (Get-ChildItem -Path $outTools -Recurse -Filter '*.exe')) {
+            $raw = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($exePath.FullName))
+            if ($raw -notmatch 'supportedArchitectures') {
+              throw "$($exePath.Name) is missing embedded supportedArchitectures ARM64 manifest!"
+            }
+          }
 
           Write-Host "[PASS] ALL WINDOWS UAC, BAT, PS1, AND PEN/TRAY C# BUILD TESTS PASSED!"
 

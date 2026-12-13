@@ -284,13 +284,41 @@ if ((Test-Path $gptGuardPs1) -and (Test-Path 'C:\WinSheng\drivers\WinShengGptGua
     }
 }
 
-# 2. Trust WinSheng test-signing certificate
+# 2. Trust all unique WinSheng test-signing certificates (.cer + non-Microsoft .cat signers)
 Write-Ckpt 'STEP2_CERT'
-$cert = Get-ChildItem 'C:\WinSheng\drivers' -Recurse -Filter '*.cer' -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($cert) {
-    certutil -addstore -f ROOT $cert.FullName | Out-Null
-    certutil -addstore -f TrustedPublisher $cert.FullName | Out-Null
-    Write-Host "[CERT] Trusted $($cert.FullName)"
+$trustedThumbs = @{}
+$cerList = @(Get-ChildItem 'C:\WinSheng\drivers' -Recurse -Filter '*.cer' -ErrorAction SilentlyContinue)
+foreach ($cf in $cerList) {
+    try {
+        $x509 = New-Object Security.Cryptography.X509Certificates.X509Certificate2($cf.FullName)
+        if ($trustedThumbs.ContainsKey($x509.Thumbprint)) { continue }
+        certutil -addstore -f ROOT $cf.FullName | Out-Null
+        certutil -addstore -f TrustedPublisher $cf.FullName | Out-Null
+        $trustedThumbs[$x509.Thumbprint] = $true
+        Write-Host "[CERT] Trusted $($cf.Name) ($($x509.Subject), $($x509.Thumbprint))"
+    } catch {
+        certutil -addstore -f ROOT $cf.FullName | Out-Null
+        certutil -addstore -f TrustedPublisher $cf.FullName | Out-Null
+        Write-Host "[CERT] Trusted $($cf.FullName)"
+    }
+}
+$catList = @(Get-ChildItem 'C:\WinSheng\drivers' -Recurse -Filter '*.cat' -ErrorAction SilentlyContinue)
+foreach ($catf in $catList) {
+    try {
+        $sig = Get-AuthenticodeSignature -LiteralPath $catf.FullName -ErrorAction SilentlyContinue
+        if ($sig -and $sig.SignerCertificate -and ($sig.SignerCertificate.Subject -notmatch 'Microsoft Corporation')) {
+            $tp = $sig.SignerCertificate.Thumbprint
+            if (-not $trustedThumbs.ContainsKey($tp)) {
+                $tmpCer = Join-Path $env:TEMP ("winsheng_init_signer_{0}.cer" -f $tp)
+                [IO.File]::WriteAllBytes($tmpCer, $sig.SignerCertificate.Export([Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+                certutil -addstore -f ROOT $tmpCer | Out-Null
+                certutil -addstore -f TrustedPublisher $tmpCer | Out-Null
+                Remove-Item -LiteralPath $tmpCer -Force -ErrorAction SilentlyContinue
+                $trustedThumbs[$tp] = $true
+                Write-Host "[CERT] Trusted catalog signer $($sig.SignerCertificate.Subject) ($tp)"
+            }
+        }
+    } catch {}
 }
 
 # 3. Ensure authentic sheng firmware & GPU/Video UMDs are in place (SHA256-checked, TrustedInstaller & in-use safe)
@@ -410,6 +438,48 @@ if (Test-Path $wcnPmScript) {
     }
 } else {
     Write-Host "[WARN] FixWcn7850PciePm.ps1 not found at $wcnPmScript"
+}
+
+# 4b2. Disable aggressive D3 idle power-off on BLE GATT HID peripherals (mice/keyboards,
+#      UUID 00001812) and WCN7850 BT radio so BLE mice never freeze/stutter after brief idle
+Write-Ckpt "STEP5C2_BT_BLE_HID_PM"
+try {
+    $btPmUpdated = 0
+    $wmiPmList = @(Get-CimInstance -Namespace root\wmi -ClassName MSPower_DeviceEnable -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.Enable -eq $true -and (
+                $_.InstanceName -like 'BTHLEDevice\{00001812-*' -or
+                $_.InstanceName -like 'ACPI\QCOM85B0*'
+            )
+        })
+    foreach ($wmiPm in $wmiPmList) {
+        try {
+            $wmiPm.Enable = $false
+            Set-CimInstance -InputObject $wmiPm -ErrorAction Stop | Out-Null
+            $btPmUpdated++
+        } catch {}
+    }
+    $bleHidRoot = 'HKLM:\SYSTEM\CurrentControlSet\Enum\BTHLEDevice'
+    if (Test-Path -LiteralPath $bleHidRoot) {
+        Get-ChildItem -LiteralPath $bleHidRoot -ErrorAction SilentlyContinue |
+            Where-Object { $_.PSChildName -like '{00001812-*' } |
+            ForEach-Object {
+                Get-ChildItem -LiteralPath $_.PSPath -ErrorAction SilentlyContinue | ForEach-Object {
+                    $dpKey = Join-Path $_.PSPath 'Device Parameters'
+                    try {
+                        if (-not (Test-Path -LiteralPath $dpKey)) {
+                            New-Item -Path $dpKey -Force | Out-Null
+                        }
+                        New-ItemProperty -Path $dpKey -Name 'EnhancedPowerManagementEnabled' -Value 0 -PropertyType DWord -Force | Out-Null
+                        New-ItemProperty -Path $dpKey -Name 'AllowIdleIrpInD3' -Value 0 -PropertyType DWord -Force | Out-Null
+                        $btPmUpdated++
+                    } catch {}
+                }
+            }
+    }
+    Write-Host "[BT] Disabled D3 idle suspend on BLE HID peripherals and WCN7850 BT radio (updates=$btPmUpdated)."
+} catch {
+    Write-Warning "[WARN] BLE HID power-management hardening skipped: $($_.Exception.Message)"
 }
 
 # 4c. Enable Windows Adaptive Brightness (backed by QcomAudio FastRPC QSH ALS -> QcomSensors HID ALS)
@@ -570,7 +640,7 @@ try {
             foreach ($cf in $csListForHash) {
                 $hashParts += ($cf.Name + ':' + (Get-FileHash -LiteralPath $cf.FullName -Algorithm SHA256).Hash)
             }
-            $srcHash = ($hashParts -join ';')
+            $srcHash = ($hashParts -join ';') + ';arm64manifest_v1'
             $prevHash = if (Test-Path -LiteralPath $smSha) { (Get-Content -LiteralPath $smSha -Raw -ErrorAction SilentlyContinue).Trim() } else { '' }
             if ((-not (Test-Path -LiteralPath $smExe)) -or ($prevHash -ne $srcHash)) {
                 $needBuild = $true
@@ -591,9 +661,25 @@ try {
                 Start-Sleep -Milliseconds 300
                 $tmpExe = Join-Path $smDir 'ShengSurfaceMode.new.exe'
                 Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue
+                $smManifest = Join-Path $smDir 'arm64-preferred.manifest'
+                $smManifestXml = @(
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+                    '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">',
+                    '  <assemblyIdentity version="1.0.0.0" name="Sheng.SurfaceMode.App"/>',
+                    '  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">',
+                    '    <security><requestedPrivileges xmlns="urn:schemas-microsoft-com:asm.v3">',
+                    '      <requestedExecutionLevel level="asInvoker" uiAccess="false"/>',
+                    '    </requestedPrivileges></security>',
+                    '  </trustInfo>',
+                    '  <asmv3:application><asmv3:windowsSettings xmlns="http://schemas.microsoft.com/SMI/2024/WindowsSettings">',
+                    '    <supportedArchitectures>arm64 amd64</supportedArchitectures>',
+                    '  </asmv3:windowsSettings></asmv3:application>',
+                    '</assembly>'
+                ) -join "`r`n"
+                Set-Content -LiteralPath $smManifest -Value $smManifestXml -Encoding UTF8
                 $csFiles = @(Get-ChildItem -LiteralPath $smDir -Filter '*.cs' | Sort-Object Name | ForEach-Object { $_.FullName })
                 if ($csFiles.Count -eq 0) { $csFiles = @($smSrc) }
-                $cscOut = & $csc /nologo /target:winexe /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/out:$tmpExe" @csFiles 2>&1
+                $cscOut = & $csc /nologo /platform:anycpu "/win32manifest:$smManifest" /target:winexe /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/out:$tmpExe" @csFiles 2>&1
                 if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tmpExe)) {
                     Move-Item -LiteralPath $tmpExe -Destination $smExe -Force
                     Set-Content -LiteralPath $smSha -Value $srcHash -Encoding Ascii -NoNewline
@@ -651,23 +737,39 @@ try {
         }
         $cscPen = Join-Path $fwDir 'csc.exe'
         $winMeta = 'C:\Windows\System32\WinMetadata'
+        $penManifest = Join-Path $penDir 'arm64-preferred.manifest'
+        $penManifestXml = @(
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+            '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">',
+            '  <assemblyIdentity version="1.0.0.0" name="Sheng.M80p.App"/>',
+            '  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">',
+            '    <security><requestedPrivileges xmlns="urn:schemas-microsoft-com:asm.v3">',
+            '      <requestedExecutionLevel level="asInvoker" uiAccess="false"/>',
+            '    </requestedPrivileges></security>',
+            '  </trustInfo>',
+            '  <asmv3:application><asmv3:windowsSettings xmlns="http://schemas.microsoft.com/SMI/2024/WindowsSettings">',
+            '    <supportedArchitectures>arm64 amd64</supportedArchitectures>',
+            '  </asmv3:windowsSettings></asmv3:application>',
+            '</assembly>'
+        ) -join "`r`n"
+        Set-Content -LiteralPath $penManifest -Value $penManifestXml -Encoding UTF8
 
         $penBuildSpecs = @(
             @{
                 Src = 'M80pPressureBridge.cs'
                 Exe = 'M80pPressureBridge.exe'
-                Args = @('/nologo', '/target:winexe')
+                Args = @('/nologo', '/platform:anycpu', "/win32manifest:$penManifest", '/target:winexe')
             },
             @{
                 Src = 'M80pPenButtons.cs'
                 Exe = 'M80pPenButtons.exe'
-                Args = @('/nologo', '/target:winexe', '/reference:System.Windows.Forms.dll')
+                Args = @('/nologo', '/platform:anycpu', "/win32manifest:$penManifest", '/target:winexe', '/reference:System.Windows.Forms.dll')
             },
             @{
                 Src = 'M80pPenDock.cs'
                 Exe = 'M80pPenDock.exe'
                 Args = @(
-                    '/nologo', '/target:winexe', '/codepage:65001',
+                    '/nologo', '/platform:anycpu', "/win32manifest:$penManifest", '/target:winexe', '/codepage:65001',
                     "/r:$fwDir\System.Runtime.dll",
                     "/r:$fwDir\System.Runtime.InteropServices.WindowsRuntime.dll",
                     "/r:$fwDir\System.Runtime.WindowsRuntime.dll",
@@ -682,7 +784,7 @@ try {
                 Src = 'FindFocusPen.cs'
                 Exe = 'FindFocusPen.exe'
                 Args = @(
-                    '/nologo', '/codepage:65001', '/reference:System.Windows.Forms.dll',
+                    '/nologo', '/platform:anycpu', "/win32manifest:$penManifest", '/codepage:65001', '/reference:System.Windows.Forms.dll',
                     "/r:$fwDir\System.Runtime.dll",
                     "/r:$fwDir\System.Runtime.InteropServices.WindowsRuntime.dll",
                     "/r:$fwDir\System.Runtime.WindowsRuntime.dll",
@@ -694,7 +796,7 @@ try {
                 Src = 'ReadPenBattery.cs'
                 Exe = 'ReadPenBattery.exe'
                 Args = @(
-                    '/nologo',
+                    '/nologo', '/platform:anycpu', "/win32manifest:$penManifest",
                     "/r:$fwDir\System.Runtime.dll",
                     "/r:$fwDir\System.Runtime.InteropServices.WindowsRuntime.dll",
                     "/r:$fwDir\System.Runtime.WindowsRuntime.dll",
@@ -713,7 +815,7 @@ try {
             $needPenBuild = $false
             $srcHash = $null
             if (Test-Path -LiteralPath $srcPath) {
-                $srcHash = (Get-FileHash -LiteralPath $srcPath -Algorithm SHA256).Hash
+                $srcHash = (Get-FileHash -LiteralPath $srcPath -Algorithm SHA256).Hash + ':arm64manifest_v1'
                 $prevHash = if (Test-Path -LiteralPath $shaPath) { (Get-Content -LiteralPath $shaPath -Raw -ErrorAction SilentlyContinue).Trim() } else { '' }
                 if ((-not (Test-Path -LiteralPath $exePath)) -or ($prevHash -ne $srcHash)) {
                     $needPenBuild = $true

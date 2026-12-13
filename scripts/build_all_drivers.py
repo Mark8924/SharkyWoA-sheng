@@ -87,6 +87,7 @@ def main() -> int:
                 pen_dst = ROOT / "dist" / "tools" / "pen"
                 pen_dst.mkdir(parents=True, exist_ok=True)
                 pen_files = [
+                    pen_src / "arm64-preferred.manifest",
                     pen_src / "FindFocusPen.cs",
                     pen_src / "M80pPressureBridge.cs",
                     pen_src / "Start-PenBridge.ps1",
@@ -94,6 +95,7 @@ def main() -> int:
                     pen_src / "Run-PenTask.vbs",
                     pen_src / "pen-buttons" / "M80pPenButtons.cs",
                     pen_src / "pen-buttons" / "Start-PenButtons.ps1",
+                    pen_src / "pen-dock" / "M80pPenDock.cs",
                     pen_src / "pen-dock" / "ReadPenBattery.cs",
                     pen_src / "pen-dock" / "Watch-PenDock.ps1",
                     pen_src / "pen-dock" / "Get-PenDockState.ps1",

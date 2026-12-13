@@ -123,32 +123,66 @@ try {
         }
     }
 
-    # 2. Trust signing certificate & ensure test signing is enabled BEFORE pnputil
-    Write-Step "[1/6] Ensuring Test Signing and trusting WinSheng certificate..."
+    # 2. Trust signing certificates & ensure test signing is enabled BEFORE pnputil
+    Write-Step "[1/6] Ensuring Test Signing and trusting WinSheng certificates..."
     & bcdedit /set testsigning on | Out-Null
     $certsTrusted = 0
+    $trustedThumbs = @{}
+    function Add-TrustedCert([Security.Cryptography.X509Certificates.X509Certificate2]$CertObj, [string]$CerPath, [string]$Label) {
+        if ($CertObj -and $trustedThumbs.ContainsKey($CertObj.Thumbprint)) { return $false }
+        $okRoot = $false
+        $okPub  = $false
+        if ($CerPath -and (Test-Path -LiteralPath $CerPath)) {
+            & certutil -addstore -f ROOT $CerPath | Out-Null
+            if ($LASTEXITCODE -eq 0) { $okRoot = $true }
+            & certutil -addstore -f TrustedPublisher $CerPath | Out-Null
+            if ($LASTEXITCODE -eq 0) { $okPub = $true }
+        }
+        if ($CertObj -and (-not $okRoot -or -not $okPub)) {
+            foreach ($stName in @([Security.Cryptography.X509Certificates.StoreName]::Root, [Security.Cryptography.X509Certificates.StoreName]::TrustedPublisher)) {
+                try {
+                    $st = New-Object Security.Cryptography.X509Certificates.X509Store($stName, [Security.Cryptography.X509Certificates.StoreLocation]::LocalMachine)
+                    $st.Open([Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+                    $st.Add($CertObj)
+                    $st.Close()
+                } catch {}
+            }
+        }
+        if ($CertObj) {
+            $trustedThumbs[$CertObj.Thumbprint] = $true
+            Write-Host "[OK] Trusted ${Label}: $($CertObj.Subject) ($($CertObj.Thumbprint))"
+        } else {
+            Write-Host "[OK] Trusted ${Label}"
+        }
+        return $true
+    }
     $cerFiles = @(Get-ChildItem -LiteralPath $srcDrivers -Recurse -Filter '*.cer' -ErrorAction SilentlyContinue)
     foreach ($cf in $cerFiles) {
-        & certutil -addstore -f ROOT $cf.FullName | Out-Null
-        & certutil -addstore -f TrustedPublisher $cf.FullName | Out-Null
-        Write-Host "[OK] Trusted certificate file: $($cf.Name)"
-        $certsTrusted++
-    }
-    $sampleCat = Get-ChildItem -LiteralPath $srcDrivers -Recurse -Filter '*.cat' -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($sampleCat) {
         try {
-            $sig = Get-AuthenticodeSignature -LiteralPath $sampleCat.FullName
-            if ($sig -and $sig.SignerCertificate) {
-                $tmpCer = Join-Path $env:TEMP 'winsheng_cat_signer.cer'
-                [IO.File]::WriteAllBytes($tmpCer, $sig.SignerCertificate.Export([Security.Cryptography.X509Certificates.X509ContentType]::Cert))
-                & certutil -addstore -f ROOT $tmpCer | Out-Null
-                & certutil -addstore -f TrustedPublisher $tmpCer | Out-Null
-                Remove-Item -LiteralPath $tmpCer -Force -ErrorAction SilentlyContinue
-                Write-Host "[OK] Trusted catalog signer: $($sig.SignerCertificate.Subject) ($($sig.SignerCertificate.Thumbprint))"
-                $certsTrusted++
+            $x509 = New-Object Security.Cryptography.X509Certificates.X509Certificate2($cf.FullName)
+            if (Add-TrustedCert -CertObj $x509 -CerPath $cf.FullName -Label "certificate file $($cf.Name)") { $certsTrusted++ }
+        } catch {
+            & certutil -addstore -f ROOT $cf.FullName | Out-Null
+            & certutil -addstore -f TrustedPublisher $cf.FullName | Out-Null
+            Write-Host "[OK] Trusted certificate file: $($cf.Name)"
+            $certsTrusted++
+        }
+    }
+    $catFiles = @(Get-ChildItem -LiteralPath $srcDrivers -Recurse -Filter '*.cat' -ErrorAction SilentlyContinue)
+    foreach ($catf in $catFiles) {
+        try {
+            $sig = Get-AuthenticodeSignature -LiteralPath $catf.FullName
+            if ($sig -and $sig.SignerCertificate -and ($sig.SignerCertificate.Subject -notmatch 'Microsoft Corporation')) {
+                $tp = $sig.SignerCertificate.Thumbprint
+                if (-not $trustedThumbs.ContainsKey($tp)) {
+                    $tmpCer = Join-Path $env:TEMP ("winsheng_cat_signer_{0}.cer" -f $tp)
+                    [IO.File]::WriteAllBytes($tmpCer, $sig.SignerCertificate.Export([Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+                    if (Add-TrustedCert -CertObj $sig.SignerCertificate -CerPath $tmpCer -Label "catalog signer ($($catf.Name))") { $certsTrusted++ }
+                    Remove-Item -LiteralPath $tmpCer -Force -ErrorAction SilentlyContinue
+                }
             }
         } catch {
-            Write-Warning "[WARN] Could not extract catalog signer cert: $($_.Exception.Message)"
+            Write-Warning "[WARN] Could not inspect catalog signer ($($catf.Name)): $($_.Exception.Message)"
         }
     }
     if ($certsTrusted -eq 0) {

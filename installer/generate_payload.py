@@ -1145,9 +1145,11 @@ def main() -> int:
             if (pen_cand / "FindFocusPen.cs").is_file():
                 pen_dst.mkdir(parents=True, exist_ok=True)
                 for rel in (
+                    "arm64-preferred.manifest",
                     "FindFocusPen.cs", "M80pPressureBridge.cs", "Start-PenBridge.ps1",
                     "Pair-FocusPen.ps1", "Run-PenTask.vbs",
                     "pen-buttons/M80pPenButtons.cs", "pen-buttons/Start-PenButtons.ps1",
+                    "pen-dock/M80pPenDock.cs",
                     "pen-dock/ReadPenBattery.cs", "pen-dock/Watch-PenDock.ps1",
                     "pen-dock/Get-PenDockState.ps1", "pen-dock/PenPlacement.ps1", "pen-dock/PenTelemetry.ps1",
                 ):
