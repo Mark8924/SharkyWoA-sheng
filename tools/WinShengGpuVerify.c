@@ -192,6 +192,7 @@ void mainCRTStartup(void) {
     puts_raw("\r\n");
 
     /* Live Vulkan ICD probe: vkCreateInstance + vkEnumeratePhysicalDevices */
+    int vkOk = 0;
     if (fnVk) {
         typedef LPVOID (*PFN_vkGIPA)(LPVOID inst, LPCSTR name);
         typedef int32_t (*PFN_vkCreateInstance)(const void *ci, const void *alloc, LPVOID *inst);
@@ -213,6 +214,7 @@ void mainCRTStartup(void) {
                 int32_t er = fnEP ? fnEP(vkInst, &ndevs, 0) : -99;
                 puts_raw(" vkEnumPhys r="); put_hex32((uint32_t)er);
                 puts_raw(" devs="); put_u32(ndevs);
+                if (er == 0 && ndevs > 0U) vkOk = 1;
                 if (fnDI) fnDI(vkInst, 0);
             }
             puts_raw("\r\n");
@@ -229,6 +231,7 @@ void mainCRTStartup(void) {
     puts_raw("\r\n");
 
     HMODULE hD3d11 = LoadLibraryW(L"d3d11.dll");
+    int d3d11Ok = 0;
     puts_raw("d3d11.dll="); puts_raw(hD3d11 ? "LOADED" : "FAIL");
     if (hD3d11) {
         PFN_D3D11CreateDevice fn = (PFN_D3D11CreateDevice)GetProcAddress(hD3d11, "D3D11CreateDevice");
@@ -240,12 +243,14 @@ void mainCRTStartup(void) {
             puts_raw(" D3D11CreateDevice(HW) hr="); put_hex32(hr);
             puts_raw(" feature_level="); put_hex32(fl);
             puts_raw(" dev="); puts_raw(dev ? "OK" : "NULL");
+            if (hr == 0 && dev != 0) d3d11Ok = 1;
         }
     }
     puts_raw("\r\n");
 
     /* Live Direct3D 12 hardware device creation (exercises adreno740_d3d12umd.dll -> vkd3d-proton -> Turnip!) */
     HMODULE hD3d12 = LoadLibraryW(L"d3d12.dll");
+    int d3d12Ok = 0;
     puts_raw("d3d12.dll="); puts_raw(hD3d12 ? "LOADED" : "FAIL");
     if (hD3d12) {
         typedef HRESULT (*PFN_D3D12CreateDevice)(LPVOID pAdapter, uint32_t minFL, const void *riid, LPVOID *ppDev);
@@ -263,11 +268,16 @@ void mainCRTStartup(void) {
                 puts_raw(" D3D12CreateDevice(FL="); put_hex32(tryFls[f]);
                 puts_raw(") hr="); put_hex32(hr12);
                 puts_raw(" dev="); puts_raw(d12dev ? "OK" : "NULL");
-                if (hr12 == 0 && d12dev) break;
+                if (hr12 == 0 && d12dev) {
+                    d3d12Ok = 1;
+                    break;
+                }
             }
         }
     }
+    int verifyOk = (hUmd11 && fn10 && hOgl && fnOgl && hUmd12 && fn12 && hVk && fnVk && vkOk && d3d11Ok && d3d12Ok) ? 1 : 0;
+    puts_raw("\r\nRESULT="); puts_raw(verifyOk ? "PASS" : "FAIL");
     puts_raw("\r\nDONE\r\n");
     if (g_File != (HANDLE)(uintptr_t)-1) CloseHandle(g_File);
-    ExitProcess(0);
+    ExitProcess(verifyOk ? 0U : 1U);
 }

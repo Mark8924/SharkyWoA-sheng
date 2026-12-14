@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import enum
 import hashlib
+import os
 import re
 import shutil
 import subprocess
@@ -74,12 +75,26 @@ class VarState(enum.Enum):
 class FastbootRunner:
     """Thin fastboot subprocess wrapper (overrideable in --self-test)."""
 
+    def __init__(self, fastboot_bin: str | None = None) -> None:
+        if fastboot_bin is not None:
+            fb = fastboot_bin.strip()
+            if not fb:
+                raise ValueError("fastboot_bin override cannot be empty/whitespace")
+            self.fastboot_bin = fb
+        elif "WINSHENG_FASTBOOT" in os.environ:
+            fb = os.environ["WINSHENG_FASTBOOT"].strip()
+            if not fb:
+                raise ValueError("WINSHENG_FASTBOOT environment variable is set but empty/whitespace")
+            self.fastboot_bin = fb
+        else:
+            self.fastboot_bin = "fastboot"
+
     def run(self, args: list[str], timeout_s: float) -> tuple[int, str, str]:
         if timeout_s <= 0:
             return 124, "", f"deadline expired before running fastboot: {' '.join(args)}"
         try:
             proc = subprocess.run(
-                ["fastboot", *args],
+                [self.fastboot_bin, *args],
                 capture_output=True,
                 text=True,
                 errors="replace",
@@ -88,11 +103,11 @@ class FastbootRunner:
             )
             return proc.returncode, proc.stdout or "", proc.stderr or ""
         except FileNotFoundError as exc:
-            return 127, "", f"fastboot not found: {exc}"
+            return 127, "", f"fastboot not found ({self.fastboot_bin}): {exc}"
         except subprocess.TimeoutExpired:
             return 124, "", f"fastboot timed out after {timeout_s:.2f}s: {' '.join(args)}"
         except OSError as exc:
-            return 1, "", f"fastboot execution failed: {exc}"
+            return 1, "", f"fastboot execution failed ({self.fastboot_bin}): {exc}"
 
 
 def sha256_file(path: Path) -> str:
@@ -132,7 +147,7 @@ def fb_getvar_state(
         return VarState.ERROR, "", f"deadline expired before getvar {var}"
     rc, stdout, stderr = fb.run(["-s", serial, "getvar", var], timeout_s=timeout_s)
     combined = (stdout + "\n" + stderr).strip()
-    if rc == 124 or rc == 127:
+    if rc < 0 or rc == 124 or rc == 127:
         return VarState.ERROR, "", combined
 
     pat = re.compile(r"^\s*(?:\(bootloader\)\s*)?" + re.escape(var) + r":\s*([^\r\n]*?)\s*$", re.I)
@@ -203,8 +218,8 @@ def check_getvar_all_no_foreign_parts(
     """Query 'fastboot getvar all' to catch foreign partitions and return parsed partition sizes for cross-checking."""
     rc, stdout, stderr = fb.run(["-s", serial, "getvar", "all"], timeout_s=GETVAR_TIMEOUT_S)
     combined = (stdout + "\n" + stderr).strip()
-    if rc == 124 or rc == 127 or _HOST_ERR_PAT.search(combined):
-        raise RuntimeError(f"Fastboot transport error during 'getvar all': {combined}")
+    if rc < 0 or rc == 124 or rc == 127 or _HOST_ERR_PAT.search(combined):
+        raise RuntimeError(f"Fastboot transport error during 'getvar all' (rc={rc}): {combined}")
     # AOSP fastboot can print FAILED while still exiting 0 — inspect lines unconditionally!
     part_re = re.compile(r"^\s*(?:\(bootloader\)\s*)?partition-size:([^:]+):\s*([^\r\n]+?)\s*$", re.I)
     failed_lines = [ln for ln in combined.splitlines() if "failed" in ln.lower()]
@@ -521,9 +536,6 @@ def run_restore(
     sleep_fn=time.sleep,
     clock_fn=time.monotonic,
 ) -> int:
-    if fb is None:
-        fb = FastbootRunner()
-
     # Reject explicit empty/whitespace CLI strings (P1-10)
     if boot_restore is not None and not boot_restore.strip():
         raise ValueError("--boot-restore cannot be empty/whitespace")
@@ -705,6 +717,8 @@ def run_restore(
                     return 1
 
         # 2. Fastboot single-device + bootloader + unlock verification
+        if fb is None:
+            fb = FastbootRunner()
         print("[1/5] Waiting for a SINGLE Xiaomi Pad 6S Pro (sheng) in ABL Fastboot mode...", flush=True)
         serial = wait_single_fastboot(fb, sleep_fn=sleep_fn, clock_fn=clock_fn)
         print(f"[OK] Detected single fastboot device: {serial}", flush=True)

@@ -23,6 +23,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import textwrap
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -129,6 +130,104 @@ def generate_unattend_xml(username: str, password: str, computer_name: str = "WI
 """
 
 
+_PE_DISCOVER_DISK = r"""set "ERRORLEVEL="
+set "UFS_DISK="
+for %%T in (1 2 3 4 5 6 7 8 9 10) do (
+    if not defined UFS_DISK (
+        X:\Windows\System32\WinShengGptFix.exe --find-lun0 > X:\lun0.txt 2>nul
+        if "!ERRORLEVEL!"=="0" (
+            set "LUN_INDEX="
+            set /p "LUN_INDEX="<X:\lun0.txt
+            for %%I in (0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) do (
+                if "!LUN_INDEX!"=="%%I" set "UFS_DISK=%%I"
+            )
+        )
+        if not defined UFS_DISK ping -n 3 127.0.0.1 >nul
+    )
+)
+if not defined UFS_DISK (
+    echo [FATAL] Could not uniquely verify internal sheng UFS LUN0! Refusing to touch any disk.
+    echo [FATAL] Unplug any external USB storage drives and retry.
+    ping -n 11 127.0.0.1 >nul
+    wpeutil reboot
+    goto :eof
+)
+echo [INFO] Verified internal UFS LUN0 as Disk %UFS_DISK%
+set "LOG=X:\winsheng_pe_early.log"
+"""
+
+
+def _pe_find_volume(part: int, variable: str) -> str:
+    """Only confirmed absence leaves the drive variable unset. Keep probes on the RAM disk."""
+    return rf"""set "{variable}="
+X:\Windows\System32\WinShengGptFix.exe --find-vol %UFS_DISK%:{part} > X:\find_vol.txt 2>nul
+set "VOL_RC=!ERRORLEVEL!"
+if not "!VOL_RC!"=="0" if not "!VOL_RC!"=="2" goto :preflight_abort
+if not exist X:\find_vol.txt goto :preflight_abort
+set "VOL_BYTES="
+for %%F in (X:\find_vol.txt) do set "VOL_BYTES=%%~zF"
+if "!VOL_RC!"=="2" (
+    if not "!VOL_BYTES!"=="0" goto :preflight_abort
+) else (
+    rem Exactly one uppercase drive plus colon and CRLF. Never accept the WinPE RAM disk.
+    if not "!VOL_BYTES!"=="4" goto :preflight_abort
+    findstr /r /x "[A-WY-Z]:" X:\find_vol.txt >nul 2>&1
+    if not "!ERRORLEVEL!"=="0" goto :preflight_abort
+    set /p "{variable}="<X:\find_vol.txt
+    if not defined {variable} goto :preflight_abort
+)"""
+
+
+def _pe_preflight(mode: str, stage_part: int, win_part: int, esp_part: int) -> str:
+    # Reject ambiguous volumes anywhere before even changing the staging partition.
+    checks = []
+    for role, part in (("stage", stage_part), ("win", win_part), ("esp", esp_part)):
+        checks.append(
+            rf"X:\Windows\System32\WinShengGptFix.exe --verify-part %UFS_DISK%:{part}:{mode}-{role} >nul 2>&1"
+            '\nif not "!ERRORLEVEL!"=="0" goto :preflight_abort'
+        )
+    checks.extend((
+        _pe_find_volume(win_part, "WIN_LTR"),
+        _pe_find_volume(esp_part, "ESP_LTR"),
+        _pe_find_volume(stage_part, "SRC"),
+    ))
+    checks.append(f"""if not defined SRC (
+    set "STAGE_LTR="
+    for %%L in (R T U V Y Z Q P) do (
+        if not defined STAGE_LTR if not exist "%%L:\\" set "STAGE_LTR=%%L"
+    )
+    if not defined STAGE_LTR goto :no_src
+    echo [INFO] Assigning !STAGE_LTR!: to verified Disk %UFS_DISK% Part {stage_part}...
+    (
+      echo select disk %UFS_DISK%
+      echo select partition {stage_part}
+      echo set id=ebd0a0a2-b9e5-4433-87c0-68b6b72699c7 override
+      echo rescan
+    ) > X:\\dp_stage_id.txt
+    diskpart /s X:\\dp_stage_id.txt
+    if not "!ERRORLEVEL!"=="0" goto :no_src
+    ping -n 16 127.0.0.1 >nul
+    X:\\Windows\\System32\\WinShengGptFix.exe --verify-part %UFS_DISK%:{stage_part}:{mode}-stage >nul 2>&1
+    if not "!ERRORLEVEL!"=="0" goto :no_src
+    rem A rescan can mount the partition automatically. Only assign if still absent.
+{textwrap.indent(_pe_find_volume(stage_part, "SRC"), "    ")}
+)
+if not defined SRC (
+    (
+      echo select disk %UFS_DISK%
+      echo select partition {stage_part}
+      echo assign letter=!STAGE_LTR!
+    ) > X:\\dp_stage.txt
+    diskpart /s X:\\dp_stage.txt
+    if not "!ERRORLEVEL!"=="0" goto :no_src
+    ping -n 16 127.0.0.1 >nul
+    set "SRC=!STAGE_LTR!:"
+)
+X:\\Windows\\System32\\WinShengGptFix.exe --verify-vol %SRC%%UFS_DISK%:{stage_part} >nul 2>&1
+if not "!ERRORLEVEL!"=="0" goto :no_src""")
+    return "\n".join(checks)
+
+
 def generate_pe_install_cmd(
     mode: str,
     esp_part: int,
@@ -137,6 +236,7 @@ def generate_pe_install_cmd(
     image_index: int,
     cert_sha1: str = "",
     cert_blob_hex: str = "",
+    flash_uefi: str = "no",
 ) -> str:
     mode_label = "DUAL-BOOT (Android + userdata preserved)" if mode == "dual" else "SINGLE-BOOT (Full Disk Windows 11)"
     esp_format_cmd = (
@@ -147,11 +247,45 @@ def generate_pe_install_cmd(
     cert_reg_cmds = ""
     if cert_sha1 and cert_blob_hex:
         cert_reg_cmds = (
-            f'    reg add "HKLM\\OFF_SOFT\\Microsoft\\SystemCertificates\\ROOT\\Certificates\\{cert_sha1}" /v Blob /t REG_BINARY /d {cert_blob_hex} /f >> "%LOG%" 2>&1\n'
-            f'    reg add "HKLM\\OFF_SOFT\\Microsoft\\SystemCertificates\\TrustedPublisher\\Certificates\\{cert_sha1}" /v Blob /t REG_BINARY /d {cert_blob_hex} /f >> "%LOG%" 2>&1\n'
+            f'reg add "HKLM\\OFF_SOFT\\Microsoft\\SystemCertificates\\ROOT\\Certificates\\{cert_sha1}" /v Blob /t REG_BINARY /d {cert_blob_hex} /f >> "%LOG%" 2>&1\n'
+            f'if not "!ERRORLEVEL!"=="0" goto :reg_soft_fail\n'
+            f'reg add "HKLM\\OFF_SOFT\\Microsoft\\SystemCertificates\\TrustedPublisher\\Certificates\\{cert_sha1}" /v Blob /t REG_BINARY /d {cert_blob_hex} /f >> "%LOG%" 2>&1\n'
+            f'if not "!ERRORLEVEL!"=="0" goto :reg_soft_fail\n'
         )
+    if flash_uefi == "dualboot":
+        install_uefi_cmd = (
+            'set "UEFI_FLASH="\n'
+            'if exist X:\\Windows\\System32\\WinShengUefiFlash.exe set "UEFI_FLASH=X:\\Windows\\System32\\WinShengUefiFlash.exe"\n'
+            'if not defined UEFI_FLASH if exist "%SRC%\\WinSheng\\tools\\WinShengUefiFlash.exe" set "UEFI_FLASH=%SRC%\\WinSheng\\tools\\WinShengUefiFlash.exe"\n'
+            'if not defined UEFI_FLASH (\n'
+            '    echo [ERROR] WinShengUefiFlash.exe not found in WinPE or staging! >> "%LOG%"\n'
+            '    goto :uefi_fail\n'
+            ')\n'
+            'if not exist "%SRC%\\WinSheng\\BootShim.Dualboot.bin" (\n'
+            '    echo [ERROR] Mandatory BootShim.Dualboot.bin missing for --flash-uefi dualboot! >> "%LOG%"\n'
+            '    goto :uefi_fail\n'
+            ')\n'
+            'if not exist "%SRC%\\WinSheng\\UEFI-update.fd" (\n'
+            '    echo [ERROR] Mandatory UEFI-update.fd missing for --flash-uefi dualboot! >> "%LOG%"\n'
+            '    goto :uefi_fail\n'
+            ')\n'
+            'echo [5b/6] Installing Single-Slot Multi-OS Sharky Boot Menu in-place ^(preserving stock HyperOS kernel^)...\n'
+            'if exist "%SRC%\\WinSheng\\UEFI-update.img" (\n'
+            '    "!UEFI_FLASH!" --dualboot "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd" --uefi-bridge "%SRC%\\WinSheng\\UEFI-update.img" >> "%LOG%" 2>&1\n'
+            ') else (\n'
+            '    "!UEFI_FLASH!" --dualboot "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd" >> "%LOG%" 2>&1\n'
+            ')\n'
+            'set "UF_RC=!ERRORLEVEL!"\n'
+            'if not "!UF_RC!"=="0" (\n'
+            '    echo [ERROR] WinShengUefiFlash --dualboot failed with rc=!UF_RC! >> "%LOG%"\n'
+            '    goto :uefi_fail\n'
+            ')\n'
+        )
+    else:
+        install_uefi_cmd = 'echo [5b/6] In-place UEFI slot flashing disabled by requested flash_uefi mode.\n'
+
     script = f"""@echo off
-setlocal EnableExtensions
+setlocal EnableExtensions EnableDelayedExpansion
 title WinSheng Unattended Windows 11 26H2 ARM64 Installer [{mode_label}]
 echo ========================================================================
 echo   WinSheng Unattended Installer - Xiaomi Pad 6S Pro (SM8550 sheng)
@@ -159,202 +293,285 @@ echo   Mode: {mode_label}
 echo   Target ESP=Part {esp_part}  Stage=Part {stage_part}  Windows=Part {win_part}  Index={image_index}
 echo ========================================================================
 
-set "UFS_DISK="
-for %%T in (1 2 3 4 5 6 7 8 9 10) do (
-    if not defined UFS_DISK (
-        if exist X:\\Windows\\System32\\WinShengGptFix.exe (
-            for /f "usebackq tokens=1" %%I in (`X:\\Windows\\System32\\WinShengGptFix.exe --find-lun0 2^>nul`) do (
-                set "UFS_DISK=%%I"
-            )
-        )
-    )
-    if not defined UFS_DISK (
-        echo list disk | diskpart > X:\\dp_disks.txt
-        for /f "tokens=1,2,4,5" %%A in (X:\\dp_disks.txt) do (
-            if /I "%%D"=="GB" if %%C GEQ 50 if not "%%B"=="###" set "UFS_DISK=%%B"
-            if /I "%%D"=="TB" if not "%%B"=="###" set "UFS_DISK=%%B"
-        )
-        if not defined UFS_DISK ping -n 3 127.0.0.1 >nul
-    )
-)
-if not defined UFS_DISK (
-    echo [FATAL] Could not safely detect UFS LUN0 above 50 GB. Refusing to guess Disk 0!
-    type X:\\dp_disks.txt
+if not exist X:\\Windows\\System32\\WinShengGptFix.exe (
+    echo [FATAL] Mandatory X:\\Windows\\System32\\WinShengGptFix.exe is missing from WinPE! Refusing to guess disks!
     ping -n 11 127.0.0.1 >nul
     wpeutil reboot
     goto :eof
 )
-echo [INFO] Detected UFS LUN0 above 50 GB as Disk %UFS_DISK%
 
-set "SRC="
-for %%D in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
-    if exist "%%D:\\WinShengPeDrivers.cmd" if exist "%%D:\\WinShengPeDrivers.id" (
-        call "%%D:\\WinShengPeDrivers.cmd"
-        goto :eof
+{_PE_DISCOVER_DISK}
+
+rem Strictly verify GPT partition names, byte offsets, and lengths on internal UFS LUN0 BEFORE any DiskPart set-id/format/assign!
+{_pe_preflight(mode, stage_part, win_part, esp_part)}
+
+if exist "%SRC%\\WinShengPeDrivers.cmd" if exist "%SRC%\\WinShengPeDrivers.id" (
+    call "%SRC%\\WinShengPeDrivers.cmd"
+    goto :eof
+)
+if not exist "%SRC%\\sources\\install.swm" if not exist "%SRC%\\sources\\install.wim" goto :no_src
+echo [OK] Verified installer media on %SRC% (Disk %UFS_DISK% Part {stage_part})
+echo [0/6] Formatting Disk %UFS_DISK% Part {win_part} (WIN11 NTFS) and Part {esp_part} (WINESP)...
+X:\\Windows\\System32\\WinShengGptFix.exe --verify-part %UFS_DISK%:{win_part}:{mode}-win >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" (
+    echo [FATAL] Partition {win_part} on Disk %UFS_DISK% failed GPT {mode}-win identity check! Refusing to format! >> "%LOG%"
+    goto :preflight_abort
+)
+X:\\Windows\\System32\\WinShengGptFix.exe --verify-part %UFS_DISK%:{esp_part}:{mode}-esp >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" (
+    echo [FATAL] Partition {esp_part} on Disk %UFS_DISK% failed GPT {mode}-esp identity check! Refusing to format! >> "%LOG%"
+    goto :preflight_abort
+)
+{_pe_find_volume(win_part, "WIN_LTR")}
+if defined WIN_LTR set "WIN_LTR=!WIN_LTR:~0,1!"
+if not defined WIN_LTR (
+    for %%L in (W V U T Y Z N M) do (
+        if not defined WIN_LTR if not exist "%%L:\\" set "WIN_LTR=%%L"
     )
 )
-for %%D in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
-    if exist "%%D:\\sources\\install.swm" set "SRC=%%D:"
-    if exist "%%D:\\sources\\install.wim" set "SRC=%%D:"
-)
-if not defined SRC (
-    echo [INFO] Staging partition {stage_part} on Disk %UFS_DISK% has no drive letter yet; setting GPT Basic Data GUID and assigning R:...
-    (
-      echo select disk %UFS_DISK%
-      echo select partition {stage_part}
-      echo set id=ebd0a0a2-b9e5-4433-87c0-68b6b72699c7 override
-      echo rescan
-      echo select disk %UFS_DISK%
-      echo select partition {stage_part}
-      echo assign letter=R
-    ) > X:\\dp_stage.txt
-    diskpart /s X:\\dp_stage.txt
-    ping -n 3 127.0.0.1 >nul
-    for %%D in (R C D E F G H I J K L M N O P Q S T U V W Y Z) do (
-        if exist "%%D:\\sources\\install.swm" set "SRC=%%D:"
-        if exist "%%D:\\sources\\install.wim" set "SRC=%%D:"
+if not defined WIN_LTR goto :preflight_abort
+{_pe_find_volume(esp_part, "ESP_LTR")}
+if defined ESP_LTR set "ESP_LTR=!ESP_LTR:~0,1!"
+if not defined ESP_LTR (
+    for %%L in (S Q P O K J) do (
+        if not defined ESP_LTR if /I not "%%L"=="!WIN_LTR!" if not exist "%%L:\\" set "ESP_LTR=%%L"
     )
 )
-if not defined SRC goto :no_src
-echo [OK] Found installer media on %SRC%
+if not defined ESP_LTR goto :preflight_abort
 set "LOG=%SRC%\\winsheng_pe_install.log"
 echo === WinSheng PE Install Start (%TIME%) === > "%LOG%"
 echo MODE={mode} UFS_DISK=%UFS_DISK% SRC=%SRC% ESP_PART={esp_part} STAGE_PART={stage_part} WIN_PART={win_part} >> "%LOG%"
-if exist X:\\dp_disks.txt type X:\\dp_disks.txt >> "%LOG%" 2>&1
 
-echo [0/6] Formatting Disk %UFS_DISK% Part {win_part} (WIN11 NTFS) and Part {esp_part} (WINESP FAT32)...
 (
   echo select disk %UFS_DISK%
   echo select partition {win_part}
   echo set id=ebd0a0a2-b9e5-4433-87c0-68b6b72699c7 override
-  echo select partition {esp_part}
-  echo set id=c12a7328-f81f-11d2-ba4b-00a0c93ec93b override
   echo rescan
+) > X:\\dp_win_id.txt
+diskpart /s X:\\dp_win_id.txt >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :no_w
+ping -n 16 127.0.0.1 >nul
+X:\\Windows\\System32\\WinShengGptFix.exe --verify-part %UFS_DISK%:{win_part}:{mode}-win >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :no_w
+(
   echo select disk %UFS_DISK%
   echo select partition {win_part}
   echo format fs=ntfs quick label=WIN11
-  echo assign letter=W
+) > X:\\dp_win_fmt.txt
+diskpart /s X:\\dp_win_fmt.txt >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :no_w
+ping -n 16 127.0.0.1 >nul
+{_pe_find_volume(win_part, "WIN_MOUNT")}
+if defined WIN_MOUNT (
+    set "WIN_LTR=!WIN_MOUNT:~0,1!"
+) else (
+    X:\\Windows\\System32\\WinShengGptFix.exe --verify-part %UFS_DISK%:{win_part}:{mode}-win >> "%LOG%" 2>&1
+    if not "!ERRORLEVEL!"=="0" goto :no_w
+    (
+      echo select disk %UFS_DISK%
+      echo select partition {win_part}
+      echo assign letter=!WIN_LTR!
+    ) > X:\\dp_win_assign.txt
+    diskpart /s X:\\dp_win_assign.txt >> "%LOG%" 2>&1
+    if not "!ERRORLEVEL!"=="0" goto :no_w
+    ping -n 2 127.0.0.1 >nul
+)
+X:\\Windows\\System32\\WinShengGptFix.exe --verify-vol !WIN_LTR!:%UFS_DISK%:{win_part} >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :no_w
+set "WIN_DRV=!WIN_LTR!:"
+if not exist "!WIN_DRV!\\" goto :no_w
+
+rem Re-verify ESP partition identity after Windows partition DiskPart/rescan before touching ESP!
+X:\\Windows\\System32\\WinShengGptFix.exe --verify-part %UFS_DISK%:{esp_part}:{mode}-esp >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :esp_fail
+(
+  echo select disk %UFS_DISK%
   echo select partition {esp_part}
-{esp_format_cmd}  echo assign letter=S
-  echo list volume
-) > X:\\dp_prep.txt
-diskpart /s X:\\dp_prep.txt >> "%LOG%" 2>&1
-if not exist S:\\ (
-    echo [WARN] FAT32 format of ESP Part {esp_part} failed ^(legacy 256 MiB winesp?^); retrying with FAT16 fallback... >> "%LOG%"
+  echo set id=c12a7328-f81f-11d2-ba4b-00a0c93ec93b override
+  echo rescan
+) > X:\\dp_esp_id.txt
+diskpart /s X:\\dp_esp_id.txt >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :esp_fail
+ping -n 16 127.0.0.1 >nul
+X:\\Windows\\System32\\WinShengGptFix.exe --verify-part %UFS_DISK%:{esp_part}:{mode}-esp >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :esp_fail
+(
+  echo select disk %UFS_DISK%
+  echo select partition {esp_part}
+{esp_format_cmd}) > X:\\dp_esp_fmt.txt
+diskpart /s X:\\dp_esp_fmt.txt >> "%LOG%" 2>&1
+set "DP_ESP_RC=!ERRORLEVEL!"
+if not "!DP_ESP_RC!"=="0" (
+    echo [WARN] Primary ESP format returned rc=!DP_ESP_RC!; re-verifying ESP identity before FAT16 fallback... >> "%LOG%"
+    ping -n 16 127.0.0.1 >nul
+    X:\\Windows\\System32\\WinShengGptFix.exe --verify-part %UFS_DISK%:{esp_part}:{mode}-esp >> "%LOG%" 2>&1
+    if not "!ERRORLEVEL!"=="0" goto :esp_fail
     (
       echo select disk %UFS_DISK%
       echo select partition {esp_part}
       echo format fs=fat quick label=WINESP
-      echo assign letter=S
     ) > X:\\dp_esp_fat16.txt
     diskpart /s X:\\dp_esp_fat16.txt >> "%LOG%" 2>&1
+    if not "!ERRORLEVEL!"=="0" goto :esp_fail
+)
+ping -n 16 127.0.0.1 >nul
+X:\\Windows\\System32\\WinShengGptFix.exe --verify-part %UFS_DISK%:{esp_part}:{mode}-esp >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :esp_fail
+{_pe_find_volume(esp_part, "ESP_MOUNT")}
+if defined ESP_MOUNT (
+    set "ESP_LTR=!ESP_MOUNT:~0,1!"
+) else (
+    (
+      echo select disk %UFS_DISK%
+      echo select partition {esp_part}
+      echo assign letter=!ESP_LTR!
+    ) > X:\\dp_esp_assign.txt
+    diskpart /s X:\\dp_esp_assign.txt >> "%LOG%" 2>&1
+    if not "!ERRORLEVEL!"=="0" goto :esp_fail
     ping -n 2 127.0.0.1 >nul
 )
-if exist X:\\Windows\\System32\\WinShengGptFix.exe X:\\Windows\\System32\\WinShengGptFix.exe >> "%LOG%" 2>&1
-if not exist W:\\ goto :no_w
-set "ESP=S:"
-if not exist S:\\ set "ESP=%SRC%"
-echo [OK] W: (WIN11 NTFS) and %ESP% (WINESP) ready. >> "%LOG%"
+X:\\Windows\\System32\\WinShengGptFix.exe --verify-vol !ESP_LTR!:%UFS_DISK%:{esp_part} >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :esp_fail
+set "ESP=!ESP_LTR!:"
+if not exist "!ESP!\\" goto :esp_fail
+X:\\Windows\\System32\\WinShengGptFix.exe --fix-disk %UFS_DISK% >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :no_w
+echo [OK] Verified !WIN_DRV! (Disk %UFS_DISK% Part {win_part}) and !ESP! (Disk %UFS_DISK% Part {esp_part}) ready. >> "%LOG%"
 
-echo [1/6] Applying Windows 11 26H2 ARM64 (Index {image_index}) to W:\\...
+echo [1/6] Applying Windows 11 26H2 ARM64 (Index {image_index}) to !WIN_DRV!\\...
 if exist "%SRC%\\sources\\install.swm" (
-    dism /English /Apply-Image /ImageFile:"%SRC%\\sources\\install.swm" /SWMFile:"%SRC%\\sources\\install*.swm" /Index:{image_index} /ApplyDir:W:\\ /LogPath:"%SRC%\\dism_apply.log"
+    dism /English /Apply-Image /ImageFile:"%SRC%\\sources\\install.swm" /SWMFile:"%SRC%\\sources\\install*.swm" /Index:{image_index} /ApplyDir:!WIN_DRV!\\ /LogPath:"%SRC%\\dism_apply.log"
 ) else (
-    dism /English /Apply-Image /ImageFile:"%SRC%\\sources\\install.wim" /Index:{image_index} /ApplyDir:W:\\ /LogPath:"%SRC%\\dism_apply.log"
+    dism /English /Apply-Image /ImageFile:"%SRC%\\sources\\install.wim" /Index:{image_index} /ApplyDir:!WIN_DRV!\\ /LogPath:"%SRC%\\dism_apply.log"
 )
-if errorlevel 1 goto :dism_fail
+if not "!ERRORLEVEL!"=="0" goto :dism_fail
 echo [OK] DISM Apply-Image succeeded. >> "%LOG%"
 
 echo [2/6] Copying authentic sheng firmware and 64-bit/32-bit GPU+Video UMDs...
-if exist "%SRC%\\WinSheng\\firmware\\" (
-    robocopy "%SRC%\\WinSheng\\firmware" "W:\\Windows\\System32\\drivers" /e /r:1 /w:1 >> "%LOG%" 2>&1
-)
-if exist "%SRC%\\WinSheng\\umd\\" (
-    robocopy "%SRC%\\WinSheng\\umd" "W:\\Windows\\System32" /e /r:1 /w:1 >> "%LOG%" 2>&1
-)
-if exist "%SRC%\\WinSheng\\umd_x86\\" (
-    robocopy "%SRC%\\WinSheng\\umd_x86" "W:\\Windows\\SysWOW64" /e /r:1 /w:1 >> "%LOG%" 2>&1
-)
+if not exist "%SRC%\\WinSheng\\firmware\\" goto :stage_fail
+robocopy "%SRC%\\WinSheng\\firmware" "!WIN_DRV!\\Windows\\System32\\drivers" /e /r:1 /w:1 >> "%LOG%" 2>&1
+set "RC=!ERRORLEVEL!"
+if !RC! GEQ 8 goto :stage_fail
+if !RC! LSS 0 goto :stage_fail
+if not exist "%SRC%\\WinSheng\\umd\\" goto :stage_fail
+robocopy "%SRC%\\WinSheng\\umd" "!WIN_DRV!\\Windows\\System32" /e /r:1 /w:1 >> "%LOG%" 2>&1
+set "RC=!ERRORLEVEL!"
+if !RC! GEQ 8 goto :stage_fail
+if !RC! LSS 0 goto :stage_fail
+if not exist "%SRC%\\WinSheng\\umd_x86\\" goto :stage_fail
+robocopy "%SRC%\\WinSheng\\umd_x86" "!WIN_DRV!\\Windows\\SysWOW64" /e /r:1 /w:1 >> "%LOG%" 2>&1
+set "RC=!ERRORLEVEL!"
+if !RC! GEQ 8 goto :stage_fail
+if !RC! LSS 0 goto :stage_fail
 
 echo [3/6] Injecting all signed modular SM8550 ARM64 drivers offline...
-mkdir "W:\\WinSheng\\PeScratch" 2>nul
-dism /English /Image:W:\\ /ScratchDir:"W:\\WinSheng\\PeScratch" /Add-Driver /Driver:"%SRC%\\WinSheng\\drivers" /Recurse /ForceUnsigned >> "%LOG%" 2>&1
-if exist "%SRC%\\WinSheng\\drivers\\WinShengGptGuard\\WinShengGptGuard.sys" (
-    copy /Y "%SRC%\\WinSheng\\drivers\\WinShengGptGuard\\WinShengGptGuard.sys" "W:\\Windows\\System32\\drivers\\WinShengGptGuard.sys" >> "%LOG%" 2>&1
+mkdir "!WIN_DRV!\\WinSheng\\PeScratch" 2>nul
+dism /English /Image:!WIN_DRV!\\ /ScratchDir:"!WIN_DRV!\\WinSheng\\PeScratch" /Add-Driver /Driver:"%SRC%\\WinSheng\\drivers" /Recurse /ForceUnsigned >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" (
+    echo [ERROR] DISM offline driver injection failed! >> "%LOG%"
+    goto :dism_fail
 )
+if not exist "%SRC%\\WinSheng\\drivers\\WinShengGptGuard\\WinShengGptGuard.sys" goto :stage_fail
+copy /Y "%SRC%\\WinSheng\\drivers\\WinShengGptGuard\\WinShengGptGuard.sys" "!WIN_DRV!\\Windows\\System32\\drivers\\WinShengGptGuard.sys" >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :stage_fail
 echo [OK] Offline driver injection finished. >> "%LOG%"
 
 echo [4/6] Staging unattend.xml, WinShengInit.ps1, and offline Cert/Vulkan/TestSign registry...
-mkdir "W:\\Windows\\Panther" 2>nul
-copy /Y "%SRC%\\unattend.xml" "W:\\Windows\\Panther\\unattend.xml" >> "%LOG%" 2>&1
-xcopy /E /I /Y "%SRC%\\WinSheng" "W:\\WinSheng" >> "%LOG%" 2>&1
-reg load HKLM\\OFF_SOFT "W:\\Windows\\System32\\config\\SOFTWARE" >> "%LOG%" 2>&1
-if not errorlevel 1 (
-{cert_reg_cmds}    reg add "HKLM\\OFF_SOFT\\Khronos\\Vulkan\\Drivers" /v "C:\\Windows\\System32\\freedreno_icd.aarch64.json" /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
-    reg add "HKLM\\OFF_SOFT\\WOW6432Node\\Khronos\\Vulkan\\Drivers" /v "C:\\Windows\\SysWOW64\\freedreno_icd.x86.json" /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
-    reg add "HKLM\\OFF_SOFT\\Microsoft\\Windows\\CurrentVersion\\Policies\\System" /v EnableLUA /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
-    reg add "HKLM\\OFF_SOFT\\Microsoft\\Windows\\CurrentVersion\\Policies\\System" /v ConsentPromptBehaviorAdmin /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
-    reg unload HKLM\\OFF_SOFT >> "%LOG%" 2>&1
-)
-reg load HKLM\\OFF_SYS "W:\\Windows\\System32\\config\\SYSTEM" >> "%LOG%" 2>&1
-if not errorlevel 1 (
-    reg add "HKLM\\OFF_SYS\\ControlSet001\\Control\\CrashControl" /v AutoReboot /t REG_DWORD /d 1 /f >> "%LOG%" 2>&1
-    reg add "HKLM\\OFF_SYS\\ControlSet001\\Control\\Session Manager\\Power" /v HiberbootEnabled /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
-    reg add "HKLM\\OFF_SYS\\ControlSet001\\Control\\Power" /v HibernateEnabled /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
-    reg add "HKLM\\OFF_SYS\\ControlSet001\\Control\\Power" /v HibernateEnabledDefault /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
-    reg add "HKLM\\OFF_SYS\\ControlSet001\\Control\\usbflags" /v DisableHCS0Idle /t REG_DWORD /d 1 /f >> "%LOG%" 2>&1
-    reg add "HKLM\\OFF_SYS\\ControlSet001\\Services\\USB\\Parameters" /v DisableLPM /t REG_DWORD /d 1 /f >> "%LOG%" 2>&1
-    reg add "HKLM\\OFF_SYS\\ControlSet001\\Services\\USBHUB3\\Parameters" /v DisableLPM /t REG_DWORD /d 1 /f >> "%LOG%" 2>&1
-    if exist "W:\\Windows\\System32\\drivers\\WinShengGptGuard.sys" (
-        if exist X:\\Windows\\System32\\WinShengGptFix.exe (
-            X:\\Windows\\System32\\WinShengGptFix.exe --install-filter OFF_SYS\\ControlSet001 >> "%LOG%" 2>&1
-        ) else if exist "%SRC%\\WinSheng\\tools\\WinShengGptFix.exe" (
-            "%SRC%\\WinSheng\\tools\\WinShengGptFix.exe" --install-filter OFF_SYS\\ControlSet001 >> "%LOG%" 2>&1
-        )
-    )
-    reg unload HKLM\\OFF_SYS >> "%LOG%" 2>&1
-)
+mkdir "!WIN_DRV!\\Windows\\Panther" 2>nul
+copy /Y "%SRC%\\unattend.xml" "!WIN_DRV!\\Windows\\Panther\\unattend.xml" >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :stage_fail
+robocopy "%SRC%\\WinSheng" "!WIN_DRV!\\WinSheng" /e /r:1 /w:1 >> "%LOG%" 2>&1
+set "RC=!ERRORLEVEL!"
+if !RC! GEQ 8 goto :stage_fail
+if !RC! LSS 0 goto :stage_fail
+reg load HKLM\\OFF_SOFT "!WIN_DRV!\\Windows\\System32\\config\\SOFTWARE" >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :stage_fail
+{cert_reg_cmds}reg add "HKLM\\OFF_SOFT\\Khronos\\Vulkan\\Drivers" /v "C:\\Windows\\System32\\freedreno_icd.aarch64.json" /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :reg_soft_fail
+reg add "HKLM\\OFF_SOFT\\WOW6432Node\\Khronos\\Vulkan\\Drivers" /v "C:\\Windows\\SysWOW64\\freedreno_icd.x86.json" /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :reg_soft_fail
+reg add "HKLM\\OFF_SOFT\\Microsoft\\Windows\\CurrentVersion\\Policies\\System" /v EnableLUA /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :reg_soft_fail
+reg add "HKLM\\OFF_SOFT\\Microsoft\\Windows\\CurrentVersion\\Policies\\System" /v ConsentPromptBehaviorAdmin /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :reg_soft_fail
+reg unload HKLM\\OFF_SOFT >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :stage_fail
 
-echo [5/6] Configuring UEFI Boot Manager (bcdboot) on %ESP%...
-bcdboot W:\\Windows /s %ESP% /f UEFI >> "%LOG%" 2>&1
-bcdedit /store %ESP%\\EFI\\Microsoft\\Boot\\BCD /set {{default}} testsigning on >> "%LOG%" 2>&1
-bcdedit /store %ESP%\\EFI\\Microsoft\\Boot\\BCD /set {{default}} nointegritychecks on >> "%LOG%" 2>&1
-bcdedit /store %ESP%\\EFI\\Microsoft\\Boot\\BCD /set {{default}} recoveryenabled no >> "%LOG%" 2>&1
-bcdedit /store %ESP%\\EFI\\Microsoft\\Boot\\BCD /set {{default}} bootstatuspolicy ignoreallfailures >> "%LOG%" 2>&1
-bcdedit /store %ESP%\\EFI\\Microsoft\\Boot\\BCD /set {{default}} bootlog no >> "%LOG%" 2>&1
-bcdedit /store %ESP%\\EFI\\Microsoft\\Boot\\BCD /set {{default}} sos off >> "%LOG%" 2>&1
-bcdedit /store %ESP%\\EFI\\Microsoft\\Boot\\BCD /set {{default}} debug off >> "%LOG%" 2>&1
-bcdedit /store %ESP%\\EFI\\Microsoft\\Boot\\BCD /set {{default}} bootdebug off >> "%LOG%" 2>&1
-bcdedit /store %ESP%\\EFI\\Microsoft\\Boot\\BCD /set {{bootmgr}} timeout 3 >> "%LOG%" 2>&1
-xcopy /E /I /H /Y "%ESP%\\EFI" "W:\\WinSheng\\esp_backup\\EFI" >> "%LOG%" 2>&1
-
-set "UEFI_FLASH="
-if exist X:\\Windows\\System32\\WinShengUefiFlash.exe set "UEFI_FLASH=X:\\Windows\\System32\\WinShengUefiFlash.exe"
-if not defined UEFI_FLASH if exist "%SRC%\\WinSheng\\tools\\WinShengUefiFlash.exe" set "UEFI_FLASH=%SRC%\\WinSheng\\tools\\WinShengUefiFlash.exe"
-if exist "%SRC%\\WinSheng\\BootShim.Dualboot.bin" if exist "%SRC%\\WinSheng\\UEFI-update.fd" (
-    echo [5b/6] Installing Single-Slot Multi-OS Sharky Boot Menu in-place ^(preserving stock HyperOS kernel^)...
-    if defined UEFI_FLASH (
-        if exist "%SRC%\\WinSheng\\UEFI-update.img" (
-            "%UEFI_FLASH%" --dualboot "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd" --uefi-bridge "%SRC%\\WinSheng\\UEFI-update.img" >> "%LOG%" 2>&1
-        ) else (
-            "%UEFI_FLASH%" --dualboot "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd" >> "%LOG%" 2>&1
-        )
-        if errorlevel 1 echo [ERROR] WinShengUefiFlash failed ^(see W:\\WinSheng\\pe_install.log^)
-    ) else (
-        echo [ERROR] WinShengUefiFlash.exe not found in WinPE or staging! >> "%LOG%"
-        echo [ERROR] WinShengUefiFlash.exe not found in WinPE or staging!
+reg load HKLM\\OFF_SYS "!WIN_DRV!\\Windows\\System32\\config\\SYSTEM" >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :stage_fail
+set "OFF_CS="
+for /f "tokens=3" %%V in ('reg query "HKLM\\OFF_SYS\\Select" /v Current 2^>nul') do (
+    set /a "OFF_CS_NUM=%%V" 2>nul
+    if defined OFF_CS_NUM if !OFF_CS_NUM! GEQ 1 if !OFF_CS_NUM! LEQ 999 (
+        set "OFF_CS_PAD=000!OFF_CS_NUM!"
+        set "OFF_CS=ControlSet!OFF_CS_PAD:~-3!"
     )
 )
-if exist "%SRC%\\WinSheng\\tools\\WinShengGptFix.exe" (
-    copy /Y "%SRC%\\WinSheng\\tools\\WinShengGptFix.exe" "W:\\Windows\\System32\\WinShengGptFix.exe" >> "%LOG%" 2>&1
-)
-echo [6/6] Disabling WinPE auto-boot & verifying UFS LUN 0..5 Primary GPT...
+if not defined OFF_CS goto :reg_sys_fail
+echo [INFO] Offline SYSTEM active ControlSet: !OFF_CS! >> "%LOG%"
+reg add "HKLM\\OFF_SYS\\!OFF_CS!\\Control\\CrashControl" /v AutoReboot /t REG_DWORD /d 1 /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :reg_sys_fail
+reg add "HKLM\\OFF_SYS\\!OFF_CS!\\Control\\Session Manager\\Power" /v HiberbootEnabled /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :reg_sys_fail
+reg add "HKLM\\OFF_SYS\\!OFF_CS!\\Control\\Power" /v HibernateEnabled /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :reg_sys_fail
+reg add "HKLM\\OFF_SYS\\!OFF_CS!\\Control\\Power" /v HibernateEnabledDefault /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :reg_sys_fail
+reg add "HKLM\\OFF_SYS\\!OFF_CS!\\Control\\usbflags" /v DisableHCS0Idle /t REG_DWORD /d 1 /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :reg_sys_fail
+reg add "HKLM\\OFF_SYS\\!OFF_CS!\\Services\\USB\\Parameters" /v DisableLPM /t REG_DWORD /d 1 /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :reg_sys_fail
+reg add "HKLM\\OFF_SYS\\!OFF_CS!\\Services\\USBHUB3\\Parameters" /v DisableLPM /t REG_DWORD /d 1 /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :reg_sys_fail
+X:\\Windows\\System32\\WinShengGptFix.exe --install-filter OFF_SYS\\!OFF_CS! >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :reg_sys_fail
+reg unload HKLM\\OFF_SYS >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :stage_fail
+
+echo [5/6] Configuring UEFI Boot Manager (bcdboot) on !ESP!...
+bcdboot !WIN_DRV!\\Windows /s !ESP! /f UEFI >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :esp_fail
+if not exist "!ESP!\\EFI\\Microsoft\\Boot\\BCD" goto :esp_fail
+if not exist "!ESP!\\EFI\\Boot\\bootaa64.efi" goto :esp_fail
+if not exist "!ESP!\\EFI\\Microsoft\\Boot\\bootmgfw.efi" goto :esp_fail
+bcdedit /store !ESP!\\EFI\\Microsoft\\Boot\\BCD /set {{default}} testsigning on >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :esp_fail
+bcdedit /store !ESP!\\EFI\\Microsoft\\Boot\\BCD /set {{default}} nointegritychecks on >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :esp_fail
+bcdedit /store !ESP!\\EFI\\Microsoft\\Boot\\BCD /set {{default}} recoveryenabled no >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :esp_fail
+bcdedit /store !ESP!\\EFI\\Microsoft\\Boot\\BCD /set {{default}} bootstatuspolicy ignoreallfailures >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :esp_fail
+bcdedit /store !ESP!\\EFI\\Microsoft\\Boot\\BCD /set {{default}} bootlog no >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :esp_fail
+bcdedit /store !ESP!\\EFI\\Microsoft\\Boot\\BCD /set {{default}} sos off >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :esp_fail
+bcdedit /store !ESP!\\EFI\\Microsoft\\Boot\\BCD /set {{default}} debug off >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :esp_fail
+bcdedit /store !ESP!\\EFI\\Microsoft\\Boot\\BCD /set {{default}} bootdebug off >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :esp_fail
+bcdedit /store !ESP!\\EFI\\Microsoft\\Boot\\BCD /set {{bootmgr}} timeout 3 >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :esp_fail
+robocopy "!ESP!\\EFI" "!WIN_DRV!\\WinSheng\\esp_backup\\EFI" /e /r:1 /w:1 >> "%LOG%" 2>&1
+set "RC=!ERRORLEVEL!"
+if !RC! GEQ 8 goto :esp_fail
+if !RC! LSS 0 goto :esp_fail
+
+{install_uefi_cmd}if not exist "%SRC%\\WinSheng\\tools\\WinShengGptFix.exe" goto :stage_fail
+copy /Y "%SRC%\\WinSheng\\tools\\WinShengGptFix.exe" "!WIN_DRV!\\Windows\\System32\\WinShengGptFix.exe" >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :stage_fail
+
+echo [6/6] Disabling WinPE auto-boot ^& verifying UFS LUN 0 Primary GPT...
 if exist "%SRC%\\efi\\boot\\bootaa64.efi" (
     move /Y "%SRC%\\efi\\boot\\bootaa64.efi" "%SRC%\\efi\\boot\\WinShengPe.efi" >> "%LOG%" 2>&1
+    if not "!ERRORLEVEL!"=="0" goto :stage_fail
 )
-if exist X:\\Windows\\System32\\WinShengGptFix.exe X:\\Windows\\System32\\WinShengGptFix.exe >> "%LOG%" 2>&1
-echo DONE > "W:\\WinSheng\\pe_install_done.txt"
-copy /Y "%LOG%" "W:\\WinSheng\\pe_install.log" >nul 2>&1
+X:\\Windows\\System32\\WinShengGptFix.exe --fix-disk %UFS_DISK% >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :stage_fail
+echo DONE > "!WIN_DRV!\\WinSheng\\pe_install_done.txt"
+if not "!ERRORLEVEL!"=="0" goto :stage_fail
+copy /Y "%LOG%" "!WIN_DRV!\\WinSheng\\pe_install.log" >nul 2>&1
+if not "!ERRORLEVEL!"=="0" goto :stage_fail
 echo ========================================================================
 echo [OK] Windows 11 26H2 ARM64 installation COMPLETE! Rebooting in 5s...
 echo ========================================================================
@@ -362,26 +579,66 @@ ping -n 6 127.0.0.1 >nul
 wpeutil reboot
 exit 0
 
+:reg_soft_fail
+reg unload HKLM\\OFF_SOFT >> "%LOG%" 2>&1
+goto :stage_fail
+
+:reg_sys_fail
+reg unload HKLM\\OFF_SYS >> "%LOG%" 2>&1
+goto :stage_fail
+
+:preflight_abort
+echo [ERROR] Partition identity/drive-letter preflight FAILED on Disk %UFS_DISK%. Stopping.
+ping -n 11 127.0.0.1 >nul
+wpeutil reboot
+goto :eof
+
 :no_src
-echo [ERROR] Could not locate install.swm or install.wim on any volume!
-echo list volume | diskpart
-if exist X:\\Windows\\System32\\WinShengGptFix.exe X:\\Windows\\System32\\WinShengGptFix.exe
+echo [ERROR] Could not locate verified staging partition Disk %UFS_DISK% Part {stage_part}. Stopping.
 ping -n 11 127.0.0.1 >nul
 wpeutil reboot
 goto :eof
 
 :no_w
-echo [ERROR] Failed to prepare W: (WIN11 NTFS) partition {win_part}!
-type "%LOG%"
-if exist X:\\Windows\\System32\\WinShengGptFix.exe X:\\Windows\\System32\\WinShengGptFix.exe >> "%LOG%" 2>&1
+echo [ERROR] Failed to prepare verified WIN11 NTFS partition Disk %UFS_DISK% Part {win_part}!
+if defined LOG if exist "%LOG%" type "%LOG%"
+X:\\Windows\\System32\\WinShengGptFix.exe --fix-disk %UFS_DISK% >> "%LOG%" 2>&1
 ping -n 11 127.0.0.1 >nul
 wpeutil reboot
 goto :eof
 
 :dism_fail
-echo [ERROR] DISM Apply-Image failed!
-type "%LOG%"
-if exist X:\\Windows\\System32\\WinShengGptFix.exe X:\\Windows\\System32\\WinShengGptFix.exe >> "%LOG%" 2>&1
+echo [ERROR] DISM Apply-Image or Driver Injection failed!
+if defined LOG if exist "%LOG%" type "%LOG%"
+if defined WIN_DRV if exist "!WIN_DRV!\\WinSheng" if defined LOG if exist "%LOG%" copy /Y "%LOG%" "!WIN_DRV!\\WinSheng\\pe_install.log" >nul 2>&1
+X:\\Windows\\System32\\WinShengGptFix.exe --fix-disk %UFS_DISK% >> "%LOG%" 2>&1
+ping -n 11 127.0.0.1 >nul
+wpeutil reboot
+goto :eof
+
+:stage_fail
+echo [ERROR] Offline firmware/UMD/registry staging failed!
+if defined LOG if exist "%LOG%" type "%LOG%"
+if defined WIN_DRV if exist "!WIN_DRV!\\WinSheng" if defined LOG if exist "%LOG%" copy /Y "%LOG%" "!WIN_DRV!\\WinSheng\\pe_install.log" >nul 2>&1
+X:\\Windows\\System32\\WinShengGptFix.exe --fix-disk %UFS_DISK% >> "%LOG%" 2>&1
+ping -n 11 127.0.0.1 >nul
+wpeutil reboot
+goto :eof
+
+:esp_fail
+echo [ERROR] Failed configuring verified WINESP Partition {esp_part} or UEFI BCD!
+if defined LOG if exist "%LOG%" type "%LOG%"
+if defined WIN_DRV if exist "!WIN_DRV!\\WinSheng" if defined LOG if exist "%LOG%" copy /Y "%LOG%" "!WIN_DRV!\\WinSheng\\pe_install.log" >nul 2>&1
+X:\\Windows\\System32\\WinShengGptFix.exe --fix-disk %UFS_DISK% >> "%LOG%" 2>&1
+ping -n 11 127.0.0.1 >nul
+wpeutil reboot
+goto :eof
+
+:uefi_fail
+echo [ERROR] Failed flashing Single-Slot Multi-OS UEFI boot slot!
+if defined LOG if exist "%LOG%" type "%LOG%"
+if defined WIN_DRV if exist "!WIN_DRV!\\WinSheng" if defined LOG if exist "%LOG%" copy /Y "%LOG%" "!WIN_DRV!\\WinSheng\\pe_install.log" >nul 2>&1
+X:\\Windows\\System32\\WinShengGptFix.exe --fix-disk %UFS_DISK% >> "%LOG%" 2>&1
 ping -n 11 127.0.0.1 >nul
 wpeutil reboot
 goto :eof
@@ -403,6 +660,48 @@ def generate_pe_update_drivers_cmd(
     in-place WITHOUT wiping Windows, user data, or HyperOS."""
     mode_label = "DUAL-BOOT" if mode == "dual" else "SINGLE-BOOT"
     single_uefi_flag = " --single" if mode == "single" else ""
+    single_layout_check_cmd = (
+        'del /f /q X:\\sb_verify.txt X:\\sb_numbered.txt 2>nul\n'
+        'X:\\Windows\\System32\\WinShengGptFix.exe --verify-single-boot %UFS_DISK% > X:\\sb_verify.txt 2>nul\n'
+        'if not "!ERRORLEVEL!"=="0" goto :preflight_abort\n'
+        'call :verify_single_boot_out "X:\\sb_verify.txt" "%UFS_DISK%"\n'
+        'if not "!ERRORLEVEL!"=="0" goto :preflight_abort\n'
+        if mode == "single"
+        else ""
+    )
+    single_layout_helper_cmd = (
+        '\n:verify_single_boot_out\n'
+        'setlocal DisableDelayedExpansion\n'
+        'set "SB_FILE=%~1"\n'
+        'set "SB_EXPECT=1:SINGLE_BOOT_OK=%~2"\n'
+        'del /f /q X:\\sb_numbered.txt 2>nul\n'
+        'findstr /n "^" "%SB_FILE%" > X:\\sb_numbered.txt 2>nul\n'
+        'if not "%ERRORLEVEL%"=="0" (\n'
+        '    endlocal\n'
+        '    exit /b 1\n'
+        ')\n'
+        'set "SB_LINES=0"\n'
+        'set "SB_LINE="\n'
+        'for /f "usebackq delims=" %%S in ("X:\\sb_numbered.txt") do (\n'
+        '    set /a SB_LINES+=1\n'
+        '    if not defined SB_LINE set "SB_LINE=%%S"\n'
+        ')\n'
+        'if not "%SB_LINES%"=="1" (\n'
+        '    endlocal\n'
+        '    exit /b 1\n'
+        ')\n'
+        'setlocal EnableDelayedExpansion\n'
+        'if not "!SB_LINE!"=="!SB_EXPECT!" (\n'
+        '    endlocal\n'
+        '    endlocal\n'
+        '    exit /b 1\n'
+        ')\n'
+        'endlocal\n'
+        'endlocal\n'
+        'exit /b 0\n'
+        if mode == "single"
+        else ""
+    )
     uefi_find_cmd = (
         'set "UEFI_FLASH="\n'
         'if exist X:\\Windows\\System32\\WinShengUefiFlash.exe set "UEFI_FLASH=X:\\Windows\\System32\\WinShengUefiFlash.exe"\n'
@@ -411,32 +710,65 @@ def generate_pe_update_drivers_cmd(
     if flash_uefi == "dualboot":
         uefi_step_cmd = (
             uefi_find_cmd +
-            'if exist "%SRC%\\WinSheng\\BootShim.Dualboot.bin" if exist "%SRC%\\WinSheng\\UEFI-update.fd" (\n'
-            '    if defined UEFI_FLASH (\n'
-            '        if exist "%SRC%\\WinSheng\\UEFI-update.img" (\n'
-            '            "%UEFI_FLASH%" --dualboot "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd" --uefi-bridge "%SRC%\\WinSheng\\UEFI-update.img" >> "%LOG%" 2>&1\n'
-            '        ) else (\n'
-            '            "%UEFI_FLASH%" --dualboot "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd" >> "%LOG%" 2>&1\n'
-            '        )\n'
-            '        if errorlevel 1 echo [ERROR] WinShengUefiFlash failed ^(see W:\\WinSheng\\pe_drivers.log^)\n'
-            '    ) else (\n'
+            'if not exist "%SRC%\\WinSheng\\BootShim.Dualboot.bin" (\n'
+            '    echo [ERROR] Missing BootShim.Dualboot.bin for requested dualboot flash! >> "%LOG%"\n'
+            '    goto :update_fail\n'
+            ')\n'
+            'if not exist "%SRC%\\WinSheng\\UEFI-update.fd" (\n'
+            '    echo [ERROR] Missing UEFI-update.fd for requested dualboot flash! >> "%LOG%"\n'
+            '    goto :update_fail\n'
+            ')\n'
+            'if not defined UEFI_FLASH (\n'
+            '    echo [ERROR] WinShengUefiFlash.exe not found in WinPE or staging! >> "%LOG%"\n'
+            '    goto :update_fail\n'
+            ')\n'
+            'if exist "%SRC%\\WinSheng\\UEFI-update.img" (\n'
+            '    "!UEFI_FLASH!" --dualboot "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd" --uefi-bridge "%SRC%\\WinSheng\\UEFI-update.img" >> "%LOG%" 2>&1\n'
+            ') else (\n'
+            '    "!UEFI_FLASH!" --dualboot "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd" >> "%LOG%" 2>&1\n'
+            ')\n'
+            'set "UF_RC=!ERRORLEVEL!"\n'
+            'if not "!UF_RC!"=="0" (\n'
+            '    echo [ERROR] WinShengUefiFlash --dualboot failed with rc=!UF_RC! >> "%LOG%"\n'
+            '    goto :update_fail\n'
+            ')\n'
+            'set "UEFI_OUTCOME=updated"'
+        )
+    elif flash_uefi == "auto":
+        uefi_step_cmd = (
+            uefi_find_cmd +
+            'set "UF_MODE=none"\n'
+            'if exist "%SRC%\\WinSheng\\UEFI-update.img" set "UF_MODE=img"\n'
+            'if exist "%SRC%\\WinSheng\\UEFI-update.img" if exist "%SRC%\\WinSheng\\BootShim.Dualboot.bin" if exist "%SRC%\\WinSheng\\UEFI-update.fd" set "UF_MODE=auto"\n'
+            'if "!UF_MODE!"=="none" (\n'
+            '    set "UEFI_OUTCOME=skipped (no UEFI images staged)"\n'
+            '    echo [INFO] No UEFI update images staged; skipping UEFI slot update. >> "%LOG%"\n'
+            ') else (\n'
+            '    if not defined UEFI_FLASH (\n'
             '        echo [ERROR] WinShengUefiFlash.exe not found in WinPE or staging! >> "%LOG%"\n'
-            '        echo [ERROR] WinShengUefiFlash.exe not found in WinPE or staging!\n'
+            '        goto :update_fail\n'
+            '    )\n'
+            '    if "!UF_MODE!"=="auto" (\n'
+            f'        "!UEFI_FLASH!" --auto "%SRC%\\WinSheng\\UEFI-update.img" "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd"{single_uefi_flag} >> "%LOG%" 2>&1\n'
+            '    ) else (\n'
+            f'        "!UEFI_FLASH!" "%SRC%\\WinSheng\\UEFI-update.img"{single_uefi_flag} >> "%LOG%" 2>&1\n'
+            '    )\n'
+            '    set "UF_RC=!ERRORLEVEL!"\n'
+            '    if "!UF_RC!"=="0" (\n'
+            '        set "UEFI_OUTCOME=updated"\n'
+            '    ) else if "!UF_RC!"=="2" (\n'
+            '        set "UEFI_OUTCOME=skipped (no eligible UEFI/Dualboot slot; HyperOS preserved)"\n'
+            '        echo [INFO] WinShengUefiFlash safely skipped ^(rc=2; HyperOS preserved^). >> "%LOG%"\n'
+            '    ) else (\n'
+            '        echo [ERROR] WinShengUefiFlash failed with rc=!UF_RC! >> "%LOG%"\n'
+            '        goto :update_fail\n'
             '    )\n'
             ')'
         )
     else:
         uefi_step_cmd = (
-            uefi_find_cmd +
-            'if defined UEFI_FLASH (\n'
-            '    if exist "%SRC%\\WinSheng\\UEFI-update.img" if exist "%SRC%\\WinSheng\\BootShim.Dualboot.bin" if exist "%SRC%\\WinSheng\\UEFI-update.fd" (\n'
-            f'        "%UEFI_FLASH%" --auto "%SRC%\\WinSheng\\UEFI-update.img" "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd"{single_uefi_flag} >> "%LOG%" 2>&1\n'
-            '    ) else if exist "%SRC%\\WinSheng\\UEFI-update.img" (\n'
-            f'        "%UEFI_FLASH%" "%SRC%\\WinSheng\\UEFI-update.img"{single_uefi_flag} >> "%LOG%" 2>&1\n'
-            '    )\n'
-            ') else (\n'
-            '    if exist "%SRC%\\WinSheng\\UEFI-update.img" echo [ERROR] WinShengUefiFlash.exe not found in WinPE or staging! >> "%LOG%"\n'
-            ')'
+            'set "UEFI_OUTCOME=skipped (disabled)"\n'
+            'echo [INFO] UEFI update disabled by caller ^(flash_uefi=' + flash_uefi + '^). >> "%LOG%"'
         )
     esp_format_cmd = (
         "  echo format fs=fat32 quick label=WINESP\n"
@@ -446,235 +778,380 @@ def generate_pe_update_drivers_cmd(
     cert_reg_cmds = ""
     if cert_sha1 and cert_blob_hex:
         cert_reg_cmds = (
-            f'    reg add "HKLM\\OFF_SOFT\\Microsoft\\SystemCertificates\\ROOT\\Certificates\\{cert_sha1}" /v Blob /t REG_BINARY /d {cert_blob_hex} /f >> "%LOG%" 2>&1\n'
-            f'    reg add "HKLM\\OFF_SOFT\\Microsoft\\SystemCertificates\\TrustedPublisher\\Certificates\\{cert_sha1}" /v Blob /t REG_BINARY /d {cert_blob_hex} /f >> "%LOG%" 2>&1\n'
+            f'reg add "HKLM\\OFF_SOFT\\Microsoft\\SystemCertificates\\ROOT\\Certificates\\{cert_sha1}" /v Blob /t REG_BINARY /d {cert_blob_hex} /f >> "%LOG%" 2>&1\n'
+            f'if not "!ERRORLEVEL!"=="0" goto :upd_soft_fail\n'
+            f'reg add "HKLM\\OFF_SOFT\\Microsoft\\SystemCertificates\\TrustedPublisher\\Certificates\\{cert_sha1}" /v Blob /t REG_BINARY /d {cert_blob_hex} /f >> "%LOG%" 2>&1\n'
+            f'if not "!ERRORLEVEL!"=="0" goto :upd_soft_fail\n'
         )
+    if flash_uefi == "dualboot":
+        install_uefi_cmd = (
+            'set "UEFI_FLASH="\n'
+            'if exist X:\\Windows\\System32\\WinShengUefiFlash.exe set "UEFI_FLASH=X:\\Windows\\System32\\WinShengUefiFlash.exe"\n'
+            'if not defined UEFI_FLASH if exist "%SRC%\\WinSheng\\tools\\WinShengUefiFlash.exe" set "UEFI_FLASH=%SRC%\\WinSheng\\tools\\WinShengUefiFlash.exe"\n'
+            'if not defined UEFI_FLASH (\n'
+            '    echo [ERROR] WinShengUefiFlash.exe not found in WinPE or staging! >> "%LOG%"\n'
+            '    goto :uefi_fail\n'
+            ')\n'
+            'if not exist "%SRC%\\WinSheng\\BootShim.Dualboot.bin" (\n'
+            '    echo [ERROR] Mandatory BootShim.Dualboot.bin missing for --flash-uefi dualboot! >> "%LOG%"\n'
+            '    goto :uefi_fail\n'
+            ')\n'
+            'if not exist "%SRC%\\WinSheng\\UEFI-update.fd" (\n'
+            '    echo [ERROR] Mandatory UEFI-update.fd missing for --flash-uefi dualboot! >> "%LOG%"\n'
+            '    goto :uefi_fail\n'
+            ')\n'
+            'echo [5b/6] Installing Single-Slot Multi-OS Sharky Boot Menu in-place ^(preserving stock HyperOS kernel^)...\n'
+            'if exist "%SRC%\\WinSheng\\UEFI-update.img" (\n'
+            '    "!UEFI_FLASH!" --dualboot "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd" --uefi-bridge "%SRC%\\WinSheng\\UEFI-update.img" >> "%LOG%" 2>&1\n'
+            ') else (\n'
+            '    "!UEFI_FLASH!" --dualboot "%SRC%\\WinSheng\\BootShim.Dualboot.bin" "%SRC%\\WinSheng\\UEFI-update.fd" >> "%LOG%" 2>&1\n'
+            ')\n'
+            'set "UF_RC=!ERRORLEVEL!"\n'
+            'if not "!UF_RC!"=="0" (\n'
+            '    echo [ERROR] WinShengUefiFlash --dualboot failed with rc=!UF_RC! >> "%LOG%"\n'
+            '    goto :uefi_fail\n'
+            ')\n'
+        )
+    else:
+        install_uefi_cmd = 'echo [5b/6] In-place UEFI slot flashing disabled by requested flash_uefi mode.\n'
+
     script = f"""@echo off
-setlocal EnableExtensions
+setlocal EnableExtensions EnableDelayedExpansion
 title WinSheng Unattended Driver + UEFI Updater [{mode_label} - Data Preserved]
 echo ========================================================================
 echo   WinSheng Update All Drivers + UEFI - Xiaomi Pad 6S Pro (SM8550 sheng)
-echo   Mode: {mode_label} (Existing Windows, personal files & HyperOS preserved!)
+echo   Mode: {mode_label} (Existing Windows, personal files ^& HyperOS preserved!)
 echo   ESP=Part {esp_part}  Stage=Part {stage_part}  Windows=Part {win_part}
 echo ========================================================================
 
-set "UFS_DISK="
-for %%T in (1 2 3 4 5 6 7 8 9 10) do (
-    if not defined UFS_DISK (
-        if exist X:\\Windows\\System32\\WinShengGptFix.exe (
-            for /f "usebackq tokens=1" %%I in (`X:\\Windows\\System32\\WinShengGptFix.exe --find-lun0 2^>nul`) do (
-                set "UFS_DISK=%%I"
-            )
-        )
-    )
-    if not defined UFS_DISK (
-        echo list disk | diskpart > X:\\dp_disks.txt
-        for /f "tokens=1,2,4,5" %%A in (X:\\dp_disks.txt) do (
-            if /I "%%D"=="GB" if %%C GEQ 50 if not "%%B"=="###" set "UFS_DISK=%%B"
-            if /I "%%D"=="TB" if not "%%B"=="###" set "UFS_DISK=%%B"
-        )
-        if not defined UFS_DISK ping -n 3 127.0.0.1 >nul
-    )
-)
-if not defined UFS_DISK (
-    echo [FATAL] Could not safely detect UFS LUN0 above 50 GB. Aborting without changes!
-    type X:\\dp_disks.txt
+if not exist X:\\Windows\\System32\\WinShengGptFix.exe (
+    echo [FATAL] Mandatory X:\\Windows\\System32\\WinShengGptFix.exe is missing from WinPE! Aborting without changes!
     ping -n 11 127.0.0.1 >nul
     wpeutil reboot
     goto :eof
 )
-echo [INFO] Detected UFS LUN0 as Disk %UFS_DISK%
 
-set "SRC="
-for %%D in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
-    if exist "%%D:\\WinShengPeDrivers.id" if exist "%%D:\\WinSheng\\drivers\\" set "SRC=%%D:"
-)
-if not defined SRC (
-    (
-      echo select disk %UFS_DISK%
-      echo select partition {stage_part}
-      echo set id=ebd0a0a2-b9e5-4433-87c0-68b6b72699c7 override
-      echo rescan
-      echo select disk %UFS_DISK%
-      echo select partition {stage_part}
-      echo assign letter=R
-    ) > X:\\dp_stage.txt
-    diskpart /s X:\\dp_stage.txt
-    ping -n 3 127.0.0.1 >nul
-    for %%D in (R C D E F G H I J K L M N O P Q S T U V W Y Z) do (
-        if exist "%%D:\\WinShengPeDrivers.id" if exist "%%D:\\WinSheng\\drivers\\" set "SRC=%%D:"
-    )
-)
-if not defined SRC goto :no_src
-set "LOG=%SRC%\\winsheng_pe_update_drivers.log"
-echo === WinSheng Update All Drivers Start (%TIME%) === > "%LOG%"
-echo MODE={mode} UFS_DISK=%UFS_DISK% SRC=%SRC% ESP_PART={esp_part} STAGE_PART={stage_part} WIN_PART={win_part} >> "%LOG%"
+{_PE_DISCOVER_DISK}
 
-set "WIN_DRV="
-for %%D in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
-    if /I not "%%D:"=="%SRC%" (
-        if exist "%%D:\\Windows\\System32\\config\\SYSTEM" if exist "%%D:\\Windows\\System32\\winload.efi" set "WIN_DRV=%%D:"
-    )
-)
+rem Strictly verify GPT partition names, byte offsets, and lengths on internal UFS LUN0 BEFORE any DiskPart set-id/format/assign!
+{single_layout_check_cmd}{_pe_preflight(mode, stage_part, win_part, esp_part)}
+if not exist "%SRC%\\WinShengPeDrivers.id" goto :no_src
+if not exist "%SRC%\\WinSheng\\drivers\\" goto :no_src
+
+rem Re-verify WIN and ESP partition identities after any staging DiskPart/rescan!
+X:\\Windows\\System32\\WinShengGptFix.exe --verify-part %UFS_DISK%:{win_part}:{mode}-win >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :no_win
+X:\\Windows\\System32\\WinShengGptFix.exe --verify-part %UFS_DISK%:{esp_part}:{mode}-esp >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :preflight_abort
+
+rem Strictly bind WIN_DRV to verified (UFS_DISK, win_part) via IOCTL_STORAGE_GET_DEVICE_NUMBER
+{_pe_find_volume(win_part, "WIN_DRV")}
 if not defined WIN_DRV (
-    echo [INFO] Assigning drive letter W: to existing Windows partition {win_part}... >> "%LOG%"
+    set "WIN_LTR="
+    for %%L in (W V U T Y Z N M) do (
+        if not defined WIN_LTR if not exist "%%L:\\" set "WIN_LTR=%%L"
+    )
+    if not defined WIN_LTR goto :no_win
+    echo [INFO] Assigning drive letter !WIN_LTR!: to verified Disk %UFS_DISK% Part {win_part}... >> "%LOG%"
     (
       echo select disk %UFS_DISK%
       echo select partition {win_part}
-      echo assign letter=W
+      echo assign letter=!WIN_LTR!
     ) > X:\\dp_win.txt
     diskpart /s X:\\dp_win.txt >> "%LOG%" 2>&1
-    ping -n 3 127.0.0.1 >nul
-    if exist "W:\\Windows\\System32\\config\\SYSTEM" set "WIN_DRV=W:"
+    if not "!ERRORLEVEL!"=="0" goto :no_win
+    ping -n 16 127.0.0.1 >nul
+    X:\\Windows\\System32\\WinShengGptFix.exe --verify-vol !WIN_LTR!:%UFS_DISK%:{win_part} >> "%LOG%" 2>&1
+    if not "!ERRORLEVEL!"=="0" goto :no_win
+    set "WIN_DRV=!WIN_LTR!:"
 )
-if not defined WIN_DRV goto :no_win
-echo [OK] Found existing Windows installation on %WIN_DRV% (will NOT format!)
-echo [OK] Found existing Windows installation on %WIN_DRV% >> "%LOG%"
+X:\\Windows\\System32\\WinShengGptFix.exe --verify-vol %WIN_DRV%%UFS_DISK%:{win_part} >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :no_win
+if not exist "%WIN_DRV%\\Windows\\System32\\config\\SYSTEM" goto :no_win
+if not exist "%WIN_DRV%\\Windows\\System32\\winload.efi" goto :no_win
+{_pe_find_volume(esp_part, "ESP_LTR")}
+set "LOG=%SRC%\\winsheng_pe_update_drivers.log"
+echo === WinSheng Update All Drivers Start (%TIME%) === > "%LOG%"
+echo MODE={mode} UFS_DISK=%UFS_DISK% SRC=%SRC% ESP_PART={esp_part} STAGE_PART={stage_part} WIN_PART={win_part} >> "%LOG%"
+echo [OK] Verified existing Windows installation on Disk %UFS_DISK% Part {win_part} (%WIN_DRV%, will NOT format!)
+echo [OK] Verified existing Windows installation on Disk %UFS_DISK% Part {win_part} (%WIN_DRV%) >> "%LOG%"
 
 echo [1/7] Updating authentic sheng firmware, 64-bit/32-bit UMDs, and WinSheng tools...
-if exist "%SRC%\\WinSheng\\firmware\\" (
-    robocopy "%SRC%\\WinSheng\\firmware" "%WIN_DRV%\\Windows\\System32\\drivers" /e /r:1 /w:1 >> "%LOG%" 2>&1
-)
-if exist "%SRC%\\WinSheng\\umd\\" (
-    robocopy "%SRC%\\WinSheng\\umd" "%WIN_DRV%\\Windows\\System32" /e /r:1 /w:1 >> "%LOG%" 2>&1
-)
-if exist "%SRC%\\WinSheng\\umd_x86\\" (
-    robocopy "%SRC%\\WinSheng\\umd_x86" "%WIN_DRV%\\Windows\\SysWOW64" /e /r:1 /w:1 >> "%LOG%" 2>&1
-)
+if not exist "%SRC%\\WinSheng\\firmware\\" goto :update_fail
+robocopy "%SRC%\\WinSheng\\firmware" "%WIN_DRV%\\Windows\\System32\\drivers" /e /r:1 /w:1 >> "%LOG%" 2>&1
+set "RC=!ERRORLEVEL!"
+if !RC! GEQ 8 goto :update_fail
+if !RC! LSS 0 goto :update_fail
+if not exist "%SRC%\\WinSheng\\umd\\" goto :update_fail
+robocopy "%SRC%\\WinSheng\\umd" "%WIN_DRV%\\Windows\\System32" /e /r:1 /w:1 >> "%LOG%" 2>&1
+set "RC=!ERRORLEVEL!"
+if !RC! GEQ 8 goto :update_fail
+if !RC! LSS 0 goto :update_fail
+if not exist "%SRC%\\WinSheng\\umd_x86\\" goto :update_fail
+robocopy "%SRC%\\WinSheng\\umd_x86" "%WIN_DRV%\\Windows\\SysWOW64" /e /r:1 /w:1 >> "%LOG%" 2>&1
+set "RC=!ERRORLEVEL!"
+if !RC! GEQ 8 goto :update_fail
+if !RC! LSS 0 goto :update_fail
 del /f /q "%WIN_DRV%\\Windows\\System32\\d3d10umd.dll" "%WIN_DRV%\\Windows\\System32\\libglapi.dll" >> "%LOG%" 2>&1
 del /f /q "%WIN_DRV%\\Windows\\SysWOW64\\d3d10umd_x86.dll" "%WIN_DRV%\\Windows\\SysWOW64\\libglapi_x86.dll" "%WIN_DRV%\\Windows\\SysWOW64\\libglapi.dll" >> "%LOG%" 2>&1
-if exist "%SRC%\\WinSheng\\tools\\WinShengGptFix.exe" (
-    copy /Y "%SRC%\\WinSheng\\tools\\WinShengGptFix.exe" "%WIN_DRV%\\Windows\\System32\\WinShengGptFix.exe" >> "%LOG%" 2>&1
-)
+if not exist "%SRC%\\WinSheng\\tools\\WinShengGptFix.exe" goto :update_fail
+copy /Y "%SRC%\\WinSheng\\tools\\WinShengGptFix.exe" "%WIN_DRV%\\Windows\\System32\\WinShengGptFix.exe" >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :update_fail
 robocopy "%SRC%\\WinSheng" "%WIN_DRV%\\WinSheng" /e /r:1 /w:1 >> "%LOG%" 2>&1
+set "RC=!ERRORLEVEL!"
+if !RC! GEQ 8 goto :update_fail
+if !RC! LSS 0 goto :update_fail
 
-echo [2/7] Updating all signed modular SM8550 ARM64 drivers offline (DISM + DriverStore refresh)...
+echo [2/7] Updating all signed modular SM8550 ARM64 drivers offline via DISM...
 mkdir "%WIN_DRV%\\WinSheng\\PeScratch" 2>nul
 dism /English /Image:%WIN_DRV%\\ /ScratchDir:"%WIN_DRV%\\WinSheng\\PeScratch" /Add-Driver /Driver:"%SRC%\\WinSheng\\drivers" /Recurse /ForceUnsigned >> "%LOG%" 2>&1
-for /D %%P in ("%SRC%\\WinSheng\\drivers\\*") do (
-    for %%I in ("%%~fP\\*.inf") do (
-        for /D %%R in ("%WIN_DRV%\\Windows\\System32\\DriverStore\\FileRepository\\%%~nI.inf_arm64_*") do (
-            echo   refreshing DriverStore %%~nxR from %%~nxP >> "%LOG%"
-            robocopy "%%~fP" "%%~fR" /r:1 /w:1 >> "%LOG%" 2>&1
-        )
-    )
-    for %%S in ("%%~fP\\*.sys") do (
-        if exist "%WIN_DRV%\\Windows\\System32\\drivers\\%%~nxS" (
-            copy /Y "%%~fS" "%WIN_DRV%\\Windows\\System32\\drivers\\%%~nxS" >> "%LOG%" 2>&1
-        )
-    )
+if not "!ERRORLEVEL!"=="0" (
+    echo [ERROR] DISM offline /Add-Driver failed! >> "%LOG%"
+    goto :update_fail
 )
-if exist "%SRC%\\WinSheng\\drivers\\WinShengGptGuard\\WinShengGptGuard.sys" (
-    copy /Y "%SRC%\\WinSheng\\drivers\\WinShengGptGuard\\WinShengGptGuard.sys" "%WIN_DRV%\\Windows\\System32\\drivers\\WinShengGptGuard.sys" >> "%LOG%" 2>&1
-)
+if not exist "%SRC%\\WinSheng\\drivers\\WinShengGptGuard\\WinShengGptGuard.sys" goto :update_fail
+copy /Y "%SRC%\\WinSheng\\drivers\\WinShengGptGuard\\WinShengGptGuard.sys" "%WIN_DRV%\\Windows\\System32\\drivers\\WinShengGptGuard.sys" >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :update_fail
 
 echo [3/7] Updating offline Cert trust, Vulkan ICDs, S4 Hibernate fix, and one-shot LocalSystem finalizer...
-if not exist "%WIN_DRV%\\WinSheng\\logs" mkdir "%WIN_DRV%\\WinSheng\\logs" 2>nul
+if not exist "%WIN_DRV%\\WinSheng\\logs\\" (
+    mkdir "%WIN_DRV%\\WinSheng\\logs" >> "%LOG%" 2>&1
+    if not "!ERRORLEVEL!"=="0" goto :update_fail
+)
+if not exist "%WIN_DRV%\\WinSheng\\logs\\" goto :update_fail
 echo pending > "%WIN_DRV%\\WinSheng\\logs\\init_pending.flag"
+if not "!ERRORLEVEL!"=="0" goto :update_fail
+if not exist "%WIN_DRV%\\WinSheng\\logs\\init_pending.flag" goto :update_fail
 reg load HKLM\\OFF_SOFT "%WIN_DRV%\\Windows\\System32\\config\\SOFTWARE" >> "%LOG%" 2>&1
-if not errorlevel 1 (
-{cert_reg_cmds}    reg add "HKLM\\OFF_SOFT\\Khronos\\Vulkan\\Drivers" /v "C:\\Windows\\System32\\freedreno_icd.aarch64.json" /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
-    reg add "HKLM\\OFF_SOFT\\WOW6432Node\\Khronos\\Vulkan\\Drivers" /v "C:\\Windows\\SysWOW64\\freedreno_icd.x86.json" /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
-    reg add "HKLM\\OFF_SOFT\\Microsoft\\Windows\\CurrentVersion\\RunOnce" /v "!WinShengDriverUpdate" /t REG_SZ /d "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\\WinSheng\\WinShengInit.ps1 -IfPending" /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :update_fail
+{cert_reg_cmds}reg add "HKLM\\OFF_SOFT\\Khronos\\Vulkan\\Drivers" /v "C:\\Windows\\System32\\freedreno_icd.aarch64.json" /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :upd_soft_fail
+reg add "HKLM\\OFF_SOFT\\WOW6432Node\\Khronos\\Vulkan\\Drivers" /v "C:\\Windows\\SysWOW64\\freedreno_icd.x86.json" /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :upd_soft_fail
+rem Temporarily disable delayed expansion so the leading '!' in '!WinShengDriverUpdate' is preserved literally!
+setlocal DisableDelayedExpansion
+reg add "HKLM\\OFF_SOFT\\Microsoft\\Windows\\CurrentVersion\\RunOnce" /v "!WinShengDriverUpdate" /t REG_SZ /d "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\\WinSheng\\WinShengInit.ps1 -IfPending" /f >> "%LOG%" 2>&1
+if not "%ERRORLEVEL%"=="0" (
+    endlocal
+    goto :upd_soft_fail
+)
+endlocal
+reg query "HKLM\\OFF_SOFT\\Microsoft\\Windows\\CurrentVersion\\RunOnce" /v "WinShengDriverUpdate" >> "%LOG%" 2>&1
+if "!ERRORLEVEL!"=="0" (
     reg delete "HKLM\\OFF_SOFT\\Microsoft\\Windows\\CurrentVersion\\RunOnce" /v "WinShengDriverUpdate" /f >> "%LOG%" 2>&1
-    reg unload HKLM\\OFF_SOFT >> "%LOG%" 2>&1
+    if not "!ERRORLEVEL!"=="0" goto :upd_soft_fail
 )
-reg load HKLM\\OFF_SYS "%WIN_DRV%\\Windows\\System32\\config\\SYSTEM" >> "%LOG%" 2>&1
-if not errorlevel 1 (
-    reg add "HKLM\\OFF_SYS\\ControlSet001\\Control\\CrashControl" /v AutoReboot /t REG_DWORD /d 1 /f >> "%LOG%" 2>&1
-    reg add "HKLM\\OFF_SYS\\ControlSet001\\Services\\partmgr\\Parameters" /v SanPolicy /t REG_DWORD /d 4 /f >> "%LOG%" 2>&1
-    reg add "HKLM\\OFF_SYS\\ControlSet001\\Control\\Session Manager\\Power" /v HiberbootEnabled /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
-    reg add "HKLM\\OFF_SYS\\ControlSet001\\Control\\Power" /v HibernateEnabled /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
-    reg add "HKLM\\OFF_SYS\\ControlSet001\\Control\\Power" /v HibernateEnabledDefault /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
-    reg add "HKLM\\OFF_SYS\\ControlSet001\\Control\\usbflags" /v DisableHCS0Idle /t REG_DWORD /d 1 /f >> "%LOG%" 2>&1
-    reg add "HKLM\\OFF_SYS\\ControlSet001\\Services\\USB\\Parameters" /v DisableLPM /t REG_DWORD /d 1 /f >> "%LOG%" 2>&1
-    reg add "HKLM\\OFF_SYS\\ControlSet001\\Services\\USBHUB3\\Parameters" /v DisableLPM /t REG_DWORD /d 1 /f >> "%LOG%" 2>&1
-    reg add "HKLM\\OFF_SYS\\ControlSet001\\Services\\WinShengInit" /v Type /t REG_DWORD /d 16 /f >> "%LOG%" 2>&1
-    reg add "HKLM\\OFF_SYS\\ControlSet001\\Services\\WinShengInit" /v Start /t REG_DWORD /d 2 /f >> "%LOG%" 2>&1
-    reg add "HKLM\\OFF_SYS\\ControlSet001\\Services\\WinShengInit" /v ErrorControl /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
-    reg add "HKLM\\OFF_SYS\\ControlSet001\\Services\\WinShengInit" /v ObjectName /t REG_SZ /d "LocalSystem" /f >> "%LOG%" 2>&1
-    reg add "HKLM\\OFF_SYS\\ControlSet001\\Services\\WinShengInit" /v DependOnService /t REG_MULTI_SZ /d "Winmgmt" /f >> "%LOG%" 2>&1
-    reg add "HKLM\\OFF_SYS\\ControlSet001\\Services\\WinShengInit" /v ImagePath /t REG_EXPAND_SZ /d "C:\\Windows\\System32\\cmd.exe /c start /min C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\\WinSheng\\WinShengInit.ps1 -IfPending" /f >> "%LOG%" 2>&1
-    if exist "%WIN_DRV%\\Windows\\System32\\drivers\\WinShengGptGuard.sys" (
-        if exist X:\\Windows\\System32\\WinShengGptFix.exe (
-            X:\\Windows\\System32\\WinShengGptFix.exe --install-filter OFF_SYS\\ControlSet001 >> "%LOG%" 2>&1
-        ) else if exist "%SRC%\\WinSheng\\tools\\WinShengGptFix.exe" (
-            "%SRC%\\WinSheng\\tools\\WinShengGptFix.exe" --install-filter OFF_SYS\\ControlSet001 >> "%LOG%" 2>&1
-        )
-    )
-    reg unload HKLM\\OFF_SYS >> "%LOG%" 2>&1
-)
+reg unload HKLM\\OFF_SOFT >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :update_fail
 
-echo [4/7] Restoring clean Windows 11 UEFI Boot Manager on ESP (Part {esp_part})...
+reg load HKLM\\OFF_SYS "%WIN_DRV%\\Windows\\System32\\config\\SYSTEM" >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :update_fail
+set "OFF_CS="
+for /f "tokens=3" %%V in ('reg query "HKLM\\OFF_SYS\\Select" /v Current 2^>nul') do (
+    set /a "OFF_CS_NUM=%%V" 2>nul
+    if defined OFF_CS_NUM if !OFF_CS_NUM! GEQ 1 if !OFF_CS_NUM! LEQ 999 (
+        set "OFF_CS_PAD=000!OFF_CS_NUM!"
+        set "OFF_CS=ControlSet!OFF_CS_PAD:~-3!"
+    )
+)
+if not defined OFF_CS goto :upd_sys_fail
+echo [INFO] Offline SYSTEM active ControlSet: !OFF_CS! >> "%LOG%"
+reg add "HKLM\\OFF_SYS\\!OFF_CS!\\Control\\CrashControl" /v AutoReboot /t REG_DWORD /d 1 /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :upd_sys_fail
+reg add "HKLM\\OFF_SYS\\!OFF_CS!\\Services\\partmgr\\Parameters" /v SanPolicy /t REG_DWORD /d 4 /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :upd_sys_fail
+reg add "HKLM\\OFF_SYS\\!OFF_CS!\\Control\\Session Manager\\Power" /v HiberbootEnabled /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :upd_sys_fail
+reg add "HKLM\\OFF_SYS\\!OFF_CS!\\Control\\Power" /v HibernateEnabled /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :upd_sys_fail
+reg add "HKLM\\OFF_SYS\\!OFF_CS!\\Control\\Power" /v HibernateEnabledDefault /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :upd_sys_fail
+reg add "HKLM\\OFF_SYS\\!OFF_CS!\\Control\\usbflags" /v DisableHCS0Idle /t REG_DWORD /d 1 /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :upd_sys_fail
+reg add "HKLM\\OFF_SYS\\!OFF_CS!\\Services\\USB\\Parameters" /v DisableLPM /t REG_DWORD /d 1 /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :upd_sys_fail
+reg add "HKLM\\OFF_SYS\\!OFF_CS!\\Services\\USBHUB3\\Parameters" /v DisableLPM /t REG_DWORD /d 1 /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :upd_sys_fail
+reg add "HKLM\\OFF_SYS\\!OFF_CS!\\Services\\WinShengInit" /v Type /t REG_DWORD /d 16 /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :upd_sys_fail
+reg add "HKLM\\OFF_SYS\\!OFF_CS!\\Services\\WinShengInit" /v Start /t REG_DWORD /d 2 /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :upd_sys_fail
+reg add "HKLM\\OFF_SYS\\!OFF_CS!\\Services\\WinShengInit" /v ErrorControl /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :upd_sys_fail
+reg add "HKLM\\OFF_SYS\\!OFF_CS!\\Services\\WinShengInit" /v ObjectName /t REG_SZ /d "LocalSystem" /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :upd_sys_fail
+reg add "HKLM\\OFF_SYS\\!OFF_CS!\\Services\\WinShengInit" /v DependOnService /t REG_MULTI_SZ /d "Winmgmt" /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :upd_sys_fail
+reg add "HKLM\\OFF_SYS\\!OFF_CS!\\Services\\WinShengInit" /v ImagePath /t REG_EXPAND_SZ /d "C:\\Windows\\System32\\cmd.exe /c start /min C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\\WinSheng\\WinShengInit.ps1 -IfPending" /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :upd_sys_fail
+X:\\Windows\\System32\\WinShengGptFix.exe --install-filter OFF_SYS\\!OFF_CS! >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :upd_sys_fail
+reg unload HKLM\\OFF_SYS >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :update_fail
+
+echo [4/7] Restoring clean Windows 11 UEFI Boot Manager on verified ESP (Disk %UFS_DISK% Part {esp_part})...
+X:\\Windows\\System32\\WinShengGptFix.exe --verify-part %UFS_DISK%:{esp_part}:{mode}-esp >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :update_fail
+{_pe_find_volume(esp_part, "ESP_LTR")}
+if defined ESP_LTR set "ESP_LTR=!ESP_LTR:~0,1!"
+if not defined ESP_LTR (
+    for %%L in (S Q P O K J) do (
+        if not defined ESP_LTR if not exist "%%L:\\" set "ESP_LTR=%%L"
+    )
+)
+if not defined ESP_LTR goto :update_fail
 (
   echo select disk %UFS_DISK%
   echo select partition {esp_part}
   echo set id=c12a7328-f81f-11d2-ba4b-00a0c93ec93b override
   echo rescan
+) > X:\\dp_esp_id.txt
+diskpart /s X:\\dp_esp_id.txt >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :update_fail
+ping -n 16 127.0.0.1 >nul
+X:\\Windows\\System32\\WinShengGptFix.exe --verify-part %UFS_DISK%:{esp_part}:{mode}-esp >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :update_fail
+(
   echo select disk %UFS_DISK%
   echo select partition {esp_part}
-{esp_format_cmd}  echo assign letter=S
-) > X:\\dp_esp.txt
+{esp_format_cmd}) > X:\\dp_esp.txt
 diskpart /s X:\\dp_esp.txt >> "%LOG%" 2>&1
-ping -n 2 127.0.0.1 >nul
-if not exist "S:\\" (
-    echo [WARN] FAT32 format of ESP Part {esp_part} failed ^(legacy 256 MiB winesp?^); retrying with FAT16 fallback... >> "%LOG%"
+set "DP_ESP_RC=!ERRORLEVEL!"
+if not "!DP_ESP_RC!"=="0" (
+    echo [WARN] Primary ESP format returned rc=!DP_ESP_RC!; re-verifying ESP identity before FAT16 fallback... >> "%LOG%"
+    ping -n 16 127.0.0.1 >nul
+    X:\\Windows\\System32\\WinShengGptFix.exe --verify-part %UFS_DISK%:{esp_part}:{mode}-esp >> "%LOG%" 2>&1
+    if not "!ERRORLEVEL!"=="0" goto :update_fail
     (
       echo select disk %UFS_DISK%
       echo select partition {esp_part}
       echo format fs=fat quick label=WINESP
-      echo assign letter=S
     ) > X:\\dp_esp_fat16.txt
     diskpart /s X:\\dp_esp_fat16.txt >> "%LOG%" 2>&1
+    if not "!ERRORLEVEL!"=="0" goto :update_fail
+)
+ping -n 16 127.0.0.1 >nul
+X:\\Windows\\System32\\WinShengGptFix.exe --verify-part %UFS_DISK%:{esp_part}:{mode}-esp >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :update_fail
+{_pe_find_volume(esp_part, "ESP_MOUNT")}
+if defined ESP_MOUNT (
+    set "ESP_LTR=!ESP_MOUNT:~0,1!"
+) else (
+    (
+      echo select disk %UFS_DISK%
+      echo select partition {esp_part}
+      echo assign letter=!ESP_LTR!
+    ) > X:\\dp_esp_assign.txt
+    diskpart /s X:\\dp_esp_assign.txt >> "%LOG%" 2>&1
+    if not "!ERRORLEVEL!"=="0" goto :update_fail
     ping -n 2 127.0.0.1 >nul
 )
-if exist "S:\\" (
-    if exist "%WIN_DRV%\\WinSheng\\esp_backup\\EFI\\Microsoft\\Boot\\BCD" (
-        xcopy /E /I /H /Y "%WIN_DRV%\\WinSheng\\esp_backup\\EFI" "S:\\EFI" >> "%LOG%" 2>&1
-        echo [OK] Restored S:\\EFI from esp_backup >> "%LOG%"
+X:\\Windows\\System32\\WinShengGptFix.exe --verify-vol !ESP_LTR!:%UFS_DISK%:{esp_part} >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :update_fail
+set "ESP=!ESP_LTR!:"
+if not exist "!ESP!\\" goto :update_fail
+
+if exist "%WIN_DRV%\\WinSheng\\esp_backup\\EFI\\Microsoft\\Boot\\BCD" if exist "%WIN_DRV%\\WinSheng\\esp_backup\\EFI\\Boot\\bootaa64.efi" if exist "%WIN_DRV%\\WinSheng\\esp_backup\\EFI\\Microsoft\\Boot\\bootmgfw.efi" (
+    robocopy "%WIN_DRV%\\WinSheng\\esp_backup\\EFI" "!ESP!\\EFI" /e /r:1 /w:1 >> "%LOG%" 2>&1
+    set "RC=!ERRORLEVEL!"
+    if !RC! GEQ 8 (
+        echo [WARN] robocopy from esp_backup failed ^(rc=!RC!^); rebuilding clean ESP via bcdboot... >> "%LOG%"
+        rmdir /S /Q "!ESP!\\EFI" >> "%LOG%" 2>&1
+    ) else if !RC! LSS 0 (
+        echo [WARN] robocopy from esp_backup failed ^(rc=!RC!^); rebuilding clean ESP via bcdboot... >> "%LOG%"
+        rmdir /S /Q "!ESP!\\EFI" >> "%LOG%" 2>&1
+    ) else (
+        echo [OK] Restored !ESP!\\EFI from esp_backup >> "%LOG%"
     )
-    if not exist "S:\\EFI\\Microsoft\\Boot\\BCD" (
-        bcdboot "%WIN_DRV%\\Windows" /s S: /f UEFI >> "%LOG%" 2>&1
-        echo [OK] Rebuilt S:\\EFI via bcdboot >> "%LOG%"
-    )
-    bcdedit /store S:\\EFI\\Microsoft\\Boot\\BCD /set {{default}} testsigning on >> "%LOG%" 2>&1
-    bcdedit /store S:\\EFI\\Microsoft\\Boot\\BCD /set {{default}} nointegritychecks on >> "%LOG%" 2>&1
-    bcdedit /store S:\\EFI\\Microsoft\\Boot\\BCD /set {{default}} recoveryenabled no >> "%LOG%" 2>&1
-    bcdedit /store S:\\EFI\\Microsoft\\Boot\\BCD /set {{default}} bootstatuspolicy ignoreallfailures >> "%LOG%" 2>&1
-    bcdedit /store S:\\EFI\\Microsoft\\Boot\\BCD /set {{bootmgr}} timeout 3 >> "%LOG%" 2>&1
 )
+if not exist "!ESP!\\EFI\\Microsoft\\Boot\\BCD" goto :rebuild_bcd
+if not exist "!ESP!\\EFI\\Boot\\bootaa64.efi" goto :rebuild_bcd
+if not exist "!ESP!\\EFI\\Microsoft\\Boot\\bootmgfw.efi" goto :rebuild_bcd
+goto :configure_bcd
+:rebuild_bcd
+bcdboot "%WIN_DRV%\\Windows" /s !ESP! /f UEFI >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" (
+    echo [ERROR] bcdboot failed rebuilding !ESP!\\EFI! >> "%LOG%"
+    goto :update_fail
+)
+echo [OK] Rebuilt !ESP!\\EFI via bcdboot >> "%LOG%"
+:configure_bcd
+if not exist "!ESP!\\EFI\\Microsoft\\Boot\\BCD" goto :update_fail
+if not exist "!ESP!\\EFI\\Boot\\bootaa64.efi" goto :update_fail
+if not exist "!ESP!\\EFI\\Microsoft\\Boot\\bootmgfw.efi" goto :update_fail
+bcdedit /store !ESP!\\EFI\\Microsoft\\Boot\\BCD /set {{default}} testsigning on >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :update_fail
+bcdedit /store !ESP!\\EFI\\Microsoft\\Boot\\BCD /set {{default}} nointegritychecks on >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :update_fail
+bcdedit /store !ESP!\\EFI\\Microsoft\\Boot\\BCD /set {{default}} recoveryenabled no >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :update_fail
+bcdedit /store !ESP!\\EFI\\Microsoft\\Boot\\BCD /set {{default}} bootstatuspolicy ignoreallfailures >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :update_fail
+bcdedit /store !ESP!\\EFI\\Microsoft\\Boot\\BCD /set {{bootmgr}} timeout 3 >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :update_fail
 
 echo [5/7] Updating UEFI / Single-Slot Multi-OS boot slot in-place (auto-detecting boot_a/boot_b, preserving HyperOS)...
+set "UEFI_OUTCOME=skipped"
 {uefi_step_cmd}
 
 echo [6/7] Disabling WinPE auto-boot, running GPT guard, and saving logs...
 del /F /Q "%SRC%\\WinShengPeDrivers.id" >> "%LOG%" 2>&1
-if exist "%SRC%\\efi\\boot\\bootaa64.efi" move /Y "%SRC%\\efi\\boot\\bootaa64.efi" "%SRC%\\efi\\boot\\WinShengPe.efi" >> "%LOG%" 2>&1
-if exist "%SRC%\\EFI\\Boot\\bootaa64.efi" move /Y "%SRC%\\EFI\\Boot\\bootaa64.efi" "%SRC%\\EFI\\Boot\\WinShengPe.efi" >> "%LOG%" 2>&1
-if exist X:\\Windows\\System32\\WinShengGptFix.exe X:\\Windows\\System32\\WinShengGptFix.exe >> "%LOG%" 2>&1
+if exist "%SRC%\\efi\\boot\\bootaa64.efi" (
+    move /Y "%SRC%\\efi\\boot\\bootaa64.efi" "%SRC%\\efi\\boot\\WinShengPe.efi" >> "%LOG%" 2>&1
+    if not "!ERRORLEVEL!"=="0" goto :update_fail
+)
+if exist "%SRC%\\EFI\\Boot\\bootaa64.efi" (
+    move /Y "%SRC%\\EFI\\Boot\\bootaa64.efi" "%SRC%\\EFI\\Boot\\WinShengPe.efi" >> "%LOG%" 2>&1
+    if not "!ERRORLEVEL!"=="0" goto :update_fail
+)
+X:\\Windows\\System32\\WinShengGptFix.exe --fix-disk %UFS_DISK% >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :update_fail
 if not exist "%WIN_DRV%\\WinSheng\\logs" mkdir "%WIN_DRV%\\WinSheng\\logs" 2>nul
 copy /Y "%LOG%" "%WIN_DRV%\\WinSheng\\logs\\pe_update_drivers.log" >nul 2>&1
-echo [7/7] All drivers + UEFI updated cleanly! Rebooting into Windows 11 in 4s...
-echo === WinSheng Update All Drivers + UEFI COMPLETE === >> "%LOG%"
+if not "!ERRORLEVEL!"=="0" goto :update_fail
+echo [7/7] All drivers updated cleanly ^(UEFI: !UEFI_OUTCOME!^)! Rebooting into Windows 11 in 4s...
+echo === WinSheng Update All Drivers COMPLETE (UEFI=!UEFI_OUTCOME!) === >> "%LOG%"
 ping -n 5 127.0.0.1 >nul
 wpeutil reboot
 exit 0
 
+:upd_soft_fail
+reg unload HKLM\\OFF_SOFT >> "%LOG%" 2>&1
+goto :update_fail
+
+:upd_sys_fail
+reg unload HKLM\\OFF_SYS >> "%LOG%" 2>&1
+goto :update_fail
+
+:preflight_abort
+echo [ERROR] Partition layout / identity preflight FAILED on Disk %UFS_DISK%. Stopping.
+ping -n 11 127.0.0.1 >nul
+wpeutil reboot
+goto :eof
+
 :no_src
-echo [ERROR] Could not locate driver update staging media!
-echo list volume | diskpart
-if exist X:\\Windows\\System32\\WinShengGptFix.exe X:\\Windows\\System32\\WinShengGptFix.exe
+echo [ERROR] Could not locate verified staging partition Disk %UFS_DISK% Part {stage_part}. Stopping.
 ping -n 11 127.0.0.1 >nul
 wpeutil reboot
 goto :eof
 
 :no_win
-echo [ERROR] Could not locate an existing Windows installation! Nothing was formatted.
-echo list volume | diskpart >> "%LOG%" 2>&1
-if exist X:\\Windows\\System32\\WinShengGptFix.exe X:\\Windows\\System32\\WinShengGptFix.exe >> "%LOG%" 2>&1
+echo [ERROR] Could not locate verified Windows installation on Disk %UFS_DISK% Part {win_part}. Stopping.
 ping -n 11 127.0.0.1 >nul
 wpeutil reboot
 goto :eof
+
+:update_fail
+echo [ERROR] WinSheng offline driver/boot/UEFI update FAILED! See %LOG% for details.
+if defined LOG if exist "%LOG%" type "%LOG%"
+if defined WIN_DRV (
+    if not exist "%WIN_DRV%\\WinSheng\\logs" mkdir "%WIN_DRV%\\WinSheng\\logs" 2>nul
+    if defined LOG if exist "%LOG%" copy /Y "%LOG%" "%WIN_DRV%\\WinSheng\\logs\\pe_update_drivers.log" >nul 2>&1
+)
+X:\\Windows\\System32\\WinShengGptFix.exe --fix-disk %UFS_DISK% >> "%LOG%" 2>&1
+ping -n 15 127.0.0.1 >nul
+wpeutil reboot
+goto :eof{single_layout_helper_cmd}
 """
     return script.replace("\r\n", "\n").replace("\n", "\r\n")
 
@@ -685,6 +1162,7 @@ def inject_winpe_scripts(
     winpeshl_path: Path,
     gptfix_exe: Path | None = None,
     uefiflash_exe: Path | None = None,
+    require_uefi_flash: bool = False,
 ) -> None:
     wimlib = shutil.which("wimlib-imagex")
     if not wimlib:
@@ -693,16 +1171,27 @@ def inject_winpe_scripts(
     info = subprocess.check_output([wimlib, "info", str(boot_wim)], text=True)
     indices = [2] if "Image Count:            2" in info or "Index:                  2" in info else [1]
     for idx in indices:
+        def _wim_quote(p: Path) -> str:
+            return '"' + str(p).replace('"', '\\"') + '"'
         cmds = (
-            f"add {pe_cmd_path} /WinShengPeInstall.cmd\n"
-            f"add {winpeshl_path} /Windows/System32/winpeshl.ini\n"
+            f"add {_wim_quote(pe_cmd_path)} /WinShengPeInstall.cmd\n"
+            f"add {_wim_quote(winpeshl_path)} /Windows/System32/winpeshl.ini\n"
         )
         injected = ["WinShengPeInstall.cmd", "winpeshl.ini"]
-        if gptfix_exe and gptfix_exe.is_file():
-            cmds += f"add {gptfix_exe} /Windows/System32/WinShengGptFix.exe\n"
-            injected.append("WinShengGptFix.exe")
-        if uefiflash_exe and uefiflash_exe.is_file():
-            cmds += f"add {uefiflash_exe} /Windows/System32/WinShengUefiFlash.exe\n"
+        if gptfix_exe is None:
+            raise FileNotFoundError("Mandatory WinShengGptFix.exe not provided for WinPE boot.wim injection!")
+        _verify_gptfix_binary(gptfix_exe)
+        cmds += f"add {_wim_quote(gptfix_exe)} /Windows/System32/WinShengGptFix.exe\n"
+        injected.append("WinShengGptFix.exe")
+        if require_uefi_flash:
+            if uefiflash_exe is None or not uefiflash_exe.is_file():
+                raise FileNotFoundError(
+                    f"Mandatory WinShengUefiFlash.exe missing for WinPE boot.wim injection: {uefiflash_exe}"
+                )
+            cmds += f"add {_wim_quote(uefiflash_exe)} /Windows/System32/WinShengUefiFlash.exe\n"
+            injected.append("WinShengUefiFlash.exe")
+        elif uefiflash_exe and uefiflash_exe.is_file():
+            cmds += f"add {_wim_quote(uefiflash_exe)} /Windows/System32/WinShengUefiFlash.exe\n"
             injected.append("WinShengUefiFlash.exe")
         subprocess.run([wimlib, "update", str(boot_wim), str(idx)], input=cmds, text=True, check=True)
         print(f"[OK] Injected {' + '.join(injected)} into boot.wim index {idx}")
@@ -1030,6 +1519,23 @@ def build_fat32_stage_image(payload_dir: Path, stage_img: Path, size_mb: int = 0
     print(f"[OK] Built 4K-sector FAT32 staging image: {stage_img} ({stage_img.stat().st_size // (1024 * 1024)} MiB, {clusters} clusters)")
 
 
+def _verify_gptfix_binary(gptfix_path: Path) -> None:
+    if not gptfix_path.is_file():
+        raise FileNotFoundError(
+            f"Required WinPE disk verifier missing from release source: {gptfix_path}"
+        )
+    raw = gptfix_path.read_bytes()
+    missing_toks = [
+        tok.decode("ascii")
+        for tok in (b"--verify-part", b"--verify-vol", b"--verify-single-boot", b"SINGLE_BOOT_OK=", b"VERIFY_VOL_OK=", b"--find-vol", b"--fix-disk")
+        if tok not in raw
+    ]
+    if missing_toks:
+        raise RuntimeError(
+            f"Outdated/incompatible WinShengGptFix.exe at {gptfix_path} (missing required verification support: {', '.join(missing_toks)})"
+        )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Generate WinSheng unattended Windows 11 26H2 ARM64 installer payload")
     ap.add_argument("--action", choices=["install", "update-drivers"], default="install", help="install (clean install) or update-drivers (preserve existing Windows & data)")
@@ -1049,9 +1555,15 @@ def main() -> int:
     ap.add_argument("--uefi-fd", type=Path, default=None, help="Optional SILICIUM_UEFI*.fd for single-slot multi-OS patching inside WinPE")
     ap.add_argument("--out", type=Path, required=True, help="Output payload directory")
     ap.add_argument("--skip-iso", action="store_true", help="Only generate scripts/unattend/driver bundle (dry-run or pre-extracted ISO)")
+    ap.add_argument("--allow-partial-dist", action="store_true", help="Allow missing dist/ subtrees (unit-test/dev dry-run only)")
     ap.add_argument("--build-stage-img", type=Path, default=None, help="Optional path to build FAT32 winstage.img for fastboot flash")
     ap.add_argument("--stage-mb", type=int, default=6144, help="Size of winstage.img in MiB (default 6144)")
     args = ap.parse_args()
+
+    if args.allow_partial_dist and (args.build_stage_img or not args.skip_iso):
+        ap.error(
+            "--allow-partial-dist is for unit-test/dev dry-run only and requires --skip-iso without --build-stage-img"
+        )
 
     esp_part = args.esp_part or (30 if args.mode == "dual" else 27)
     stage_part = args.stage_part or (31 if args.mode == "dual" else 28)
@@ -1067,10 +1579,20 @@ def main() -> int:
         unattend_path.write_text(generate_unattend_xml(args.username, args.password), encoding="utf-8")
         print(f"[OK] Generated {unattend_path} (user='{args.username}', password={'<empty>' if not args.password else '***'})")
 
-    # 2. Discover canonical test-signing cert for offline ROOT + TrustedPublisher trust injection
+    # 2. Discover canonical test-signing cert for offline ROOT + TrustedPublisher trust injection (case-insensitive)
     cert_sha1, cert_blob_hex = "", ""
-    cert_candidates = sorted((repo_root / "dist").rglob("winsheng_test.cer"))
+    dist_root = repo_root / "dist"
+    cert_candidates = (
+        [p for p in sorted(dist_root.rglob("*")) if p.is_file() and p.name.lower() == "winsheng_test.cer"]
+        if dist_root.is_dir() else []
+    )
     if cert_candidates:
+        cert_hashes = {hashlib.sha256(p.read_bytes()).hexdigest() for p in cert_candidates}
+        if len(cert_hashes) > 1:
+            raise RuntimeError(
+                f"Inconsistent winsheng_test.cer files under {repo_root / 'dist'}: "
+                f"{len(cert_hashes)} distinct certificates found!"
+            )
         cert_sha1, cert_blob_hex = _build_windows_cert_reg_blob(cert_candidates[0])
         print(f"[OK] Offline cert trust prepared: {cert_candidates[0].name} (SHA1={cert_sha1})")
 
@@ -1094,16 +1616,21 @@ def main() -> int:
     elif args.skip_iso:
         pe_cmd_path.write_bytes(
             generate_pe_install_cmd(
-                args.mode, esp_part, stage_part, win_part, effective_index, cert_sha1, cert_blob_hex
+                args.mode, esp_part, stage_part, win_part, effective_index, cert_sha1, cert_blob_hex, flash_uefi=flash_uefi
             ).encode("ascii")
         )
-        print(f"[OK] Generated {pe_cmd_path} (action=install, mode={args.mode}, ESP=part{esp_part}, STAGE=part{stage_part}, WIN=part{win_part}, Index={effective_index})")
+        print(f"[OK] Generated {pe_cmd_path} (action=install, mode={args.mode}, flash_uefi={flash_uefi}, ESP=part{esp_part}, STAGE=part{stage_part}, WIN=part{win_part}, Index={effective_index})")
     winpeshl_path = out_dir / "winpeshl.ini"
     winpeshl_path.write_bytes(b"[LaunchApps]\r\n%SYSTEMDRIVE%\\Windows\\System32\\cmd.exe, \"/c X:\\WinShengPeInstall.cmd\"\r\n")
 
     # 3. Copy WinSheng drivers, firmware, 64-bit & 32-bit x86 WOW64 UMDs, tools, WinShengInit.ps1, and FixWcn7850PciePm.ps1
     ws_dir = out_dir / "WinSheng"
     ws_dir.mkdir(parents=True, exist_ok=True)
+    # Remove any stale UEFI artifacts from a reused output directory before staging current mode's files.
+    for stale_uefi in ("UEFI-update.img", "UEFI-update.fd", "BootShim.Dualboot.bin"):
+        stale_p = ws_dir / stale_uefi
+        if stale_p.exists():
+            stale_p.unlink()
     init_ps1 = repo_root / "scripts" / "WinShengInit.ps1"
     if not init_ps1.is_file():
         raise FileNotFoundError(f"Required script missing: {init_ps1}")
@@ -1115,11 +1642,31 @@ def main() -> int:
     gpt_guard_ps1 = repo_root / "scripts" / "Configure-GptGuard.ps1"
     if gpt_guard_ps1.is_file():
         shutil.copy2(gpt_guard_ps1, ws_dir / "Configure-GptGuard.ps1")
+    required_subs = ("drivers", "firmware", "umd", "umd_x86", "tools")
     for sub in ("drivers", "firmware", "umd", "umd_x86", "tools", "compat"):
         src_sub = repo_root / "dist" / sub
         if src_sub.is_dir():
             shutil.copytree(src_sub, ws_dir / sub, dirs_exist_ok=True, ignore=_ignore_macos_junk)
             print(f"[OK] Bundled {sub}/ from {src_sub}")
+        elif sub in required_subs and not args.allow_partial_dist:
+            raise FileNotFoundError(
+                f"Required release payload directory missing: {src_sub}. "
+                "Please extract the full SharkyWoA-sheng release ZIP before running."
+            )
+    src_gptfix = repo_root / "dist" / "tools" / "WinShengGptFix.exe"
+    if not args.allow_partial_dist:
+        _verify_gptfix_binary(src_gptfix)
+    src_gptguard = repo_root / "dist" / "drivers" / "WinShengGptGuard" / "WinShengGptGuard.sys"
+    if not args.allow_partial_dist and not src_gptguard.is_file():
+        raise FileNotFoundError(
+            f"Required GPT guard driver missing from release source: {src_gptguard}"
+        )
+    src_uefiflash = repo_root / "dist" / "tools" / "WinShengUefiFlash.exe"
+    if flash_uefi in ("auto", "dualboot") and (not args.allow_partial_dist or flash_uefi == "dualboot"):
+        if not src_uefiflash.is_file():
+            raise FileNotFoundError(
+                f"Required UEFI flasher missing from release source for flash_uefi={flash_uefi}: {src_uefiflash}"
+            )
     # Always ensure unified ShengSurfaceMode tray companion source is bundled into WinSheng\tools\surface-mode\
     sm_dst = ws_dir / "tools" / "surface-mode"
     if not (sm_dst / "ShengSurfaceMode.cs").is_file() and not (sm_dst / "ShengSurfaceMode.exe").is_file():
@@ -1196,20 +1743,27 @@ def main() -> int:
         if args.action == "install":
             pe_cmd_path.write_bytes(
                 generate_pe_install_cmd(
-                    args.mode, esp_part, stage_part, win_part, effective_index, cert_sha1, cert_blob_hex
+                    args.mode, esp_part, stage_part, win_part, effective_index, cert_sha1, cert_blob_hex, flash_uefi=flash_uefi
                 ).encode("ascii")
             )
             print(f"[OK] Generated {pe_cmd_path} (action=install, mode={args.mode}, ESP=part{esp_part}, STAGE=part{stage_part}, WIN=part{win_part}, Index={effective_index})")
             if detected_locale:
                 _sync_unattend_locale(unattend_path, detected_locale)
         gptfix_exe = repo_root / "dist" / "tools" / "WinShengGptFix.exe"
+        _verify_gptfix_binary(gptfix_exe)
         uefiflash_exe = repo_root / "dist" / "tools" / "WinShengUefiFlash.exe"
+        require_uefi_flash = flash_uefi in ("auto", "dualboot", "yes")
+        if require_uefi_flash and not uefiflash_exe.is_file():
+            raise FileNotFoundError(
+                f"Mandatory WinShengUefiFlash.exe missing for WinPE boot.wim injection (flash_uefi={flash_uefi}): {uefiflash_exe}"
+            )
         inject_winpe_scripts(
             out_dir / "sources" / "boot.wim",
             pe_cmd_path,
             winpeshl_path,
             gptfix_exe,
-            uefiflash_exe if uefiflash_exe.is_file() else None,
+            uefiflash_exe if (require_uefi_flash or uefiflash_exe.is_file()) else None,
+            require_uefi_flash=require_uefi_flash,
         )
 
     if args.build_stage_img:

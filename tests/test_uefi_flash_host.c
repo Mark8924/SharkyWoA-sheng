@@ -37,13 +37,15 @@ static void make_synthetic_lun4_gpt(uint8_t *buf6, uint64_t hdr_pelba) {
     memset(buf6, 0, 6 * WINSHENG_SECTOR_SIZE);
     uint8_t *entries = buf6 + 2 * WINSHENG_SECTOR_SIZE;
 
-    /* Entry 0: boot_a */
+    /* Entry 0: boot_a (allocated non-zero TypeGUID) */
+    entries[0 * 128 + 0] = 0xA2;
     wr64_le(entries + 0 * 128 + 32, 81542ULL);
     wr64_le(entries + 0 * 128 + 40, 130693ULL);
     wr64_le(entries + 0 * 128 + 48, 0x007F000000000000ULL);
     write_utf16(entries + 0 * 128 + 56, "boot_a");
 
-    /* Entry 1: boot_b */
+    /* Entry 1: boot_b (allocated non-zero TypeGUID) */
+    entries[1 * 128 + 0] = 0xA2;
     wr64_le(entries + 1 * 128 + 32, 292115ULL);
     wr64_le(entries + 1 * 128 + 40, 341266ULL);
     wr64_le(entries + 1 * 128 + 48, 0x003A000000000000ULL);
@@ -54,10 +56,14 @@ static void make_synthetic_lun4_gpt(uint8_t *buf6, uint64_t hdr_pelba) {
     uint8_t *hdr = buf6 + WINSHENG_SECTOR_SIZE;
     memcpy(hdr, "EFI PART", 8);
     wr32_le(hdr + 12, 92);
+    wr64_le(hdr + 40, 6ULL);
+    wr64_le(hdr + 48, 1048575ULL);
     wr64_le(hdr + 72, hdr_pelba);
     wr32_le(hdr + 80, npe);
     wr32_le(hdr + 84, 128);
     wr32_le(hdr + 88, pecrc);
+    wr32_le(hdr + 16, 0);
+    wr32_le(hdr + 16, ws_crc32_ieee(hdr, 92));
 }
 
 static void test_header_classification(void) {
@@ -138,6 +144,79 @@ static void test_gpt_parsing_and_pelba_drift(void) {
     assert(winsheng_find_boot_slots_in_gpt(gpt, sizeof(gpt), &slots) == 1);
     assert(slots.gpt_pelba_used == 2);
     assert(slots.slot_a.first_lba == 81542ULL && slots.slot_b.first_lba == 292115ULL);
+
+    /* Corrupted header CRC32 must be rejected */
+    gpt[WINSHENG_SECTOR_SIZE + 16] ^= 0xFF;
+    assert(winsheng_find_boot_slots_in_gpt(gpt, sizeof(gpt), &slots) == 0);
+
+    /* Unallocated (zero TypeGUID) entry must be rejected */
+    make_synthetic_lun4_gpt(gpt, 2);
+    memset(gpt + 2 * WINSHENG_SECTOR_SIZE, 0, 16);
+    uint32_t pecrc2 = ws_crc32_ieee(gpt + 2 * WINSHENG_SECTOR_SIZE, 96 * 128);
+    wr32_le(gpt + WINSHENG_SECTOR_SIZE + 88, pecrc2);
+    wr32_le(gpt + WINSHENG_SECTOR_SIZE + 16, 0);
+    wr32_le(gpt + WINSHENG_SECTOR_SIZE + 16, ws_crc32_ieee(gpt + WINSHENG_SECTOR_SIZE, 92));
+    assert(winsheng_find_boot_slots_in_gpt(gpt, sizeof(gpt), &slots) == 0);
+
+    /* P0-R3-02: first_usable == 0 and boot_a starting at LBA 0 must be rejected */
+    make_synthetic_lun4_gpt(gpt, 2);
+    wr64_le(gpt + 2 * WINSHENG_SECTOR_SIZE + 0 * 128 + 32, 0ULL);
+    wr64_le(gpt + WINSHENG_SECTOR_SIZE + 40, 0ULL);
+    pecrc2 = ws_crc32_ieee(gpt + 2 * WINSHENG_SECTOR_SIZE, 96 * 128);
+    wr32_le(gpt + WINSHENG_SECTOR_SIZE + 88, pecrc2);
+    wr32_le(gpt + WINSHENG_SECTOR_SIZE + 16, 0);
+    wr32_le(gpt + WINSHENG_SECTOR_SIZE + 16, ws_crc32_ieee(gpt + WINSHENG_SECTOR_SIZE, 92));
+    assert(winsheng_find_boot_slots_in_gpt(gpt, sizeof(gpt), &slots) == 0);
+
+    /* P0-R3-02: Duplicate allocated boot_a must be rejected */
+    make_synthetic_lun4_gpt(gpt, 2);
+    uint8_t *dup_ent = gpt + 2 * WINSHENG_SECTOR_SIZE + 2 * 128;
+    dup_ent[0] = 0xA2;
+    wr64_le(dup_ent + 32, 400000ULL);
+    wr64_le(dup_ent + 40, 449151ULL);
+    wr64_le(dup_ent + 48, 0x007F000000000000ULL);
+    write_utf16(dup_ent + 56, "boot_a");
+    pecrc2 = ws_crc32_ieee(gpt + 2 * WINSHENG_SECTOR_SIZE, 96 * 128);
+    wr32_le(gpt + WINSHENG_SECTOR_SIZE + 88, pecrc2);
+    wr32_le(gpt + WINSHENG_SECTOR_SIZE + 16, 0);
+    wr32_le(gpt + WINSHENG_SECTOR_SIZE + 16, ws_crc32_ieee(gpt + WINSHENG_SECTOR_SIZE, 92));
+    assert(winsheng_find_boot_slots_in_gpt(gpt, sizeof(gpt), &slots) == 0);
+
+    /* P0-R3-02: Overlapping boot_a and boot_b must be rejected */
+    make_synthetic_lun4_gpt(gpt, 2);
+    wr64_le(gpt + 2 * WINSHENG_SECTOR_SIZE + 1 * 128 + 32, 130693ULL);
+    wr64_le(gpt + 2 * WINSHENG_SECTOR_SIZE + 1 * 128 + 40, 179844ULL);
+    pecrc2 = ws_crc32_ieee(gpt + 2 * WINSHENG_SECTOR_SIZE, 96 * 128);
+    wr32_le(gpt + WINSHENG_SECTOR_SIZE + 88, pecrc2);
+    wr32_le(gpt + WINSHENG_SECTOR_SIZE + 16, 0);
+    wr32_le(gpt + WINSHENG_SECTOR_SIZE + 16, ws_crc32_ieee(gpt + WINSHENG_SECTOR_SIZE, 92));
+    assert(winsheng_find_boot_slots_in_gpt(gpt, sizeof(gpt), &slots) == 0);
+
+    /* P0-R4-01: Third allocated partition overlapping boot_a must be rejected */
+    make_synthetic_lun4_gpt(gpt, 2);
+    uint8_t *third_ent = gpt + 2 * WINSHENG_SECTOR_SIZE + 2 * 128;
+    third_ent[0] = 0xB3;
+    wr64_le(third_ent + 32, 100000ULL);
+    wr64_le(third_ent + 40, 150000ULL);
+    write_utf16(third_ent + 56, "vendor_boot_a");
+    pecrc2 = ws_crc32_ieee(gpt + 2 * WINSHENG_SECTOR_SIZE, 96 * 128);
+    wr32_le(gpt + WINSHENG_SECTOR_SIZE + 88, pecrc2);
+    wr32_le(gpt + WINSHENG_SECTOR_SIZE + 16, 0);
+    wr32_le(gpt + WINSHENG_SECTOR_SIZE + 16, ws_crc32_ieee(gpt + WINSHENG_SECTOR_SIZE, 92));
+    assert(winsheng_find_boot_slots_in_gpt(gpt, sizeof(gpt), &slots) == 0);
+
+    /* P0-R4-01: Duplicate allocated boot_b below first_usable must be rejected */
+    make_synthetic_lun4_gpt(gpt, 2);
+    uint8_t *bad_dup_b = gpt + 2 * WINSHENG_SECTOR_SIZE + 2 * 128;
+    bad_dup_b[0] = 0xA2;
+    wr64_le(bad_dup_b + 32, 3ULL);
+    wr64_le(bad_dup_b + 40, 5ULL);
+    write_utf16(bad_dup_b + 56, "boot_b");
+    pecrc2 = ws_crc32_ieee(gpt + 2 * WINSHENG_SECTOR_SIZE, 96 * 128);
+    wr32_le(gpt + WINSHENG_SECTOR_SIZE + 88, pecrc2);
+    wr32_le(gpt + WINSHENG_SECTOR_SIZE + 16, 0);
+    wr32_le(gpt + WINSHENG_SECTOR_SIZE + 16, ws_crc32_ieee(gpt + WINSHENG_SECTOR_SIZE, 92));
+    assert(winsheng_find_boot_slots_in_gpt(gpt, sizeof(gpt), &slots) == 0);
     printf("[PASS] test_gpt_parsing_and_pelba_drift\n");
 }
 
@@ -204,8 +283,10 @@ static void test_dualboot_patching_and_planning(void) {
     assert(work && fd1 && fd2);
     memset(fd1, 0xA5, fd_sz);
     memcpy(fd1, "FD_V1_MARKER", 12);
+    memcpy(fd1 + 0x28, "_FVH", 4);
     memset(fd2, 0x5A, fd_sz);
     memcpy(fd2, "FD_V2_MARKER", 12);
+    memcpy(fd2 + 0x28, "_FVH", 4);
 
     make_boot_hdr(work, raw_k, 0, 1584, 4);
     memcpy(work + 44, "console=ttyMSM0", 16); /* Verify v4 cmdline (+44) is preserved */
@@ -223,6 +304,19 @@ static void test_dualboot_patching_and_planning(void) {
     memcpy(k + raw_k - 16, "HYPEROS_TAIL_OK!", 16);
 
     assert(winsheng_classify_boot_slot(work, k, NULL, NULL) == WINSHENG_BOOT_HYPEROS);
+
+    /* 2a0. P2-R4-02: Filler FD missing _FVH signature at 0x28 must be rejected */
+    uint8_t *bad_fd = (uint8_t *)calloc(1, fd_sz);
+    assert(bad_fd != NULL);
+    {
+        uint64_t tmp_tot = 0; uint32_t tmp_ksz = 0; int tmp_upd = 0;
+        int brc = winsheng_patch_dualboot_inplace(
+            work, cap, WINSHENG_SECTOR_SIZE + aln_k, 192ULL * 1024 * 1024,
+            shim, sizeof(shim), bad_fd, fd_sz,
+            &tmp_tot, &tmp_ksz, &tmp_upd);
+        assert(brc == WINSHENG_PATCH_ERR_BAD_FD);
+    }
+    free(bad_fd);
 
     /* 2a. Fresh patch: stock HyperOS -> Dualboot v1 */
     uint64_t out_tot1 = 0;
@@ -507,8 +601,8 @@ static void test_ws_gunzip_and_hyperos4_patch(void) {
     memcpy(ramdisk, "HYPEROS4_RAMDISK_HEAD", 21);
     memcpy(ramdisk + rsz - 21, "HYPEROS4_RAMDISK_TAIL", 21);
 
-    memset(fd1, 0xA5, fd_sz); memcpy(fd1, "FD_H4_V1", 8);
-    memset(fd2, 0x5A, fd_sz); memcpy(fd2, "FD_H4_V2", 8);
+    memset(fd1, 0xA5, fd_sz); memcpy(fd1, "FD_H4_V1", 8); memcpy(fd1 + 0x28, "_FVH", 4);
+    memset(fd2, 0x5A, fd_sz); memcpy(fd2, "FD_H4_V2", 8); memcpy(fd2 + 0x28, "_FVH", 4);
 
     size_t gz_len = make_gzip_stored(raw_kernel, raw_k, gz_kernel);
     uint64_t aln_gz_k = ws_align_up_u64((uint64_t)gz_len, WINSHENG_SECTOR_SIZE);

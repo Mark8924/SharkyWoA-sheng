@@ -6,6 +6,7 @@ param(
     [string]$PackageRoot = '',
     [switch]$UpdateUefi,
     [switch]$SkipUefi,
+    [switch]$SingleBoot,
     [ValidateSet('', '8', '12', '16')]
     [string]$Ram = '',
     [switch]$NoReboot,
@@ -61,42 +62,98 @@ if (-not (Test-Path -LiteralPath $srcDrivers)) {
     exit 1
 }
 
-# Verify tablet hardware BEFORE creating C:\WinSheng\logs (otherwise Test-Path 'C:\WinSheng' would always be true!)
-$hasShengGpu = $false
+# Verify tablet hardware strictly via PRESENT ACPI/SMBIOS identity (no historical devices, no loose fallback)
+$hasPresentGpu = $false
+$hasPresentShngAcpi = $false
+$hasExactSmbios = $false
 try {
-    $gpuDev = Get-PnpDevice -InstanceId 'ACPI\QCOM0740\0' -ErrorAction SilentlyContinue
-    if ($gpuDev) { $hasShengGpu = $true }
+    $gpuDev = Get-PnpDevice -PresentOnly -InstanceId 'ACPI\QCOM0740\0' -ErrorAction SilentlyContinue
+    if ($gpuDev) { $hasPresentGpu = $true }
 } catch {}
-$hadWinShengDir = Test-Path -LiteralPath 'C:\WinSheng'
-if (-not $hasShengGpu -and -not $hadWinShengDir) {
-    Write-Warning "ACPI\QCOM0740\0 and C:\WinSheng were not detected. Ensure you are running this on a Xiaomi Pad 6S Pro (sheng)."
-    if ($NonInteractive) {
-        Write-Host "[ERROR] Refusing to run unattended on an unrecognized ARM64 device." -ForegroundColor Red
-        exit 1
+try {
+    $shngDev = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like 'ACPI\SHNG*' } | Select-Object -First 1
+    if ($shngDev) { $hasPresentShngAcpi = $true }
+} catch {}
+try {
+    $csModel = ([string](Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).Model).Trim()
+    $bbProd  = ([string](Get-CimInstance Win32_BaseBoard -ErrorAction SilentlyContinue).Product).Trim()
+    if (($csModel -match '^(sheng|Xiaomi Pad 6S Pro( 12\.4)?|Pad 6S Pro( 12\.4)?|24018RPACC)$') -or
+        ($bbProd  -match '^(sheng|24018RPACC)$')) {
+        $hasExactSmbios = $true
     }
-    $ans = Read-Host "Continue anyway? [y/N]"
-    if ($ans -notmatch '^(y|yes)$') { exit 1 }
+} catch {}
+$isShengHardware = $hasPresentGpu -and $hasPresentShngAcpi -and $hasExactSmbios
+if (-not $isShengHardware) {
+    Write-Host ("[ERROR] Xiaomi Pad 6S Pro (sheng) hardware verification failed (PresentQCOM0740={0}, PresentSHNG={1}, ExactSMBIOS={2})." -f $hasPresentGpu, $hasPresentShngAcpi, $hasExactSmbios) -ForegroundColor Red
+    Write-Host "[ERROR] Refusing to install Xiaomi Pad 6S Pro drivers/UEFI on an unrecognized or mismatched device." -ForegroundColor Red
+    Pause-IfInteractive
+    exit 1
 }
 
-# Machine-wide serialization lock so two updater instances cannot race staging/PnPUtil
+# Machine-wide serialization lock coordinated with WinShengInit.ps1 (fail-closed on mutex errors)
 $updateMutex = $null
 $updateMutexOwned = $false
+$initStageMutex = $null
+$initStageMutexOwned = $false
 try {
     $createdNew = $false
     $updateMutex = New-Object System.Threading.Mutex($true, 'Global\WinShengUpdateMutex', [ref]$createdNew)
     $updateMutexOwned = $createdNew
     if (-not $createdNew) {
-        if (-not $updateMutex.WaitOne(0)) {
-            Write-Host "[ERROR] Another SharkyWoA-sheng updater instance is already running. Wait for it to finish before retrying." -ForegroundColor Red
-            Pause-IfInteractive
-            exit 1618
+        try {
+            if (-not $updateMutex.WaitOne(0)) {
+                Write-Host "[ERROR] Another SharkyWoA-sheng updater instance is already running. Wait for it to finish before retrying." -ForegroundColor Red
+                Pause-IfInteractive
+                exit 1618
+            }
+            $updateMutexOwned = $true
+        } catch [System.Threading.AbandonedMutexException] {
+            $updateMutexOwned = $true
         }
-        $updateMutexOwned = $true
     }
-} catch {}
+    $createdInit = $false
+    $initStageMutex = New-Object System.Threading.Mutex($true, 'Global\WinShengInitMutex', [ref]$createdInit)
+    $initStageMutexOwned = $createdInit
+    if (-not $createdInit) {
+        try {
+            if (-not $initStageMutex.WaitOne(0)) {
+                Write-Host "[ERROR] WinShengInit.ps1 is currently running. Wait for finalization to finish before starting an update." -ForegroundColor Red
+                if ($updateMutexOwned -and $updateMutex) { try { $updateMutex.ReleaseMutex() } catch {} }
+                if ($updateMutex) { try { $updateMutex.Dispose() } catch {} }
+                Pause-IfInteractive
+                exit 1618
+            }
+            $initStageMutexOwned = $true
+        } catch [System.Threading.AbandonedMutexException] {
+            $initStageMutexOwned = $true
+        }
+    }
+} catch {
+    Write-Host "[ERROR] Failed acquiring update synchronization lock (fail-closed): $($_.Exception.Message)" -ForegroundColor Red
+    if ($initStageMutexOwned -and $initStageMutex) { try { $initStageMutex.ReleaseMutex() } catch {} }
+    if ($initStageMutex) { try { $initStageMutex.Dispose() } catch {} }
+    if ($updateMutexOwned -and $updateMutex) { try { $updateMutex.ReleaseMutex() } catch {} }
+    if ($updateMutex) { try { $updateMutex.Dispose() } catch {} }
+    Pause-IfInteractive
+    exit 1618
+}
 
 $LogDir = 'C:\WinSheng\logs'
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+# Fail closed if a previously timed-out SYSTEM WinShengInit worker is still alive holding system_worker.lock
+$sysWorkerLockPath = Join-Path $LogDir 'system_worker.lock'
+try {
+    $lockProbe = New-Object System.IO.FileStream($sysWorkerLockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    $lockProbe.Dispose()
+} catch {
+    Write-Host "[ERROR] A previous SYSTEM WinShengInit worker is still running (system_worker.lock held); wait for it to finish or reboot before updating." -ForegroundColor Red
+    if ($initStageMutexOwned -and $initStageMutex) { try { $initStageMutex.ReleaseMutex() } catch {} }
+    if ($initStageMutex) { try { $initStageMutex.Dispose() } catch {} }
+    if ($updateMutexOwned -and $updateMutex) { try { $updateMutex.ReleaseMutex() } catch {} }
+    if ($updateMutex) { try { $updateMutex.Dispose() } catch {} }
+    Pause-IfInteractive
+    exit 1618
+}
 $UpdateLog = Join-Path $LogDir 'update_on_tablet.log'
 
 try { Start-Transcript -Path $UpdateLog -Force | Out-Null } catch {}
@@ -130,14 +187,18 @@ try {
     }
     $ramVariant = if (-not [string]::IsNullOrWhiteSpace($Ram)) { $Ram } else { $detectedRam }
 
+    $flashExe = Join-Path $srcTools 'WinShengUefiFlash.exe'
+    $hasFlashExe = Test-Path -LiteralPath $flashExe -PathType Leaf -ErrorAction Stop
+    if (($UpdateUefi -or $SingleBoot) -and -not $hasFlashExe) {
+        throw "Missing mandatory UEFI flash tool in the current package: $flashExe"
+    }
     $doUefi = $false
     if ($UpdateUefi) {
         $doUefi = $true
     } elseif ($SkipUefi -or $NonInteractive) {
         $doUefi = $false
     } else {
-        $uefiFlashExe = Join-Path $srcTools 'WinShengUefiFlash.exe'
-        if (Test-Path -LiteralPath $uefiFlashExe) {
+        if ($hasFlashExe) {
             Write-Host ""
             $uefiAns = Read-Host "Also update UEFI / Dual-Boot menu for ${ramVariant}GB RAM? [y/N] (default N: drivers & tools only)"
             if ($uefiAns -match '^(y|yes)$') { $doUefi = $true }
@@ -292,7 +353,7 @@ try {
             $modeFlag = if ($m.Mirror) { '/MIR' } else { '/E' }
             & robocopy $m.Src $m.Dst $modeFlag /R:3 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
             $rc = $LASTEXITCODE
-            if ($rc -ge 8) {
+            if ($rc -lt 0 -or $rc -ge 8) {
                 throw "robocopy ($modeFlag) failed for $($m.Label) (rc=$rc)"
             }
             Write-Host "[OK] Staged $($m.Label) -> $($m.Dst)"
@@ -302,8 +363,9 @@ try {
     $srcScc = Join-Path $srcTools 'surface-mode-winui3'
     if (Test-Path -LiteralPath $srcScc) {
         & robocopy $srcScc 'C:\WinSheng\tools\surface-mode-winui3' /MIR /R:3 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
-        if ($LASTEXITCODE -ge 8) {
-            throw "robocopy /MIR failed for surface-mode-winui3 (rc=$LASTEXITCODE)"
+        $sccRc = $LASTEXITCODE
+        if ($sccRc -lt 0 -or $sccRc -ge 8) {
+            throw "robocopy /MIR failed for surface-mode-winui3 (rc=$sccRc)"
         }
     }
     foreach ($sf in @('WinShengInit.ps1', 'FixWcn7850PciePm.ps1', 'Configure-GptGuard.ps1', 'WinShengStress.ps1')) {
@@ -346,7 +408,15 @@ try {
     try { & pnputil /scan-devices 2>&1 | Out-Null } finally { $ErrorActionPreference = $prevEap }
     Write-Host ("[DRV] Summary: installed={0}, upToDate={1}, pendingReboot={2}, failed={3}" -f $drvInstalled, $drvUpToDate, $drvReboot, $drvFailed.Count)
 
-    # 5. Run WinShengInit.ps1 -NoReboot synchronously (GptGuard, Firmware, UMDs, Wi-Fi PM, USB3 PM, SanPolicy=1, Tray Tool)
+    # 5. Hand off Global\WinShengInitMutex and run WinShengInit.ps1 -NoReboot synchronously
+    if ($initStageMutexOwned -and $initStageMutex) {
+        try { $initStageMutex.ReleaseMutex() } catch {}
+        $initStageMutexOwned = $false
+    }
+    if ($initStageMutex) {
+        try { $initStageMutex.Dispose() } catch {}
+        $initStageMutex = $null
+    }
     Write-Step "[4/6] Running WinShengInit.ps1 (GptGuard, UMDs, Firmware, Wi-Fi/USB3 PM, SanPolicy=1, Tray Helper)..."
     $initPs1 = 'C:\WinSheng\WinShengInit.ps1'
     $initRunId = [Guid]::NewGuid().ToString('N')
@@ -354,10 +424,29 @@ try {
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
-            & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $initPs1 -NoReboot -RunId $initRunId
+            & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $initPs1 -NoReboot -CallerHoldsUpdateMutex -RunId $initRunId
             $initRc = $LASTEXITCODE
         } finally {
             $ErrorActionPreference = $prevEap
+        }
+        # Re-acquire Global\WinShengInitMutex immediately after child exits so UEFI flashing stays serialized
+        try {
+            $reCreated = $false
+            $initStageMutex = New-Object System.Threading.Mutex($true, 'Global\WinShengInitMutex', [ref]$reCreated)
+            $initStageMutexOwned = $reCreated
+            if (-not $reCreated) {
+                try {
+                    if (-not $initStageMutex.WaitOne(5000)) {
+                        throw "Timed out re-acquiring Global\WinShengInitMutex after WinShengInit.ps1"
+                    }
+                    $initStageMutexOwned = $true
+                } catch [System.Threading.AbandonedMutexException] {
+                    $initStageMutexOwned = $true
+                }
+            }
+        } catch {
+            Write-Warning "[WARN] Could not re-acquire Global\WinShengInitMutex: $($_.Exception.Message)"
+            if ($initRc -eq 0) { $initRc = 1 }
         }
         if ($initRc -eq 0) {
             Write-Host "[OK] WinShengInit.ps1 finished cleanly (rc=0)"
@@ -369,17 +458,47 @@ try {
         Write-Warning "C:\WinSheng\WinShengInit.ps1 not found; cannot finalize update."
     }
 
-    # Read structured result from WinShengInit (with fallback to init_ckpt.log)
+    # Read structured result from WinShengInit strictly matching $initRunId and strict integer ExitCode
     $resJsonFile = Join-Path $LogDir 'init_last_result.json'
+    $matchedInitResult = $false
     if (Test-Path -LiteralPath $resJsonFile) {
         try {
             $initRes = Get-Content -LiteralPath $resJsonFile -Raw -ErrorAction Stop | ConvertFrom-Json
-            if ($initRes.RunId -eq $initRunId) {
-                if ($initRes.PendingReboot) { $needsReboot = $true }
-                if ($initRc -eq 0 -and [int]$initRes.ExitCode -ne 0) { $initRc = [int]$initRes.ExitCode }
+            $runIdProp = $null
+            if ($initRes -is [psobject]) { $runIdProp = $initRes.PSObject.Properties['RunId'] }
+            $runIdVal = $null
+            if ($null -ne $runIdProp) { $runIdVal = $runIdProp.Value }
+            if (($runIdVal -is [string]) -and ($runIdVal -ceq $initRunId)) {
+                $matchedInitResult = $true
+                $pendProp = $initRes.PSObject.Properties['PendingReboot']
+                $pendVal = $null
+                if ($null -ne $pendProp) { $pendVal = $pendProp.Value }
+                if (($pendVal -is [bool]) -and $pendVal) { $needsReboot = $true }
+                $exitProp = $initRes.PSObject.Properties['ExitCode']
+                $exitVal = $null
+                if ($null -ne $exitProp) { $exitVal = $exitProp.Value }
+                $validExit = ($null -ne $exitVal) -and (-not ($exitVal -is [System.Array])) -and (-not ($exitVal -is [bool])) -and
+                             ($exitVal -is [int] -or $exitVal -is [long] -or $exitVal -is [int16] -or $exitVal -is [byte]) -and
+                             ([long]$exitVal -ge [int]::MinValue -and [long]$exitVal -le [int]::MaxValue)
+                if (-not $validExit) {
+                    Write-Warning "[WARN] init_last_result.json missing or non-integer ExitCode for RunId=$initRunId; treating as failure."
+                    if ($initRc -eq 0) { $initRc = 1 }
+                } elseif ($initRc -eq 0 -and [int]$exitVal -ne 0) {
+                    $initRc = [int]$exitVal
+                }
+            } else {
+                Write-Warning "[WARN] init_last_result.json RunId mismatch (expected=$initRunId, got=$($initRes.RunId)); WinShengInit may not have written a fresh result."
+                if ($initRc -eq 0) { $initRc = 1 }
             }
-        } catch {}
+        } catch {
+            Write-Warning "[WARN] Failed parsing init_last_result.json: $($_.Exception.Message)"
+            if ($initRc -eq 0) { $initRc = 1 }
+        }
     } else {
+        Write-Warning "[WARN] init_last_result.json missing after WinShengInit.ps1 execution."
+        if ($initRc -eq 0) { $initRc = 1 }
+    }
+    if (-not $matchedInitResult) {
         $ckptFile = Join-Path $LogDir 'init_ckpt.log'
         if (Test-Path -LiteralPath $ckptFile) {
             $lastDone = Get-Content -LiteralPath $ckptFile -ErrorAction SilentlyContinue | Select-String -Pattern 'STEP9_DONE' | Select-Object -Last 1
@@ -397,7 +516,6 @@ try {
             throw "Cannot safely update UEFI: RAM size could not be detected. Re-run with -Ram 8, -Ram 12, or -Ram 16."
         } else {
         Write-Step "[5/6] Updating UEFI / Dual-Boot in-place (${ramVariant}GB profile)..."
-        $flashExe = 'C:\WinSheng\tools\WinShengUefiFlash.exe'
         $shimBin  = Join-Path $distDir 'BootShim.Dualboot.bin'
         if ($ramVariant -eq '16') {
             $uefiImg = Join-Path $distDir 'UEFI-sheng-16gb.img'
@@ -410,15 +528,54 @@ try {
             $uefiFd  = Join-Path $distDir 'SILICIUM_UEFI.fd'
         }
         foreach ($req in @($flashExe, $shimBin, $uefiImg, $uefiFd)) {
-            if (-not (Test-Path -LiteralPath $req)) {
+            if (-not (Test-Path -LiteralPath $req -PathType Leaf -ErrorAction Stop)) {
                 throw "Missing UEFI file required for ${ramVariant}GB update: $req"
             }
         }
         Write-Host "[UEFI] Running lossless dry-run verification first..."
+        if ($SingleBoot) {
+            # Atomically verify Single-Boot Windows LUN 0 partition layout from ONE validated GPT snapshot
+            # BEFORE passing --single, using the current package verifier AND strict stdout tokens
+            # (so an older WinShengGptFix.exe that ignores unknown flags can NEVER spoof verification).
+            $gptFixExe = Join-Path $srcTools 'WinShengGptFix.exe'
+            if (-not (Test-Path -LiteralPath $gptFixExe)) {
+                throw "-SingleBoot refused: mandatory layout verifier '$gptFixExe' is missing from release package."
+            }
+            $verifiedSingleLayout = $false
+            $prevEapSb = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                for ($d = 0; $d -le 15; $d++) {
+                    $sbLines = @(& $gptFixExe --verify-single-boot "$d" 2>$null | ForEach-Object { ([string]$_).TrimEnd("`r") })
+                    $rcSingle = $LASTEXITCODE
+                    $sbNonEmpty = @($sbLines | Where-Object { $_ -ne '' })
+                    if ($rcSingle -eq 0 -and $sbLines.Count -eq 1 -and $sbNonEmpty.Count -eq 1 -and ($sbNonEmpty[0] -ceq "SINGLE_BOOT_OK=$d")) {
+                        $volLines = @(& $gptFixExe --verify-vol "C:${d}:29" 2>$null | ForEach-Object { ([string]$_).TrimEnd("`r") })
+                        $rcVol = $LASTEXITCODE
+                        $volNonEmpty = @($volLines | Where-Object { $_ -ne '' })
+                        if ($rcVol -eq 0 -and $volLines.Count -eq 1 -and $volNonEmpty.Count -eq 1 -and ($volNonEmpty[0] -ceq "VERIFY_VOL_OK=C:${d}:29")) {
+                            $verifiedSingleLayout = $true
+                            break
+                        }
+                    }
+                }
+            } finally {
+                $ErrorActionPreference = $prevEapSb
+            }
+            if (-not $verifiedSingleLayout) {
+                throw "-SingleBoot refused: could not conclusively verify Single-Boot Windows LUN 0 layout (single validated GPT snapshot + SINGLE_BOOT_OK + VERIFY_VOL_OK for C: on part29 userdata, zero Dual-Boot partitions). Aborted to protect HyperOS."
+            }
+            Write-Host "[UEFI] Verified Single-Boot Windows partition layout (C: on part29 userdata; zero Dual-Boot partitions); proceeding with WinShengUefiFlash --auto --single."
+        }
+        $singleArgs = if ($SingleBoot) { @('--single') } else { @() }
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
-            $dryOut = & $flashExe --auto $uefiImg $shimBin $uefiFd --dry-run 2>&1
+            if (-not (Test-Path -LiteralPath $flashExe -PathType Leaf -ErrorAction Stop)) {
+                throw "Package flash tool is no longer available: $flashExe"
+            }
+            $global:LASTEXITCODE = $null
+            $dryOut = & $flashExe --auto $uefiImg $shimBin $uefiFd @singleArgs --dry-run 2>&1
             $dryRc = $LASTEXITCODE
         } finally {
             $ErrorActionPreference = $prevEap
@@ -453,7 +610,11 @@ try {
                 $prevEap = $ErrorActionPreference
                 $ErrorActionPreference = 'Continue'
                 try {
-                    $flashOut = & $flashExe --auto $uefiImg $shimBin $uefiFd 2>&1
+                    if (-not (Test-Path -LiteralPath $flashExe -PathType Leaf -ErrorAction Stop)) {
+                        throw "Package flash tool is no longer available: $flashExe"
+                    }
+                    $global:LASTEXITCODE = $null
+                    $flashOut = & $flashExe --auto $uefiImg $shimBin $uefiFd @singleArgs 2>&1
                     $flashRc = $LASTEXITCODE
                 } finally {
                     $ErrorActionPreference = $prevEap
@@ -466,10 +627,19 @@ try {
                 $needsReboot = $true
             } finally {
                 if ($wasReadOnly) {
-                    Write-Host "[UEFI] Re-locking Disk $bootDiskNum (IsOffline=True, IsReadOnly=True)..."
-                    Set-Disk -Number $bootDiskNum -IsReadOnly $true -ErrorAction SilentlyContinue
-                    if ($wasOffline) {
-                        Set-Disk -Number $bootDiskNum -IsOffline $true -ErrorAction SilentlyContinue
+                    Write-Host "[UEFI] Re-locking Disk $bootDiskNum (IsOffline=$wasOffline, IsReadOnly=True)..."
+                    try {
+                        Set-Disk -Number $bootDiskNum -IsReadOnly $true -ErrorAction Stop
+                        if ($wasOffline) {
+                            Set-Disk -Number $bootDiskNum -IsOffline $true -ErrorAction Stop
+                        }
+                        $bdAfter = Get-Disk -Number $bootDiskNum -ErrorAction Stop
+                        if ((-not $bdAfter.IsReadOnly) -or ($wasOffline -and (-not $bdAfter.IsOffline))) {
+                            throw "Disk $bootDiskNum protection read-back mismatch (IsReadOnly=$($bdAfter.IsReadOnly), IsOffline=$($bdAfter.IsOffline))"
+                        }
+                    } catch {
+                        Write-Host "[ERROR] Failed restoring UFS Disk $bootDiskNum write protection: $($_.Exception.Message)" -ForegroundColor Red
+                        throw
                     }
                 }
             }
@@ -493,9 +663,28 @@ try {
     $noAutoVal = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\mountmgr' -Name NoAutoMount -ErrorAction SilentlyContinue).NoAutoMount
     Write-Host ("  USB SanPolicy  : {0} (1 = OnlineAll for Fixed USB3 drives; NoAutoMount={1})" -f $sanVal, $(if ($null -eq $noAutoVal) { '0 (default)' } else { $noAutoVal }))
     $trayProc = Get-Process -Name ShengControlCenter,ShengSurfaceMode -ErrorAction SilentlyContinue | Select-Object -First 1
-    Write-Host ("  Control Center : {0}" -f $(if ($trayProc) { "$($trayProc.ProcessName) Running (PID $($trayProc.Id))" } else { "Registered (starts at next logon)" }))
+    $trayTask = Get-ScheduledTask -TaskName 'Sheng M80p Surface Mode' -ErrorAction SilentlyContinue
+    Write-Host ("  Control Center : {0}" -f $(if ($trayProc) { "$($trayProc.ProcessName) Running (PID $($trayProc.Id))" } elseif ($trayTask) { "Registered (starts at next logon)" } else { "NOT REGISTERED (check init log)" }))
     $penTaskCnt = @(Get-ScheduledTask -TaskName 'Sheng M80p Pressure Bridge','Sheng M80p Pen Buttons','Sheng M80p Pen Dock Notifications' -ErrorAction SilentlyContinue).Count
-    Write-Host ("  Focus Pen Tools: {0}/3 logon tasks registered (Pair via Tray menu or Start Menu)" -f $penTaskCnt)
+    $m80pSvc = Get-Service -Name 'M80pKeys' -ErrorAction SilentlyContinue
+    $m80pFailed = ($drvFailed | Where-Object { $_ -like '*M80pKeys*' }).Count -gt 0
+    $m80pRepoDirs = @(Get-ChildItem -LiteralPath "$env:windir\System32\DriverStore\FileRepository" -Directory -Filter 'm80pkeys.inf_*' -ErrorAction SilentlyContinue)
+    $m80pInStore = $m80pRepoDirs.Count -gt 0
+    $m80pSvcImg = ''
+    if ($m80pSvc) {
+        try {
+            $m80pSvcImg = [string](Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\M80pKeys' -Name ImagePath -ErrorAction SilentlyContinue).ImagePath
+        } catch {}
+    }
+    $m80pSvcStoreBacked = $m80pSvc -and ($m80pSvcImg -match '(?i)DriverStore\\FileRepository\\m80pkeys\.inf_')
+    $m80pStatus = if ($m80pSvcStoreBacked -and $m80pInStore -and -not $m80pFailed) {
+        'Installed (DriverStore-backed)'
+    } elseif ($m80pInStore -and -not $m80pFailed) {
+        'Staged in DriverStore (binds on pen pair)'
+    } else {
+        'NOT STAGED (check logs)'
+    }
+    Write-Host ("  Focus Pen Tools: {0}/3 logon tasks registered; M80pKeys={1}" -f $penTaskCnt, $m80pStatus)
     $fpcDev = Get-PnpDevice -Class Biometric -ErrorAction SilentlyContinue | Where-Object { $_.HardwareID -contains 'ROOT\SHENG_FPC' } | Select-Object -First 1
     if ($fpcDev) {
         Write-Host ("  Fingerprint    : {0} ({1})" -f $fpcDev.FriendlyName, $fpcDev.Status)
@@ -521,6 +710,12 @@ try {
     $exitCode = 1
 } finally {
     try { Stop-Transcript | Out-Null } catch {}
+    if ($initStageMutexOwned -and $initStageMutex) {
+        try { $initStageMutex.ReleaseMutex() } catch {}
+    }
+    if ($initStageMutex) {
+        try { $initStageMutex.Dispose() } catch {}
+    }
     if ($updateMutexOwned -and $updateMutex) {
         try { $updateMutex.ReleaseMutex() } catch {}
     }

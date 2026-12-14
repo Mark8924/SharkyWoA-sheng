@@ -660,6 +660,10 @@ static inline int winsheng_patch_dualboot_inplace(
     if (fd_len < WINSHENG_DUALBOOT_MIN_FD_SIZE || fd_len > WINSHENG_DUALBOOT_MAX_FD_SIZE) {
         return WINSHENG_PATCH_ERR_BAD_FD;
     }
+    /* Match verify_release_package.py: require EFI Firmware Volume Header signature "_FVH" at offset 0x28 */
+    if (uefi_fd[0x28] != '_' || uefi_fd[0x29] != 'F' || uefi_fd[0x2A] != 'V' || uefi_fd[0x2B] != 'H') {
+        return WINSHENG_PATCH_ERR_BAD_FD;
+    }
     uint32_t aligned_fd = (uint32_t)ws_align_up_u64((uint64_t)fd_len, WINSHENG_SECTOR_SIZE);
     /* Shim _StackSize is updated to exact 4K-aligned fd_len so BootShim copies the full FD */
 
@@ -892,11 +896,21 @@ static inline int winsheng_find_boot_slots_in_gpt(
     if (!ws_memeq(hdr, kEfiPart, 8)) return 0;
 
     uint32_t hsz   = ws_rd32(hdr + 12);
+    uint32_t hcrc  = ws_rd32(hdr + 16);
+    uint64_t fl_u  = ws_rd64(hdr + 40);
+    uint64_t ll_u  = ws_rd64(hdr + 48);
     uint64_t pelba = ws_rd64(hdr + 72);
     uint32_t npe   = ws_rd32(hdr + 80);
     uint32_t pesz  = ws_rd32(hdr + 84);
     uint32_t pecrc = ws_rd32(hdr + 88);
-    if (hsz != 92U || pesz != 128U || npe == 0U || npe > 128U) return 0;
+    if (hsz != 92U || pesz != 128U || npe == 0U || npe > 128U || fl_u < 6ULL || fl_u > ll_u) return 0;
+    /* Guard against 64-bit byte-offset multiplication overflow in callers (ll_u + 1) * 4096 */
+    if (ll_u >= (UINT64_MAX / (uint64_t)WINSHENG_SECTOR_SIZE) - 1ULL) return 0;
+
+    uint8_t htmp[92];
+    for (uint32_t i = 0; i < 92U; i++) htmp[i] = hdr[i];
+    htmp[16] = 0; htmp[17] = 0; htmp[18] = 0; htmp[19] = 0;
+    if (ws_crc32_ieee(htmp, 92U) != hcrc) return 0;
 
     uint32_t arr_bytes = npe * pesz;
     if (arr_bytes > 4U * WINSHENG_SECTOR_SIZE) return 0;
@@ -910,27 +924,60 @@ static inline int winsheng_find_boot_slots_in_gpt(
         use_lba = 2U;
     }
 
+    uint64_t entries_end_lba = use_lba + (arr_bytes + WINSHENG_SECTOR_SIZE - 1U) / WINSHENG_SECTOR_SIZE;
+    if (fl_u < entries_end_lba) return 0;
+
     out->gpt_pelba_used = use_lba;
     const uint8_t *entries = gpt_buf + use_lba * WINSHENG_SECTOR_SIZE;
+    int count_a = 0, count_b = 0;
+    uint32_t idx_a = 0xFFFFFFFFU, idx_b = 0xFFFFFFFFU;
     for (uint32_t i = 0; i < npe; i++) {
         const uint8_t *e = entries + i * pesz;
+        int type_nonzero = 0;
+        for (int b = 0; b < 16; b++) {
+            if (e[b] != 0) { type_nonzero = 1; break; }
+        }
+        if (!type_nonzero) continue;
         uint64_t flba = ws_rd64(e + 32);
         uint64_t llba = ws_rd64(e + 40);
         uint64_t attrs = ws_rd64(e + 48);
-        if (flba == 0U || llba < flba) continue;
+        /* Fail closed on ANY malformed allocated partition entry (never skip corrupt bounds or duplicates). */
+        if (flba < fl_u || llba < flba || llba > ll_u) return 0;
         if (ws_utf16_eq_ascii(e + 56, "boot_a")) {
+            count_a++;
+            idx_a = i;
             out->slot_a.found = 1;
             out->slot_a.first_lba = flba;
             out->slot_a.last_lba = llba;
             out->slot_a.attrs = attrs;
         } else if (ws_utf16_eq_ascii(e + 56, "boot_b")) {
+            count_b++;
+            idx_b = i;
             out->slot_b.found = 1;
             out->slot_b.first_lba = flba;
             out->slot_b.last_lba = llba;
             out->slot_b.attrs = attrs;
         }
     }
-    return (out->slot_a.found && out->slot_b.found) ? 1 : 0;
+    if (count_a != 1 || count_b != 1) return 0;
+    /* boot_a and boot_b must be strictly disjoint from each other AND from EVERY other allocated partition! */
+    for (uint32_t i = 0; i < npe; i++) {
+        const uint8_t *e = entries + i * pesz;
+        int type_nonzero = 0;
+        for (int b = 0; b < 16; b++) {
+            if (e[b] != 0) { type_nonzero = 1; break; }
+        }
+        if (!type_nonzero) continue;
+        uint64_t flba = ws_rd64(e + 32);
+        uint64_t llba = ws_rd64(e + 40);
+        if (i != idx_a && !(llba < out->slot_a.first_lba || flba > out->slot_a.last_lba)) {
+            return 0;
+        }
+        if (i != idx_b && !(llba < out->slot_b.first_lba || flba > out->slot_b.last_lba)) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static inline int ws_pick_active_slot(uint64_t a_attrs, uint64_t b_attrs) {

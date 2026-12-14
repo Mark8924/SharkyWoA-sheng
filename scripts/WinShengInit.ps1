@@ -4,6 +4,7 @@ param(
     [switch]$NoReboot,
     [switch]$RunAsSystemInternal,
     [switch]$IfPending,
+    [switch]$CallerHoldsUpdateMutex,
     [string]$RunId = ''
 )
 $ErrorActionPreference = 'Continue'
@@ -14,34 +15,192 @@ $ts = Get-Date -Format 'yyyyMMdd_HHmmss'
 $InitLog = "$LogDir\init_$ts.log"
 $CkptLog = "$LogDir\init_ckpt.log"
 $ResultJson = "$LogDir\init_last_result.json"
+$SystemWorkerLockPath = "$LogDir\system_worker.lock"
 if ([string]::IsNullOrWhiteSpace($RunId)) {
     $RunId = [Guid]::NewGuid().ToString('N')
 }
 $RunResultFile = "$LogDir\init_run_$RunId.json"
+$CancelRunFile = "$LogDir\init_cancel_$RunId.flag"
 
-if ($IfPending -and (-not (Test-Path -LiteralPath $PendingFlag))) {
-    exit 0
-}
-
-# Serialize concurrent boot-service vs RunOnce fallback invocations with a global mutex
+# Serialize concurrent boot-service vs RunOnce vs updater invocations with coordinated global mutexes
+# AND an OS-held exclusive lock file on the SYSTEM worker process (fail-closed even if a parent times out).
 $script:InitMutex = $null
 $script:InitMutexOwned = $false
-if (-not $RunAsSystemInternal) {
+$script:UpdateMutexRef = $null
+$script:UpdateMutexOwned = $false
+$script:SystemWorkerLockStream = $null
+function Test-SystemWorkerLockFree {
     try {
-        $createdNew = $false
-        $script:InitMutex = New-Object System.Threading.Mutex($true, 'Global\WinShengInitMutex', [ref]$createdNew)
-        $script:InitMutexOwned = $createdNew
-        if (-not $createdNew) {
-            if (-not $script:InitMutex.WaitOne(0)) {
-                exit 0
-            }
-            $script:InitMutexOwned = $true
-        }
-    } catch {}
-    if ($IfPending -and (-not (Test-Path -LiteralPath $PendingFlag))) {
-        if ($script:InitMutexOwned -and $script:InitMutex) { try { $script:InitMutex.ReleaseMutex() } catch {} }
-        exit 0
+        $probe = New-Object System.IO.FileStream($SystemWorkerLockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        $probe.Dispose()
+        return $true
+    } catch {
+        return $false
     }
+}
+function Release-InitSyncLocks {
+    if ($script:SystemWorkerLockStream) {
+        try { $script:SystemWorkerLockStream.Dispose() } catch {}
+        $script:SystemWorkerLockStream = $null
+    }
+    if ($script:InitMutexOwned -and $script:InitMutex) {
+        try { $script:InitMutex.ReleaseMutex() } catch {}
+        $script:InitMutexOwned = $false
+    }
+    if ($script:InitMutex) {
+        try { $script:InitMutex.Dispose() } catch {}
+        $script:InitMutex = $null
+    }
+    if ($script:UpdateMutexOwned -and $script:UpdateMutexRef) {
+        try { $script:UpdateMutexRef.ReleaseMutex() } catch {}
+        $script:UpdateMutexOwned = $false
+    }
+    if ($script:UpdateMutexRef) {
+        try { $script:UpdateMutexRef.Dispose() } catch {}
+        $script:UpdateMutexRef = $null
+    }
+}
+function Initialize-WinShengNativeCancel {
+    if ('WinShengNativeCancel' -as [type]) { return $true }
+    $src = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class WinShengNativeCancel {
+    private static readonly IntPtr HKEY_LOCAL_MACHINE = new IntPtr(unchecked((int)0x80000002));
+    private const uint KEY_QUERY_VALUE = 0x0001;
+    private const uint KEY_SET_VALUE   = 0x0002;
+    private const uint KEY_WOW64_64KEY = 0x0100;
+    private const uint REG_SZ          = 1;
+    private const int ERROR_SUCCESS        = 0;
+    private const int ERROR_FILE_NOT_FOUND = 2;
+    private const int ERROR_PATH_NOT_FOUND = 3;
+    private const int ERROR_MORE_DATA      = 234;
+    private const uint INVALID_FILE_ATTRIBUTES = 0xFFFFFFFFu;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFileAttributesW(string lpFileName);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int RegOpenKeyExW(
+        IntPtr hKey, string lpSubKey, uint ulOptions, uint samDesired, out IntPtr phkResult);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int RegCreateKeyExW(
+        IntPtr hKey, string lpSubKey, uint Reserved, string lpClass, uint dwOptions,
+        uint samDesired, IntPtr lpSecurityAttributes, out IntPtr phkResult, out uint lpdwDisposition);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int RegQueryValueExW(
+        IntPtr hKey, string lpValueName, IntPtr lpReserved, out uint lpType,
+        byte[] lpData, ref uint lpcbData);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int RegSetValueExW(
+        IntPtr hKey, string lpValueName, uint Reserved, uint dwType,
+        byte[] lpData, uint cbData);
+
+    [DllImport("advapi32.dll")]
+    private static extern int RegFlushKey(IntPtr hKey);
+
+    [DllImport("advapi32.dll")]
+    private static extern int RegCloseKey(IntPtr hKey);
+
+    // Returns: 0 = confirmed absent, 1 = confirmed present, 2 = indeterminate error (fail closed)
+    public static int CheckCancelFile(string path, out int win32Err) {
+        win32Err = 0;
+        uint attrs = GetFileAttributesW(path);
+        if (attrs != INVALID_FILE_ATTRIBUTES) {
+            return 1;
+        }
+        int err = Marshal.GetLastWin32Error();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            return 0;
+        }
+        win32Err = err;
+        return 2;
+    }
+
+    // Returns: 0 = confirmed absent, 1 = confirmed present, 2 = indeterminate error (fail closed)
+    public static int CheckCancelReg(string subKey, string valueName, out int win32Err) {
+        win32Err = 0;
+        IntPtr hKey = IntPtr.Zero;
+        int rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, subKey, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, out hKey);
+        if (rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND) {
+            return 0;
+        }
+        if (rc != ERROR_SUCCESS) {
+            win32Err = rc;
+            return 2;
+        }
+        int closeRc;
+        try {
+            uint vType;
+            uint cb = 0;
+            rc = RegQueryValueExW(hKey, valueName, IntPtr.Zero, out vType, null, ref cb);
+        } finally {
+            closeRc = RegCloseKey(hKey);
+        }
+        if (closeRc != ERROR_SUCCESS) {
+            win32Err = closeRc;
+            return 2;
+        }
+        if (rc == ERROR_FILE_NOT_FOUND) return 0;
+        if (rc == ERROR_SUCCESS || rc == ERROR_MORE_DATA) return 1;
+        win32Err = rc;
+        return 2;
+    }
+
+    // Atomic RegCreateKeyExW + RegSetValueExW + checked RegFlushKey + exact readback verification
+    public static bool WriteCancelReg(string subKey, string valueName, string reason, out int win32Err) {
+        win32Err = 0;
+        IntPtr hKey = IntPtr.Zero;
+        uint disp = 0;
+        int rc = RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE, subKey, 0, null, 0,
+            KEY_SET_VALUE | KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+            IntPtr.Zero, out hKey, out disp);
+        if (rc != ERROR_SUCCESS) {
+            win32Err = rc;
+            return false;
+        }
+        int closeRc;
+        try {
+            rc = WriteAndVerify(hKey, valueName, reason);
+        } finally {
+            closeRc = RegCloseKey(hKey);
+        }
+        win32Err = closeRc != ERROR_SUCCESS ? closeRc : rc;
+        return win32Err == ERROR_SUCCESS;
+    }
+
+    private static int WriteAndVerify(IntPtr hKey, string valueName, string reason) {
+        if (reason == null || reason.IndexOf('\0') >= 0) return -1;
+        byte[] payload = Encoding.Unicode.GetBytes(reason + "\0");
+        int rc = RegSetValueExW(hKey, valueName, 0, REG_SZ, payload, (uint)payload.Length);
+        if (rc != ERROR_SUCCESS) return rc;
+        rc = RegFlushKey(hKey);
+        if (rc != ERROR_SUCCESS) return rc;
+
+        uint vType;
+        uint cb = 0;
+        rc = RegQueryValueExW(hKey, valueName, IntPtr.Zero, out vType, null, ref cb);
+        if (rc != ERROR_SUCCESS) return rc;
+        if (vType != REG_SZ || cb != (uint)payload.Length) return -1;
+        byte[] readBuf = new byte[cb];
+        rc = RegQueryValueExW(hKey, valueName, IntPtr.Zero, out vType, readBuf, ref cb);
+        if (rc != ERROR_SUCCESS) return rc;
+        if (vType != REG_SZ || cb != (uint)payload.Length) return -2;
+        for (int i = 0; i < payload.Length; i++) {
+            if (readBuf[i] != payload[i]) return -3;
+        }
+        return ERROR_SUCCESS;
+    }
+}
+'@
+    Add-Type -TypeDefinition $src -Language CSharp -ErrorAction Stop
+    return $true
 }
 
 function Write-Ckpt([string]$Msg) {
@@ -55,99 +214,667 @@ function Write-Ckpt([string]$Msg) {
     } catch {}
 }
 
+function Test-PendingFlagStrict {
+    [void](Initialize-WinShengNativeCancel)
+    $fileErr = 0
+    $status = [WinShengNativeCancel]::CheckCancelFile($PendingFlag, [ref]$fileErr)
+    if ($status -eq 0) { return $false }
+    if ($status -eq 1) { return $true }
+    throw "Could not determine pending flag state (win32Err=$fileErr)"
+}
+
+function Remove-PendingFlagStrict {
+    if (Test-PendingFlagStrict) {
+        Remove-Item -LiteralPath $PendingFlag -Force -ErrorAction Stop
+        if (Test-PendingFlagStrict) { throw "Pending flag still exists after removal" }
+    }
+}
+
+function Test-RunCanceled([string]$TargetRunId, [string]$CancelPath) {
+    try {
+        [void](Initialize-WinShengNativeCancel)
+        $fileErr = 0
+        $fileSt = [WinShengNativeCancel]::CheckCancelFile($CancelPath, [ref]$fileErr)
+        if ($fileSt -eq 1) { return $true }
+        if ($fileSt -ne 0) {
+            Write-Ckpt "CANCEL_FILE_READ_ERR runId=$TargetRunId win32Err=$fileErr"
+            return $true
+        }
+        $regErr = 0
+        $regSt = [WinShengNativeCancel]::CheckCancelReg('SOFTWARE\WinSheng\CanceledRuns', $TargetRunId, [ref]$regErr)
+        if ($regSt -eq 1) { return $true }
+        if ($regSt -ne 0) {
+            Write-Ckpt "CANCEL_REG_READ_ERR runId=$TargetRunId win32Err=$regErr"
+            return $true
+        }
+        return $false
+    } catch {
+        # Fail closed on ANY native/helper/access error so canceled workers never proceed
+        Write-Ckpt "CANCEL_CHECK_ERR runId=$TargetRunId err=$($_.Exception.Message)"
+        return $true
+    }
+}
+
+function Write-CancelMarkerStrict([string]$TargetRunId, [string]$CancelPath, [string]$Reason) {
+    $fileOk = $false
+    $regOk = $false
+    try {
+        $payloadText = "$Reason`r`n"
+        $bytes = [System.Text.Encoding]::ASCII.GetBytes($payloadText)
+        $fs = New-Object System.IO.FileStream($CancelPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read, 4096, [System.IO.FileOptions]::WriteThrough)
+        try {
+            $fs.Write($bytes, 0, $bytes.Length)
+            $fs.Flush($true)
+        } finally {
+            $fs.Dispose()
+        }
+        $rbText = [System.IO.File]::ReadAllText($CancelPath, [System.Text.Encoding]::ASCII)
+        if ($rbText -ceq $payloadText) { $fileOk = $true }
+    } catch {
+        Write-Ckpt "CANCEL_FILE_WRITE_ERR runId=$TargetRunId err=$($_.Exception.Message)"
+    }
+    try {
+        [void](Initialize-WinShengNativeCancel)
+        $regErr = 0
+        if ([WinShengNativeCancel]::WriteCancelReg('SOFTWARE\WinSheng\CanceledRuns', $TargetRunId, $Reason, [ref]$regErr)) {
+            $regOk = $true
+        } else {
+            Write-Ckpt "CANCEL_REG_WRITE_ERR runId=$TargetRunId win32Err=$regErr"
+        }
+    } catch {
+        Write-Ckpt "CANCEL_REG_WRITE_ERR runId=$TargetRunId err=$($_.Exception.Message)"
+    }
+    return ($fileOk -or $regOk)
+}
+
+if ($IfPending) {
+    try {
+        if (-not (Test-PendingFlagStrict)) { exit 0 }
+    } catch {
+        Write-Ckpt "PENDING_CHECK_ERR runId=$RunId err=$($_.Exception.Message)"
+        exit 1
+    }
+}
+
+if ($RunAsSystemInternal) {
+    try {
+        $script:SystemWorkerLockStream = New-Object System.IO.FileStream($SystemWorkerLockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    } catch {
+        Write-Error "[ERROR] Failed to acquire exclusive SYSTEM worker lock '$SystemWorkerLockPath' (fail-closed): $($_.Exception.Message)"
+        exit 1618
+    }
+    # Fail closed immediately if parent already timed out / canceled this RunId (file OR registry) before we started
+    if (Test-RunCanceled $RunId $CancelRunFile) {
+        Release-InitSyncLocks
+        exit 1460
+    }
+} else {
+    try {
+        if (-not $CallerHoldsUpdateMutex) {
+            $createdUpd = $false
+            $script:UpdateMutexRef = New-Object System.Threading.Mutex($true, 'Global\WinShengUpdateMutex', [ref]$createdUpd)
+            $script:UpdateMutexOwned = $createdUpd
+            if (-not $createdUpd) {
+                try {
+                    if (-not $script:UpdateMutexRef.WaitOne(0)) {
+                        Release-InitSyncLocks
+                        if ($IfPending) { exit 0 }
+                        Write-Warning "[WARN] Update-OnTablet.ps1 is currently running."
+                        exit 1618
+                    }
+                    $script:UpdateMutexOwned = $true
+                } catch [System.Threading.AbandonedMutexException] {
+                    $script:UpdateMutexOwned = $true
+                }
+            }
+        }
+        $createdNew = $false
+        $script:InitMutex = New-Object System.Threading.Mutex($true, 'Global\WinShengInitMutex', [ref]$createdNew)
+        $script:InitMutexOwned = $createdNew
+        if (-not $createdNew) {
+            try {
+                if (-not $script:InitMutex.WaitOne(0)) {
+                    Release-InitSyncLocks
+                    if ($IfPending) { exit 0 }
+                    Write-Warning "[WARN] Another WinShengInit.ps1 or Update-OnTablet.ps1 instance is already running."
+                    exit 1618
+                }
+                $script:InitMutexOwned = $true
+            } catch [System.Threading.AbandonedMutexException] {
+                $script:InitMutexOwned = $true
+            }
+        }
+        # Fail closed if a previously timed-out SYSTEM worker is still alive holding system_worker.lock
+        if (-not (Test-SystemWorkerLockFree)) {
+            Release-InitSyncLocks
+            if ($IfPending) { exit 0 }
+            Write-Warning "[WARN] A previous SYSTEM WinShengInit worker is still running (system_worker.lock held); refusing concurrent execution."
+            exit 1618
+        }
+    } catch {
+        Release-InitSyncLocks
+        Write-Error "[ERROR] Failed to acquire WinSheng synchronization mutexes (fail-closed): $($_.Exception.Message)"
+        exit 1618
+    }
+    if ($IfPending) {
+        try {
+            if (-not (Test-PendingFlagStrict)) {
+                Release-InitSyncLocks
+                exit 0
+            }
+        } catch {
+            Write-Ckpt "PENDING_CHECK_ERR runId=$RunId err=$($_.Exception.Message)"
+            Release-InitSyncLocks
+            exit 1
+        }
+    }
+}
+
 $curIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $curSid      = $curIdentity.User.Value
 $isSystem    = ($curSid -eq 'S-1-5-18')
 $isAdmin     = ([Security.Principal.WindowsPrincipal]$curIdentity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
+# Initialize script-scoped error/status counters BEFORE SYSTEM delegation so pre-fallback errors are never lost.
+$script:PendingFileReboot = $false
+$script:FileUpdateErrors  = 0
+$script:CriticalErrors    = 0
+$script:ActiveSanPolicy   = $null
+$script:UfsPinnedSummary  = ''
+
+function Convert-TaskResultToExitCode($RawResult) {
+    if ($null -eq $RawResult) { return 1 }
+    try {
+        $u = [uint64]$RawResult
+        if ($u -eq 0) { return 0 }
+        if ($u -le [uint64][int]::MaxValue) { return [int]$u }
+        return 1
+    } catch {
+        return 1
+    }
+}
+
+function Get-SystemChildProcesses([string]$TargetRunId) {
+    try {
+        $procs = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction Stop |
+            Where-Object { $_.CommandLine -and $_.CommandLine -like '*-RunAsSystemInternal*' -and $_.CommandLine -like "*$TargetRunId*" })
+        return @{ Ok = $true; Procs = $procs; Error = $null }
+    } catch {
+        return @{ Ok = $false; Procs = @(); Error = $_.Exception.Message }
+    }
+}
+
+function Get-SystemTaskState([string]$TaskName) {
+    try {
+        $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+        try {
+            $info = Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction Stop
+            return @{ Ok = $true; Exists = $true; InfoOk = $true; State = [string]$task.State; Task = $task; Info = $info; Error = $null }
+        } catch {
+            return @{ Ok = $false; Exists = $true; InfoOk = $false; State = [string]$task.State; Task = $task; Info = $null; Error = "TaskInfo query failed: $($_.Exception.Message)" }
+        }
+    } catch {
+        $msg = $_.Exception.Message
+        $fqid = $_.FullyQualifiedErrorId
+        $isNotFound = $false
+        if ($fqid -and $fqid -like '*CmdletizationQuery_NotFound_TaskName*') {
+            $isNotFound = $true
+        }
+        try {
+            if ($_.Exception -is [Microsoft.Management.Infrastructure.CimException] -and
+                $_.Exception.NativeErrorCode -eq [Microsoft.Management.Infrastructure.NativeErrorCode]::NotFound -and
+                ($fqid -like '*MSFT_ScheduledTask*' -or $fqid -like '*Get-ScheduledTask*')) {
+                $isNotFound = $true
+            }
+        } catch {}
+        if ($isNotFound) {
+            return @{ Ok = $true; Exists = $false; InfoOk = $true; State = 'Absent'; Task = $null; Info = $null; Error = $null }
+        }
+        return @{ Ok = $false; Exists = $true; InfoOk = $false; State = 'Unknown'; Task = $null; Info = $null; Error = $msg }
+    }
+}
+
+function Unregister-SystemTaskStrict {
+    param(
+        [string]$TaskName,
+        [switch]$RequirePresent,
+        [Nullable[datetime]]$RejectRunSince = $null
+    )
+    $st = Get-SystemTaskState $TaskName
+    if (-not $st.Ok -and -not $st.Exists) {
+        return @{ Ok = $false; Error = "Task lookup failed: $($st.Error)" }
+    }
+    if ($st.Ok -and -not $st.Exists) {
+        if ($RequirePresent) {
+            return @{ Ok = $false; Error = "Task '$TaskName' unexpectedly vanished before unregister" }
+        }
+        return @{ Ok = $true; Error = $null }
+    }
+    if ($null -ne $RejectRunSince) {
+        if ((-not $st.Ok) -or
+            ($st.State -eq 'Running') -or
+            ($st.State -eq 'Queued') -or
+            ($st.InfoOk -and $st.Info -and $st.Info.LastRunTime -ge $RejectRunSince)) {
+            return @{ Ok = $false; Error = "Task '$TaskName' showed activity or unverifiable state before unregister (state=$($st.State))" }
+        }
+    }
+    try {
+        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
+    } catch {
+        return @{ Ok = $false; Error = $_.Exception.Message }
+    }
+    $post = Get-SystemTaskState $TaskName
+    if (-not $post.Ok -or $post.Exists) {
+        return @{ Ok = $false; Error = "Task '$TaskName' still present or unverifiable after unregister ($($post.Error))" }
+    }
+    return @{ Ok = $true; Error = $null }
+}
+
+function Test-StrictJsonInt {
+    param($Obj, [string]$PropName, [ref]$OutVal)
+    if ($null -eq $Obj -or -not ($Obj -is [psobject])) { return $false }
+    $prop = $Obj.PSObject.Properties[$PropName]
+    if ($null -eq $prop) { return $false }
+    $v = $prop.Value
+    if ($null -eq $v -or $v -is [bool]) { return $false }
+    if ($v -is [int] -or $v -is [long] -or $v -is [int16] -or $v -is [byte]) {
+        $lv = [long]$v
+        if ($lv -lt [int]::MinValue -or $lv -gt [int]::MaxValue) { return $false }
+        $OutVal.Value = [int]$lv
+        return $true
+    }
+    return $false
+}
+
+function Mirror-InitLogsToWinstage {
+    foreach ($drv in @('D','E','F','G','H','I','J','K','L','M','N','O','P','Q','R','S','T','U','V','W','Y','Z')) {
+        if ((Test-Path "${drv}:\winsheng_pe_install.log") -or
+            (Test-Path "${drv}:\winsheng_pe_update_drivers.log") -or
+            (Test-Path "${drv}:\WinShengPeDrivers.id") -or
+            (Test-Path "${drv}:\WinShengDiag")) {
+            try {
+                $outDiag = Join-Path "${drv}:" 'WinShengDiag'
+                New-Item -ItemType Directory -Force -Path $outDiag -ErrorAction Stop | Out-Null
+                $files = Get-ChildItem -LiteralPath $LogDir -File -ErrorAction Stop |
+                    Where-Object { $_.Name -ne 'system_worker.lock' }
+                foreach ($f in $files) {
+                    Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $outDiag $f.Name) -Force -ErrorAction Stop
+                }
+                return "${drv}:"
+            } catch {
+                Write-Ckpt "MIRROR_WINSTAGE_ERR drv=${drv}: err=$($_.Exception.Message)"
+                continue
+            }
+        }
+    }
+    return $null
+}
+
+function Confirm-SystemTaskDisarmedForInlineFallback {
+    param(
+        [string]$TaskName,
+        [string]$TargetRunId,
+        [datetime]$LaunchTime,
+        [string]$RunResultPath,
+        [bool]$StartAttempted
+    )
+    $ts0 = Get-SystemTaskState $TaskName
+    if (-not $ts0.Ok) {
+        return @{ Safe = $false; Reason = "initial_task_query_failed: $($ts0.Error)" }
+    }
+    if ($StartAttempted -and -not $ts0.Exists) {
+        return @{ Safe = $false; Reason = "task_absent_after_start_attempt" }
+    }
+    if (($ts0.State -eq 'Running') -or
+        ($ts0.State -eq 'Queued') -or
+        ($ts0.InfoOk -and $ts0.Info -and $ts0.Info.LastRunTime -ge $LaunchTime)) {
+        return @{ Safe = $false; Reason = "initial_snapshot_activity (state=$($ts0.State))" }
+    }
+    if ($ts0.Exists) {
+        try {
+            Disable-ScheduledTask -TaskName $TaskName -ErrorAction Stop | Out-Null
+        } catch {
+            return @{ Safe = $false; Reason = "task_disable_failed: $($_.Exception.Message)" }
+        }
+    }
+    $tsPre = Get-SystemTaskState $TaskName
+    $psPre = Get-SystemChildProcesses $TargetRunId
+    $lockHeldPre = -not (Test-SystemWorkerLockFree)
+    if ((-not $tsPre.Ok) -or
+        ($StartAttempted -and -not $tsPre.Exists) -or
+        ($tsPre.State -eq 'Running') -or
+        ($tsPre.State -eq 'Queued') -or
+        ($tsPre.InfoOk -and $tsPre.Info -and $tsPre.Info.LastRunTime -ge $LaunchTime) -or
+        (-not $psPre.Ok) -or
+        ($psPre.Procs.Count -gt 0) -or
+        $lockHeldPre -or
+        (Test-Path -LiteralPath $RunResultPath)) {
+        return @{ Safe = $false; Reason = "late_activity_detected (state=$($tsPre.State) lockHeld=$lockHeldPre procs=$($psPre.Procs.Count))" }
+    }
+    $disarm = Unregister-SystemTaskStrict -TaskName $TaskName -RequirePresent:$StartAttempted -RejectRunSince $LaunchTime
+    if (-not $disarm.Ok) {
+        return @{ Safe = $false; Reason = "disarm_failed: $($disarm.Error)" }
+    }
+    $psPost = Get-SystemChildProcesses $TargetRunId
+    if ((-not (Test-SystemWorkerLockFree)) -or (Test-Path -LiteralPath $RunResultPath) -or (-not $psPost.Ok) -or ($psPost.Procs.Count -gt 0)) {
+        return @{ Safe = $false; Reason = "postdisarm_activity_detected" }
+    }
+    return @{ Safe = $true; Reason = $null }
+}
+
+function Write-FailureResultStrict([string]$Path, [string]$TargetRunId, [int]$Rc, [int]$FileErrs, [int]$CritErrs, [bool]$PendReboot, $SanPol, [string]$UfsSum) {
+    try {
+        $payload = [ordered]@{
+            RunId          = $TargetRunId
+            Timestamp      = (Get-Date -Format 's')
+            ExitCode       = $Rc
+            FileErrors     = $FileErrs
+            CriticalErrors = $CritErrs
+            PendingReboot  = $PendReboot
+            SanPolicy      = $SanPol
+            UfsPinned      = $UfsSum
+        } | ConvertTo-Json -Depth 3
+        Set-Content -LiteralPath $Path -Value $payload -Encoding UTF8 -ErrorAction Stop
+        return $true
+    } catch {
+        Write-Ckpt "RESULT_JSON_WRITE_ERR runId=$TargetRunId err=$($_.Exception.Message)"
+        Write-Warning "[WARN] Failed writing failure ResultJson '$Path': $($_.Exception.Message)"
+        if (Test-Path -LiteralPath $Path) {
+            try {
+                Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
+            } catch {
+                Write-Ckpt "RESULT_JSON_DELETE_ERR runId=$TargetRunId err=$($_.Exception.Message)"
+                Write-Warning "[WARN] Failed removing stale ResultJson '$Path': $($_.Exception.Message)"
+            }
+        }
+        return $false
+    }
+}
+
 # FirstLogonCommands (fresh install) runs under the new local user account, not LocalSystem.
-# Re-launch once as NT AUTHORITY\SYSTEM so Enum\* USB3/PCIe keys, Services\USB, and TrustedInstaller
-# files all have full privileges. Propagates the SYSTEM child exit code and falls back inline ONLY
-# if Task Scheduler could not launch the child at all.
+# Re-launch once as NT AUTHORITY\SYSTEM (always with -NoReboot so the parent strictly confirms
+# child exit AND task disarm before releasing sync locks or rebooting). Propagates the SYSTEM
+# child exit code and falls back inline ONLY if Task Scheduler could not launch the child at all.
 if (-not $isSystem -and -not $RunAsSystemInternal -and $isAdmin) {
     $taskName = 'WinShengInitSystem'
     $launchTime = (Get-Date).AddSeconds(-2)
     $delegatedStarted = $false
     $delegatedDone = $false
+    $startAttempted = $false
     $delegatedRc = 1
+    $taskLastRc = $null
     try {
         $scriptPath = $MyInvocation.MyCommand.Path
         if (-not $scriptPath) { $scriptPath = 'C:\WinSheng\WinShengInit.ps1' }
-        $argList = "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$scriptPath`" -RunAsSystemInternal -RunId `"$RunId`""
-        if ($NoReboot) { $argList += ' -NoReboot' }
+        # Always pass -NoReboot to the SYSTEM child so parent owns task disarm & reboot gating.
+        $argList = "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$scriptPath`" -RunAsSystemInternal -NoReboot -RunId `"$RunId`""
         $action    = New-ScheduledTaskAction -Execute 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -Argument $argList
         $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
         $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 15)
-        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+        $preClean = Unregister-SystemTaskStrict $taskName
+        if (-not $preClean.Ok) { throw "Pre-clean of '$taskName' failed: $($preClean.Error)" }
         Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
         Write-Ckpt "STEP0_RELAUNCH_SYSTEM from=$($curIdentity.Name) sid=$curSid runId=$RunId"
+        $startAttempted = $true
         Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
 
-        # Wait up to 900s (matching the 15-minute ExecutionTimeLimit) for start + terminal completion
+        # Wait up to 900s (matching the 15-minute ExecutionTimeLimit) until BOTH task AND child process are conclusively idle/gone
         $deadline = (Get-Date).AddSeconds(900)
         $startDeadline = (Get-Date).AddSeconds(30)
         while ((Get-Date) -lt $deadline) {
             Start-Sleep -Seconds 2
-            if (Test-Path -LiteralPath $RunResultFile) {
-                $delegatedStarted = $true
-            }
-            $t = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-            $ti = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction SilentlyContinue
-            if ($t -and $t.State -eq 'Running') {
-                $delegatedStarted = $true
+            $ts = Get-SystemTaskState $taskName
+            $ps = Get-SystemChildProcesses $RunId
+            $taskActive = (-not $ts.Ok) -or ($ts.State -eq 'Running') -or ($ts.State -eq 'Queued')
+            $procActive = (-not $ps.Ok) -or ($ps.Procs.Count -gt 0)
+            if ($taskActive -or $procActive) {
+                if (($ts.Exists -and ($ts.State -eq 'Running' -or $ts.State -eq 'Queued')) -or ($ps.Ok -and $ps.Procs.Count -gt 0)) {
+                    $delegatedStarted = $true
+                }
                 continue
             }
-            if ($ti -and $ti.LastRunTime -ge $launchTime) {
+            if ($ts.InfoOk -and $ts.Info -and $ts.Info.LastRunTime -ge $launchTime) {
                 $delegatedStarted = $true
                 $delegatedDone = $true
-                $delegatedRc = [int]$ti.LastTaskResult
+                $taskLastRc = Convert-TaskResultToExitCode $ts.Info.LastTaskResult
+                $delegatedRc = $taskLastRc
                 break
             }
             if (Test-Path -LiteralPath $RunResultFile) {
+                $delegatedStarted = $true
                 $delegatedDone = $true
                 break
             }
             if (-not $delegatedStarted -and (Get-Date) -ge $startDeadline) {
                 break
             }
-            if (-not $t) {
+            if (-not $ts.Exists) {
                 break
             }
         }
 
-        $stillRunning = $false
-        $tFinal = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-        if ($tFinal -and $tFinal.State -eq 'Running') {
-            $stillRunning = $true
-        } else {
-            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+        $tsFinal = Get-SystemTaskState $taskName
+        $psFinal = Get-SystemChildProcesses $RunId
+        $workerLockHeld = -not (Test-SystemWorkerLockFree)
+        $stillRunning = (-not $tsFinal.Ok) -or ($tsFinal.State -eq 'Running') -or ($tsFinal.State -eq 'Queued') -or (-not $psFinal.Ok) -or ($psFinal.Procs.Count -gt 0) -or $workerLockHeld
+        if ($tsFinal.Ok -and $tsFinal.InfoOk -and $tsFinal.Info -and $tsFinal.Info.LastRunTime -ge $launchTime) {
+            $delegatedStarted = $true
+            $taskLastRc = Convert-TaskResultToExitCode $tsFinal.Info.LastTaskResult
+            if (-not $stillRunning) {
+                $delegatedDone = $true
+            }
+        }
+        if ($workerLockHeld -or ($psFinal.Ok -and $psFinal.Procs.Count -gt 0)) {
+            $delegatedStarted = $true
         }
 
+        if ($stillRunning) {
+            Write-Ckpt "STEP0_RELAUNCH_SYSTEM_TIMEOUT runId=$RunId taskState=$($tsFinal.State) procOk=$($psFinal.Ok) procs=$($psFinal.Procs.Count) lockHeld=$workerLockHeld"
+            Write-Warning "[WARN] SYSTEM task '$taskName' timed out or state is unverifiable; terminating task and child process..."
+            $cancelPersisted = Write-CancelMarkerStrict $RunId $CancelRunFile 'timeout'
+            if (-not $cancelPersisted) {
+                Write-Ckpt "STEP0_RELAUNCH_SYSTEM_CANCEL_PERSIST_ERR runId=$RunId"
+                Write-Warning "[WARN] Failed persisting both file and registry cancellation markers for runId=$RunId!"
+            }
+            try { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue } catch {}
+            $confirmedStopped = $false
+            for ($sw = 0; $sw -lt 30; $sw++) {
+                $psKill = Get-SystemChildProcesses $RunId
+                if ($psKill.Ok) {
+                    foreach ($lp in $psKill.Procs) {
+                        Stop-Process -Id $lp.ProcessId -Force -ErrorAction SilentlyContinue
+                    }
+                }
+                Start-Sleep -Seconds 1
+                $tsChk = Get-SystemTaskState $taskName
+                $psChk = Get-SystemChildProcesses $RunId
+                $lockFreeChk = Test-SystemWorkerLockFree
+                if ($tsChk.Ok -and $tsChk.State -ne 'Running' -and $tsChk.State -ne 'Queued' -and $psChk.Ok -and $psChk.Procs.Count -eq 0 -and $lockFreeChk) {
+                    $confirmedStopped = $true
+                    break
+                }
+            }
+            if (-not $confirmedStopped) {
+                Write-Ckpt "STEP0_RELAUNCH_SYSTEM_TIMEOUT_UNCONFIRMED_EXIT runId=$RunId"
+                Write-Warning "[WARN] Could not conclusively confirm SYSTEM child termination after 30s; system_worker.lock and CancelRunFile remain active to block concurrent runs."
+            }
+            # Always retain CancelRunFile permanently for canceled/timed-out runs so no delayed worker can lose cancellation evidence.
+            $toDisarm = Unregister-SystemTaskStrict $taskName
+            if (-not $toDisarm.Ok) {
+                Write-Ckpt "STEP0_RELAUNCH_SYSTEM_TIMEOUT_DISARM_ERR runId=$RunId err=$($toDisarm.Error)"
+                Write-Warning "[WARN] Failed unregistering timed-out task '$taskName': $($toDisarm.Error)"
+            }
+            Remove-Item -LiteralPath $RunResultFile -Force -ErrorAction SilentlyContinue
+            Write-FailureResultStrict $ResultJson $RunId 1460 0 1 $false $null 'timeout' | Out-Null
+            Mirror-InitLogsToWinstage | Out-Null
+            Release-InitSyncLocks
+            exit 1460
+        }
+
+        $childResObj = $null
+        $resultToPersist = $null
         if (Test-Path -LiteralPath $RunResultFile) {
             try {
-                $resObj = Get-Content -LiteralPath $RunResultFile -Raw -ErrorAction Stop | ConvertFrom-Json
-                if ($null -ne $resObj.ExitCode) { $delegatedRc = [int]$resObj.ExitCode }
+                $childResObj = Get-Content -LiteralPath $RunResultFile -Raw -ErrorAction Stop | ConvertFrom-Json
+                $runIdProp = if ($childResObj -is [psobject]) { $childResObj.PSObject.Properties['RunId'] } else { $null }
+                $runIdMatch = ($null -ne $runIdProp -and ($runIdProp.Value -is [string]) -and ($runIdProp.Value -ceq $RunId))
+                $fileRc = 1
+                $hasValidExit = Test-StrictJsonInt $childResObj 'ExitCode' ([ref]$fileRc)
+                $fileErrs = 0
+                $critErrs = 0
+                [void](Test-StrictJsonInt $childResObj 'FileErrors' ([ref]$fileErrs))
+                [void](Test-StrictJsonInt $childResObj 'CriticalErrors' ([ref]$critErrs))
+                $pendProp = if ($childResObj -is [psobject]) { $childResObj.PSObject.Properties['PendingReboot'] } else { $null }
+                $pendBool = ($null -ne $pendProp -and ($pendProp.Value -is [bool]) -and $pendProp.Value)
+                $sanVal   = if ($childResObj -is [psobject] -and $childResObj.PSObject.Properties['SanPolicy']) { $childResObj.SanPolicy } else { $null }
+                $ufsVal   = if ($childResObj -is [psobject] -and $childResObj.PSObject.Properties['UfsPinned'] -and $null -ne $childResObj.UfsPinned) { [string]$childResObj.UfsPinned } else { '' }
+                if (-not $runIdMatch -or -not $hasValidExit) {
+                    $delegatedRc = 1
+                    $resultToPersist = @{ Rc = 1; FileErrs = 0; CritErrs = 1; Pend = $false; San = $null; Ufs = 'invalid_run_result' }
+                } elseif (($null -eq $taskLastRc -or $taskLastRc -ne 0) -and $fileRc -eq 0) {
+                    # Require authoritative task LastTaskResult == 0 (never let ExitCode=0 override missing or non-zero task result!)
+                    $delegatedRc = if ($null -ne $taskLastRc -and $taskLastRc -ne 0) { $taskLastRc } else { 1 }
+                    $resultToPersist = @{ Rc = $delegatedRc; FileErrs = $fileErrs; CritErrs = ($critErrs + 1); Pend = $pendBool; San = $sanVal; Ufs = $ufsVal }
+                } else {
+                    $delegatedRc = $fileRc
+                    $resultToPersist = @{ Rc = $fileRc; FileErrs = $fileErrs; CritErrs = $critErrs; Pend = $pendBool; San = $sanVal; Ufs = $ufsVal }
+                }
+                $delegatedStarted = $true
                 $delegatedDone = $true
-            } catch {}
+            } catch {
+                $delegatedRc = 1
+                $delegatedStarted = $true
+                $delegatedDone = $true
+                $resultToPersist = @{ Rc = 1; FileErrs = 0; CritErrs = 1; Pend = $false; San = $null; Ufs = 'corrupt_result_json' }
+            }
             Remove-Item -LiteralPath $RunResultFile -Force -ErrorAction SilentlyContinue
+        } elseif ($delegatedDone) {
+            # Missing run-specific RunResultFile: NEVER accept success solely from task LastTaskResult==0!
+            $delegatedRc = if ($null -ne $taskLastRc -and $taskLastRc -ne 0) { $taskLastRc } else { 1 }
+            $resultToPersist = @{ Rc = $delegatedRc; FileErrs = 0; CritErrs = 1; Pend = $false; San = $null; Ufs = 'missing_run_result' }
         }
 
         if ($delegatedDone) {
+            # Strictly disarm WinShengInitSystem (NEVER gated on SilentlyContinue) and fail closed if disarm fails!
+            $disarm = Unregister-SystemTaskStrict $taskName
+            if (-not $disarm.Ok) {
+                Write-Ckpt "STEP0_RELAUNCH_SYSTEM_DISARM_ERR runId=$RunId err=$($disarm.Error)"
+                Write-Warning "[WARN] Failed unregistering scheduled task '$taskName': $($disarm.Error)"
+                if (-not (Write-CancelMarkerStrict $RunId $CancelRunFile 'disarm_err')) {
+                    Write-Ckpt "STEP0_RELAUNCH_SYSTEM_CANCEL_PERSIST_ERR runId=$RunId reason=disarm_err"
+                }
+                $delegatedRc = 1
+                $resultToPersist.Rc = 1
+                $resultToPersist.CritErrs = [int]$resultToPersist.CritErrs + 1
+            }
+            if (-not (Write-FailureResultStrict $ResultJson $RunId $resultToPersist.Rc $resultToPersist.FileErrs $resultToPersist.CritErrs $resultToPersist.Pend $resultToPersist.San $resultToPersist.Ufs)) {
+                $delegatedRc = 1
+            }
+            # Clear init_pending.flag ONLY after child completion, task disarm, AND authoritative ResultJson persistence all succeeded
+            if ($delegatedRc -eq 0) {
+                try {
+                    Remove-PendingFlagStrict
+                } catch {
+                    Write-Ckpt "STEP0_RELAUNCH_SYSTEM_PENDING_RM_ERR runId=$RunId err=$($_.Exception.Message)"
+                    $delegatedRc = 1
+                    $resultToPersist.Rc = 1
+                    $resultToPersist.CritErrs = [int]$resultToPersist.CritErrs + 1
+                    Write-FailureResultStrict $ResultJson $RunId $resultToPersist.Rc $resultToPersist.FileErrs $resultToPersist.CritErrs $resultToPersist.Pend $resultToPersist.San $resultToPersist.Ufs | Out-Null
+                }
+            }
             Write-Ckpt "STEP0_RELAUNCH_SYSTEM_DONE runId=$RunId rc=$delegatedRc"
-            if ($script:InitMutexOwned -and $script:InitMutex) { try { $script:InitMutex.ReleaseMutex() } catch {} }
+            $stageDrvP = Mirror-InitLogsToWinstage
+            Release-InitSyncLocks
+            if (-not $NoReboot -and $delegatedRc -eq 0) {
+                $runStressP = $false
+                if ($stageDrvP -and (Test-Path "$stageDrvP\winsheng_e2e_stress.flag")) {
+                    Remove-Item "$stageDrvP\winsheng_e2e_stress.flag" -Force -ErrorAction SilentlyContinue
+                    $runStressP = $true
+                }
+                if (Test-Path 'C:\WinSheng\winsheng_e2e_stress.flag') {
+                    Remove-Item 'C:\WinSheng\winsheng_e2e_stress.flag' -Force -ErrorAction SilentlyContinue
+                    $runStressP = $true
+                }
+                if ($runStressP -and (Test-Path 'C:\WinSheng\WinShengStress.ps1')) {
+                    & 'C:\WinSheng\WinShengStress.ps1' -SoakSeconds 120 -RebootWhenDone
+                } elseif ($runStressP) {
+                    Write-Ckpt "STEP10_REBOOT_STRESS"
+                    & shutdown /r /t 3 /f | Out-Null
+                } else {
+                    Write-Ckpt "STEP10_REBOOT"
+                    Write-Host "[REBOOT] Rebooting device in 5s so WCN7850 Wi-Fi PCIe/DMA, USB3, and driver settings take effect..."
+                    & shutdown /r /t 5 /f /c 'WinSheng: Applying Wi-Fi PCIe/DMA, USB3, and driver settings' | Out-Null
+                }
+            } elseif (-not $NoReboot -and $delegatedRc -ne 0) {
+                Write-Ckpt "STEP10_SKIP_REBOOT_ON_ERR rc=$delegatedRc"
+                Write-Warning "[WARN] Suppressing automatic reboot because WinShengInit reported errors (rc=$delegatedRc); inspect $LogDir."
+            }
             exit $delegatedRc
         }
-        if ($stillRunning) {
-            Write-Ckpt "STEP0_RELAUNCH_SYSTEM_TIMEOUT runId=$RunId"
-            Write-Warning "[WARN] SYSTEM task '$taskName' is still running after timeout; NOT launching duplicate inline run."
-            if ($script:InitMutexOwned -and $script:InitMutex) { try { $script:InitMutex.ReleaseMutex() } catch {} }
-            exit 1460
+        if ($delegatedStarted) {
+            # Task was observed running/queued but vanished without producing a valid completion state:
+            # NEVER fall back to duplicate inline Administrator execution!
+            Write-Ckpt "STEP0_RELAUNCH_SYSTEM_VANISHED runId=$RunId"
+            Write-Warning "[WARN] SYSTEM task '$taskName' started but disappeared without completing cleanly; refusing duplicate inline execution!"
+            if (-not (Write-CancelMarkerStrict $RunId $CancelRunFile 'task_vanished')) {
+                Write-Ckpt "STEP0_RELAUNCH_SYSTEM_CANCEL_PERSIST_ERR runId=$RunId reason=task_vanished"
+            }
+            Unregister-SystemTaskStrict $taskName | Out-Null
+            Remove-Item -LiteralPath $RunResultFile -Force -ErrorAction SilentlyContinue
+            Write-FailureResultStrict $ResultJson $RunId 1 0 1 $false $null 'task_vanished' | Out-Null
+            Mirror-InitLogsToWinstage | Out-Null
+            Release-InitSyncLocks
+            exit 1
+        }
+        $fallbackCheck = Confirm-SystemTaskDisarmedForInlineFallback -TaskName $taskName -TargetRunId $RunId -LaunchTime $launchTime -RunResultPath $RunResultFile -StartAttempted $startAttempted
+        if (-not $fallbackCheck.Safe) {
+            Write-Ckpt "STEP0_RELAUNCH_SYSTEM_NOSTART_ABORT runId=$RunId reason=$($fallbackCheck.Reason)"
+            Write-Warning "[WARN] Refusing duplicate inline execution because SYSTEM task disarm/inactivity could not be proven ($($fallbackCheck.Reason))!"
+            if (-not (Write-CancelMarkerStrict $RunId $CancelRunFile 'nostart_abort')) {
+                Write-Ckpt "STEP0_RELAUNCH_SYSTEM_CANCEL_PERSIST_ERR runId=$RunId reason=nostart_abort"
+            }
+            try { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue } catch {}
+            Unregister-SystemTaskStrict $taskName | Out-Null
+            Remove-Item -LiteralPath $RunResultFile -Force -ErrorAction SilentlyContinue
+            Write-FailureResultStrict $ResultJson $RunId 1 0 1 $false $null 'disarm_unconfirmed' | Out-Null
+            Mirror-InitLogsToWinstage | Out-Null
+            Release-InitSyncLocks
+            exit 1
         }
         Write-Ckpt "STEP0_RELAUNCH_SYSTEM_NOSTART runId=$RunId"
-        Write-Warning "[WARN] SYSTEM task did not start within 30s; falling back to inline Administrator execution."
+        Write-Warning "[WARN] SYSTEM task did not start within 30s (cleanly disarmed); falling back to inline Administrator execution."
     } catch {
-        Write-Ckpt "STEP0_RELAUNCH_SYSTEM_FALLBACK err=$($_.Exception.Message)"
-        Write-Warning "[WARN] Could not re-launch as SYSTEM ($($_.Exception.Message)); continuing as $($curIdentity.Name)"
+        $catchMsg = $_.Exception.Message
+        if ($delegatedStarted) {
+            Write-Ckpt "STEP0_RELAUNCH_SYSTEM_POSTSTART_ERR runId=$RunId err=$catchMsg"
+            Write-Warning "[WARN] Exception after SYSTEM child already started ($catchMsg); refusing duplicate inline execution!"
+            if (-not (Write-CancelMarkerStrict $RunId $CancelRunFile 'poststart_err')) {
+                Write-Ckpt "STEP0_RELAUNCH_SYSTEM_CANCEL_PERSIST_ERR runId=$RunId reason=poststart_err"
+            }
+            Unregister-SystemTaskStrict $taskName | Out-Null
+            Remove-Item -LiteralPath $RunResultFile -Force -ErrorAction SilentlyContinue
+            Write-FailureResultStrict $ResultJson $RunId 1 0 1 $false $null 'delegation_error' | Out-Null
+            Mirror-InitLogsToWinstage | Out-Null
+            Release-InitSyncLocks
+            exit 1
+        }
+        $catchFallback = Confirm-SystemTaskDisarmedForInlineFallback -TaskName $taskName -TargetRunId $RunId -LaunchTime $launchTime -RunResultPath $RunResultFile -StartAttempted $startAttempted
+        if (-not $catchFallback.Safe) {
+            Write-Ckpt "STEP0_RELAUNCH_SYSTEM_CATCH_ABORT runId=$RunId err=$catchMsg reason=$($catchFallback.Reason)"
+            Write-Warning "[WARN] SYSTEM launch failed ($catchMsg) and disarm/inactivity could not be proven ($($catchFallback.Reason)); refusing duplicate inline execution!"
+            if (-not (Write-CancelMarkerStrict $RunId $CancelRunFile 'catch_abort')) {
+                Write-Ckpt "STEP0_RELAUNCH_SYSTEM_CANCEL_PERSIST_ERR runId=$RunId reason=catch_abort"
+            }
+            try { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue } catch {}
+            Unregister-SystemTaskStrict $taskName | Out-Null
+            Remove-Item -LiteralPath $RunResultFile -Force -ErrorAction SilentlyContinue
+            Write-FailureResultStrict $ResultJson $RunId 1 0 1 $false $null 'delegation_disarm_failed' | Out-Null
+            Mirror-InitLogsToWinstage | Out-Null
+            Release-InitSyncLocks
+            exit 1
+        }
+        Write-Ckpt "STEP0_RELAUNCH_SYSTEM_FALLBACK err=$catchMsg"
+        Write-Warning "[WARN] Could not re-launch as SYSTEM ($catchMsg; cleanly disarmed); continuing as $($curIdentity.Name)"
     }
 }
 
@@ -303,17 +1030,28 @@ function Install-ProtectedFile {
     }
 }
 
-$script:PendingFileReboot = $false
-$script:FileUpdateErrors  = 0
-$script:CriticalErrors    = 0
-$script:ActiveSanPolicy   = $null
-$script:UfsPinnedSummary  = ''
-
 Write-Ckpt "STEP0_START user=$($curIdentity.Name) sid=$curSid runId=$RunId"
-# Immediately disarm the one-shot LocalSystem boot service, pending flag, & RunOnce so init can never loop
-Remove-Item -LiteralPath $PendingFlag -Force -ErrorAction SilentlyContinue
-reg delete "HKLM\SYSTEM\CurrentControlSet\Services\WinShengInit" /f 2>$null | Out-Null
-Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce' -Name '!WinShengDriverUpdate','WinShengDriverUpdate','!WinShengTelemetry' -ErrorAction SilentlyContinue
+# Immediately disarm the one-shot LocalSystem boot service & RunOnce so init can never reboot-loop.
+# Keep $PendingFlag until STEP9_DONE succeeds cleanly so interrupted/failed runs remain diagnosable.
+if (Test-Path -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\WinShengInit') {
+    & reg.exe delete "HKLM\SYSTEM\CurrentControlSet\Services\WinShengInit" /f 2>&1 | Out-Null
+    if ((Test-Path -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\WinShengInit')) {
+        $script:CriticalErrors++
+        Write-Warning "[WARN] Failed to disarm HKLM\...\Services\WinShengInit boot service key."
+    }
+}
+foreach ($roName in @('!WinShengDriverUpdate', 'WinShengDriverUpdate', '!WinShengTelemetry')) {
+    $roPath = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce'
+    $roVal = Get-ItemProperty -LiteralPath $roPath -Name $roName -ErrorAction SilentlyContinue
+    if ($null -ne $roVal) {
+        try {
+            Remove-ItemProperty -LiteralPath $roPath -Name $roName -ErrorAction Stop
+        } catch {
+            $script:CriticalErrors++
+            Write-Warning "[WARN] Failed to disarm RunOnce entry '$roName': $($_.Exception.Message)"
+        }
+    }
+}
 Start-Transcript -Path $InitLog -Append
 
 Write-Host "=== WinSheng Unattended Init (Xiaomi Pad 6S Pro / SM8550) ==="
@@ -344,13 +1082,28 @@ bcdedit /set testsigning on | Out-Null
 if (Test-Path 'C:\WinSheng\tools\WinShengGptFix.exe') {
     $gfRes = Install-ProtectedFile -Source 'C:\WinSheng\tools\WinShengGptFix.exe' -Destination 'C:\Windows\System32\WinShengGptFix.exe'
     if ($gfRes.Status -eq 'Failed') {
+        $script:CriticalErrors++
         Write-Warning "[WARN] Failed updating WinShengGptFix.exe: $($gfRes.Error)"
     }
 }
+$gptFixBin = $null
 if (Test-Path 'C:\Windows\System32\WinShengGptFix.exe') {
-    & 'C:\Windows\System32\WinShengGptFix.exe'
+    $gptFixBin = 'C:\Windows\System32\WinShengGptFix.exe'
 } elseif (Test-Path 'C:\WinSheng\tools\WinShengGptFix.exe') {
-    & 'C:\WinSheng\tools\WinShengGptFix.exe'
+    $gptFixBin = 'C:\WinSheng\tools\WinShengGptFix.exe'
+}
+if ($gptFixBin) {
+    & $gptFixBin
+    $gptRc = $LASTEXITCODE
+    if ($gptRc -ne 0) {
+        $script:CriticalErrors++
+        Write-Ckpt "STEP1_GPTFIX_ERR rc=$gptRc bin=$gptFixBin"
+        Write-Warning "[WARN] WinShengGptFix.exe returned non-zero rc=$gptRc"
+    }
+} else {
+    $script:CriticalErrors++
+    Write-Ckpt "STEP1_GPTFIX_MISSING"
+    Write-Warning "[WARN] WinShengGptFix.exe missing from System32 and C:\WinSheng\tools!"
 }
 $gptGuardPs1 = 'C:\WinSheng\Configure-GptGuard.ps1'
 if ((Test-Path $gptGuardPs1) -and (Test-Path 'C:\WinSheng\drivers\WinShengGptGuard\WinShengGptGuard.sys')) {
@@ -442,8 +1195,13 @@ if (Test-Path 'C:\WinSheng\umd') {
     }
     $mft = 'C:\Windows\System32\WinQcomIrisMft.dll'
     if (Test-Path $mft) {
-        Start-Process -FilePath 'C:\Windows\System32\regsvr32.exe' -ArgumentList '/s', $mft -Wait -NoNewWindow
-        Write-Host "[MFT] Registered 64-bit WinQcomIrisMft.dll (SM8550 Iris v3 H.264/HEVC/VP9/AV1)"
+        $pMft = Start-Process -FilePath 'C:\Windows\System32\regsvr32.exe' -ArgumentList '/s', $mft -Wait -NoNewWindow -PassThru
+        if ($pMft.ExitCode -ne 0) {
+            $script:CriticalErrors++
+            Write-Warning "[ERROR][MFT] regsvr32 failed for 64-bit WinQcomIrisMft.dll (rc=$($pMft.ExitCode))"
+        } else {
+            Write-Host "[MFT] Registered 64-bit WinQcomIrisMft.dll (SM8550 Iris v3 H.264/HEVC/VP9/AV1)"
+        }
     }
     Write-Host "[UMD] Verified 64-bit ARM64X D3D11/D3D12/Vulkan/OpenGL/Iris UMDs in System32 (copied=$u64Copied replaced=$u64Replaced scheduled=$u64Scheduled skipped=$u64Skipped failed=$u64Failed)"
 }
@@ -470,8 +1228,13 @@ if (Test-Path 'C:\WinSheng\umd_x86') {
     }
     $mft32 = 'C:\Windows\SysWOW64\WinQcomIrisMft_x86.dll'
     if (Test-Path $mft32) {
-        Start-Process -FilePath 'C:\Windows\SysWOW64\regsvr32.exe' -ArgumentList '/s', $mft32 -Wait -NoNewWindow
-        Write-Host "[MFT] Registered 32-bit WOW64 WinQcomIrisMft_x86.dll"
+        $pMft32 = Start-Process -FilePath 'C:\Windows\SysWOW64\regsvr32.exe' -ArgumentList '/s', $mft32 -Wait -NoNewWindow -PassThru
+        if ($pMft32.ExitCode -ne 0) {
+            $script:CriticalErrors++
+            Write-Warning "[ERROR][MFT] regsvr32 failed for 32-bit WinQcomIrisMft_x86.dll (rc=$($pMft32.ExitCode))"
+        } else {
+            Write-Host "[MFT] Registered 32-bit WOW64 WinQcomIrisMft_x86.dll"
+        }
     }
     Write-Host "[UMD] Verified 32-bit x86 WOW64 D3D11/D3D12/Vulkan/OpenGL/Iris UMDs in SysWOW64 (copied=$u32Copied replaced=$u32Replaced scheduled=$u32Scheduled skipped=$u32Skipped failed=$u32Failed)"
 }
@@ -639,6 +1402,41 @@ if (($vHcIdle -ne 1) -or ($vHub3Lpm -ne 1) -or ($usbWdfTotal -gt 0 -and $usbWdfO
 #     NOTE: Wait for complete UFS LUN enumeration (all 5 non-boot LUNs on SM8550 sheng, or
 #     stable multi-LUN count) so an early-boot partial snapshot can NEVER prematurely unlock OnlineAll.
 Write-Ckpt "STEP5E_SAN_USB"
+function Set-RestrictiveSanFallback([string]$Reason) {
+    $regFallbackOk = $false
+    try {
+        & reg.exe add "HKLM\SYSTEM\CurrentControlSet\Services\partmgr\Parameters" /v SanPolicy /t REG_DWORD /d 4 /f 2>&1 | Out-Null
+        if ($LASTEXITCODE -eq 0) { $regFallbackOk = $true }
+    } catch {}
+    $liveFallbackOk = $false
+    try {
+        Set-StorageSetting -NewDiskPolicy OfflineInternal -ErrorAction Stop
+        $liveRead = (Get-StorageSetting -ErrorAction Stop).NewDiskPolicy
+        if ([string]$liveRead -eq 'OfflineInternal') { $liveFallbackOk = $true }
+    } catch {
+        try {
+            "san policy=OfflineInternal" | diskpart 2>&1 | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                $liveRead = $null
+                try { $liveRead = (Get-StorageSetting -ErrorAction Stop).NewDiskPolicy } catch {}
+                if ([string]$liveRead -eq 'OfflineInternal') {
+                    $liveFallbackOk = $true
+                } else {
+                    $dpSan = ("san" | diskpart 2>&1) -join "`n"
+                    if ($LASTEXITCODE -eq 0 -and ($dpSan -match 'Offline Internal|OfflineInternal')) { $liveFallbackOk = $true }
+                }
+            }
+        } catch {}
+    }
+    $curSanReg = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\partmgr\Parameters' -Name SanPolicy -ErrorAction SilentlyContinue).SanPolicy
+    $script:ActiveSanPolicy = if ($null -ne $curSanReg) { [int]$curSanReg } else { -1 }
+    if ((-not $regFallbackOk) -or ($curSanReg -ne 4) -or (-not $liveFallbackOk)) {
+        $script:CriticalErrors++
+        Write-Warning "[ERROR][SAN] Restrictive SanPolicy=4 fallback verification failed ($Reason; regOk=$regFallbackOk curSanReg=$curSanReg liveOk=$liveFallbackOk)."
+    } else {
+        Write-Warning "[WARN][SAN] Enforced verified SanPolicy=4 (OfflineInternal, liveReadback=OfflineInternal): $Reason"
+    }
+}
 try {
     $expectedNonBootLuns = 5
     $ufsAll = @()
@@ -664,7 +1462,15 @@ try {
         Start-Sleep -Seconds 1
     }
 
+    function Get-UfsDiskIdentity([object]$Disk) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$Disk.UniqueId)) {
+            return "$($Disk.Number):$($Disk.UniqueId)"
+        }
+        return "$($Disk.Number):$($Disk.Path)"
+    }
+
     $ufsPinned = 0
+    $beforeIds = @($ufsNonBoot | ForEach-Object { Get-UfsDiskIdentity $_ } | Sort-Object)
     foreach ($d in $ufsNonBoot) {
         $diskNum = [int]$d.Number
         $persistOk = $false
@@ -694,14 +1500,27 @@ try {
         Start-Sleep -Milliseconds 300
     }
 
-    # Re-enumerate after cache refresh to confirm no extra unpinned non-boot UFS LUN appeared
-    $ufsNonBootAfter = @(Get-Disk -ErrorAction SilentlyContinue | Where-Object { (($_.BusType -eq 'UFS') -or ($_.BusType -eq 19)) -and (-not $_.IsBoot) -and (-not $_.IsSystem) })
+    # Re-enumerate after cache refresh and enforce strict before/after disk-set equality AND live
+    # attribute re-verification on every disk (never accept mismatched or shrinking enumerations).
+    $ufsNonBootAfter = @(Get-Disk -ErrorAction Stop | Where-Object { (($_.BusType -eq 'UFS') -or ($_.BusType -eq 19)) -and (-not $_.IsBoot) -and (-not $_.IsSystem) })
+    $afterIds = @($ufsNonBootAfter | ForEach-Object { Get-UfsDiskIdentity $_ } | Sort-Object)
+    $setsMatch = ($ufsNonBoot.Count -eq $ufsNonBootAfter.Count) -and (($beforeIds -join '|') -eq ($afterIds -join '|'))
+    $afterVerified = 0
+    foreach ($da in $ufsNonBootAfter) {
+        [int64]$attrsAfter = 0
+        $grcAfter = [WinSheng.InitNativeOps]::GetDiskAttributes([int]$da.Number, [ref]$attrsAfter)
+        if (($grcAfter -eq 0) -and (($attrsAfter -band 3) -eq 3)) {
+            $afterVerified++
+        }
+    }
     $allNonBootCount = [math]::Max($ufsNonBoot.Count, $ufsNonBootAfter.Count)
-    $completeUfsInventory = ($allNonBootCount -ge $expectedNonBootLuns) -and ($ufsPinned -eq $allNonBootCount)
-    $preserveExistingUpgrade = ($prevSanPolicy -eq 1) -and ($allNonBootCount -gt 0) -and ($ufsPinned -eq $allNonBootCount)
+    $completeUfsInventory = $setsMatch -and
+        ($ufsNonBootAfter.Count -ge $expectedNonBootLuns) -and
+        ($ufsPinned -eq $ufsNonBoot.Count) -and
+        ($afterVerified -eq $ufsNonBootAfter.Count)
 
     $activeSanPolicy = if ($prevSanPolicy -eq 1) { 1 } else { 4 }
-    if ($completeUfsInventory -or $preserveExistingUpgrade) {
+    if ($completeUfsInventory) {
         $regOk = $false
         & reg.exe add "HKLM\SYSTEM\CurrentControlSet\Services\partmgr\Parameters" /v SanPolicy /t REG_DWORD /d 1 /f 2>&1 | Out-Null
         if ($LASTEXITCODE -eq 0) { $regOk = $true }
@@ -714,23 +1533,21 @@ try {
             if ($LASTEXITCODE -eq 0) { $liveOk = $true }
         }
         $curSanReg = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\partmgr\Parameters' -Name SanPolicy -ErrorAction SilentlyContinue).SanPolicy
-        if ($regOk -and $curSanReg -eq 1) {
+        if ($regOk -and $curSanReg -eq 1 -and $liveOk) {
             $activeSanPolicy = 1
-            Write-Host "[SAN] Pinned $ufsPinned/$allNonBootCount non-boot UFS LUNs persistently Offline+ReadOnly (IOCTL verified); SanPolicy=1 (OnlineAll, live=$liveOk) active for USB fixed disks."
+            Write-Host "[SAN] Pinned $afterVerified/$($ufsNonBootAfter.Count) non-boot UFS LUNs persistently Offline+ReadOnly (strict set & IOCTL verified); SanPolicy=1 (OnlineAll, live=True) active for USB fixed disks."
         } else {
-            $activeSanPolicy = [int]$curSanReg
             $script:CriticalErrors++
-            Write-Warning "[WARN][SAN] Failed verifying SanPolicy=1 write (regOk=$regOk curSanReg=$curSanReg liveOk=$liveOk)."
+            Set-RestrictiveSanFallback "Failed verifying SanPolicy=1 write/live apply (regOk=$regOk curSanReg=$curSanReg liveOk=$liveOk)"
+            $activeSanPolicy = $script:ActiveSanPolicy
         }
     } else {
-        # Ensure restrictive fallback if UFS LUNs could not be fully verified
-        & reg.exe add "HKLM\SYSTEM\CurrentControlSet\Services\partmgr\Parameters" /v SanPolicy /t REG_DWORD /d 4 /f 2>&1 | Out-Null
-        $activeSanPolicy = 4
         $script:CriticalErrors++
-        Write-Warning "[WARN][SAN] Kept SanPolicy=4 (OfflineInternal) because non-boot UFS pin count was $ufsPinned/$allNonBootCount (expected >= $expectedNonBootLuns)."
+        Set-RestrictiveSanFallback "UFS inventory verification failed (before=$($ufsNonBoot.Count), after=$($ufsNonBootAfter.Count), setsMatch=$setsMatch, pinned=$ufsPinned, afterVerified=$afterVerified, expected>=$expectedNonBootLuns)"
+        $activeSanPolicy = $script:ActiveSanPolicy
     }
     $script:ActiveSanPolicy = $activeSanPolicy
-    $script:UfsPinnedSummary = "$ufsPinned/$allNonBootCount"
+    $script:UfsPinnedSummary = "$afterVerified/$allNonBootCount"
 
     # Ensure MountMgr automount is enabled (never run automount scrub which forgets existing mount points)
     $noAutoMount = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\mountmgr' -Name NoAutoMount -ErrorAction SilentlyContinue).NoAutoMount
@@ -777,11 +1594,12 @@ try {
             Write-Warning "[WARN][SAN] Could not bring USB Disk $($u.Number) online: $($_.Exception.Message)"
         }
     }
-    Write-Ckpt "STEP5E_SAN_USB_DONE ufsPinned=$ufsPinned/$allNonBootCount sanPolicy=$activeSanPolicy usbOnlined=$usbOnlined noAutoMount=$noAutoMount"
+    Write-Ckpt "STEP5E_SAN_USB_DONE ufsPinned=$afterVerified/$allNonBootCount sanPolicy=$activeSanPolicy usbOnlined=$usbOnlined noAutoMount=$noAutoMount"
 } catch {
     $script:CriticalErrors++
+    Set-RestrictiveSanFallback "STEP5E exception: $($_.Exception.Message)"
     Write-Ckpt "STEP5E_SAN_USB_ERR $($_.Exception.Message)"
-    Write-Warning "[WARN][SAN] USB/SAN setup encountered an error (continuing): $($_.Exception.Message)"
+    Write-Warning "[WARN][SAN] USB/SAN setup encountered an error (continuing after fallback check): $($_.Exception.Message)"
 }
 
 # 4f. Register unified bottom-right ShengControlCenter (WinUI 3) or fallback ShengSurfaceMode tray utility
@@ -802,7 +1620,10 @@ try {
         if ($existingTask -and $existingTask.State -eq 'Running') {
             Stop-ScheduledTask -TaskName $smTask -ErrorAction SilentlyContinue
         }
-        Get-Process ShengSurfaceMode,ShengControlCenter,PresentMon -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Get-Process ShengSurfaceMode,ShengControlCenter -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Get-CimInstance Win32_Process -Filter "Name='PresentMon.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.ExecutablePath -like 'C:\WinSheng\*' } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
         Start-Sleep -Milliseconds 300
 
         # Locale-independent BUILTIN\Users (S-1-5-32-545) with Highest RunLevel (zero-UAC)
@@ -815,7 +1636,13 @@ try {
         Write-Host "[TRAY] Registered WinUI 3 Control Center logon task '$smTask' for $usersGroup -> $ccExe"
         Write-Ckpt "STEP5F_SURFACE_MODE_OK mode=winui3"
         if ($NoReboot -and (Get-Process explorer -ErrorAction SilentlyContinue)) {
-            Start-ScheduledTask -TaskName $smTask -ErrorAction SilentlyContinue
+            try {
+                Start-ScheduledTask -TaskName $smTask -ErrorAction Stop
+            } catch {
+                $script:CriticalErrors++
+                Write-Ckpt "STEP5F_SURFACE_MODE_START_ERR mode=winui3 $($_.Exception.Message)"
+                Write-Warning "[WARN][TRAY] Failed starting Control Center task '$smTask': $($_.Exception.Message)"
+            }
         }
     } elseif ((Test-Path -LiteralPath $smSrc) -or (Test-Path -LiteralPath $smExe)) {
         $needBuild = $false
@@ -862,24 +1689,27 @@ try {
                     '  </asmv3:windowsSettings></asmv3:application>',
                     '</assembly>'
                 ) -join "`r`n"
-                Set-Content -LiteralPath $smManifest -Value $smManifestXml -Encoding UTF8
+                Set-Content -LiteralPath $smManifest -Value $smManifestXml -Encoding UTF8 -ErrorAction Stop
                 $csFiles = @(Get-ChildItem -LiteralPath $smDir -Filter '*.cs' | Sort-Object Name | ForEach-Object { $_.FullName })
                 if ($csFiles.Count -eq 0) { $csFiles = @($smSrc) }
                 $cscOut = & $csc /nologo /platform:anycpu "/win32manifest:$smManifest" /target:winexe /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/out:$tmpExe" @csFiles 2>&1
                 if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tmpExe)) {
                     try {
                         Move-Item -LiteralPath $tmpExe -Destination $smExe -Force -ErrorAction Stop
-                        Set-Content -LiteralPath $smSha -Value $srcHash -Encoding Ascii -NoNewline
+                        Set-Content -LiteralPath $smSha -Value $srcHash -Encoding Ascii -NoNewline -ErrorAction Stop
                         Write-Host "[TRAY] Built unified ShengSurfaceMode.exe from source."
                     } catch {
+                        $script:CriticalErrors++
                         Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue
                         Write-Warning "[WARN][TRAY] Failed replacing ShengSurfaceMode.exe (file locked?): $($_.Exception.Message)"
                     }
                 } else {
+                    $script:CriticalErrors++
                     Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue
                     Write-Warning "[WARN][TRAY] csc.exe build failed (rc=$LASTEXITCODE): $($cscOut -join ' ')"
                 }
             } else {
+                $script:CriticalErrors++
                 Write-Warning "[WARN][TRAY] .NET csc.exe not found; cannot compile ShengSurfaceMode.cs"
             }
         }
@@ -893,7 +1723,7 @@ try {
                 'exePath = fso.GetParentFolderName(WScript.ScriptFullName) & "\ShengSurfaceMode.exe"',
                 'WScript.Quit shell.Run("""" & exePath & """", 0, True)'
             ) -join "`r`n"
-            Set-Content -LiteralPath $smVbs -Value $vbsBody -Encoding Ascii
+            Set-Content -LiteralPath $smVbs -Value $vbsBody -Encoding Ascii -ErrorAction Stop
 
             # Locale-independent BUILTIN\Users (S-1-5-32-545) with Highest RunLevel (zero-UAC)
             # so posture switching (PNP0C60 + HKLM SlatePolicy) works directly from the tray menu.
@@ -906,15 +1736,22 @@ try {
             Write-Host "[TRAY] Registered auto-start logon task '$smTask' for $usersGroup -> $smExe"
             Write-Ckpt "STEP5F_SURFACE_MODE_OK built=$needBuild"
             if ($NoReboot -and (Get-Process explorer -ErrorAction SilentlyContinue)) {
-                Start-ScheduledTask -TaskName $smTask -ErrorAction SilentlyContinue
+                try {
+                    Start-ScheduledTask -TaskName $smTask -ErrorAction Stop
+                } catch {
+                    $script:CriticalErrors++
+                    Write-Ckpt "STEP5F_SURFACE_MODE_START_ERR mode=legacy $($_.Exception.Message)"
+                    Write-Warning "[WARN][TRAY] Failed starting Surface Mode task '$smTask': $($_.Exception.Message)"
+                }
             }
         }
     } else {
         Write-Ckpt "STEP5F_SURFACE_MODE_SKIP"
     }
 } catch {
+    $script:CriticalErrors++
     Write-Ckpt "STEP5F_SURFACE_MODE_ERR $($_.Exception.Message)"
-    Write-Warning "[WARN][TRAY] ShengSurfaceMode setup failed (continuing): $($_.Exception.Message)"
+    Write-Warning "[WARN][TRAY] ShengSurfaceMode setup failed: $($_.Exception.Message)"
 }
 
 # 4f2. Build & auto-register Xiaomi Focus Pen (M80p) pairing, pressure bridge, side buttons, and dock tools
@@ -943,7 +1780,7 @@ try {
             '  </asmv3:windowsSettings></asmv3:application>',
             '</assembly>'
         ) -join "`r`n"
-        Set-Content -LiteralPath $penManifest -Value $penManifestXml -Encoding UTF8
+        Set-Content -LiteralPath $penManifest -Value $penManifestXml -Encoding UTF8 -ErrorAction Stop
 
         $penBuildSpecs = @(
             @{
@@ -999,6 +1836,7 @@ try {
         )
 
         $penBuilt = 0
+        $penBuildErrors = 0
         foreach ($spec in $penBuildSpecs) {
             $srcPath = Join-Path $penDir $spec.Src
             $exePath = Join-Path $penDir $spec.Exe
@@ -1011,6 +1849,10 @@ try {
                 if ((-not (Test-Path -LiteralPath $exePath)) -or ($prevHash -ne $srcHash)) {
                     $needPenBuild = $true
                 }
+            } elseif (-not (Test-Path -LiteralPath $exePath)) {
+                $penBuildErrors++
+                Write-Warning "[ERROR][PEN] Missing both source $($spec.Src) and binary $($spec.Exe) in $penDir"
+                continue
             }
             if ($needPenBuild -and (Test-Path -LiteralPath $cscPen)) {
                 $procBase = [System.IO.Path]::GetFileNameWithoutExtension($spec.Exe)
@@ -1023,18 +1865,50 @@ try {
                 if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tmpOut)) {
                     try {
                         Move-Item -LiteralPath $tmpOut -Destination $exePath -Force -ErrorAction Stop
-                        Set-Content -LiteralPath $shaPath -Value $srcHash -Encoding Ascii -NoNewline
+                        Set-Content -LiteralPath $shaPath -Value $srcHash -Encoding Ascii -NoNewline -ErrorAction Stop
                         $penBuilt++
                         Write-Host "[PEN] Built $($spec.Exe) from source."
                     } catch {
+                        $penBuildErrors++
                         Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue
                         Write-Warning "[WARN][PEN] Failed replacing $($spec.Exe) (file locked?): $($_.Exception.Message)"
                     }
                 } else {
+                    $penBuildErrors++
                     Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue
                     Write-Warning "[WARN][PEN] Failed to compile $($spec.Src) (rc=$LASTEXITCODE): $($cOut -join ' ')"
                 }
+            } elseif ($needPenBuild) {
+                $penBuildErrors++
+                Write-Warning "[WARN][PEN] csc.exe unavailable to compile $($spec.Src)"
             }
+            if (-not (Test-Path -LiteralPath $exePath)) {
+                $penBuildErrors++
+                Write-Warning "[ERROR][PEN] Required Focus Pen binary missing after build stage: $exePath"
+            }
+        }
+        if ($penBuildErrors -gt 0) {
+            $script:CriticalErrors += $penBuildErrors
+        }
+
+        # Ensure M80pKeys Extension INF (side-button HID lower filter + late-pair BLE PM policy) is staged.
+        # If an older manual install left M80pKeys pointing at System32\drivers\M80pKeys.sys, re-install the INF
+        # so PnP migrates the service cleanly to DriverStore (%13%).
+        $m80pInf = 'C:\WinSheng\drivers\M80pKeys\M80pKeys.inf'
+        if (Test-Path -LiteralPath $m80pInf) {
+            $m80pRc = 0
+            $m80pOut = & pnputil /add-driver $m80pInf /install 2>&1
+            $m80pRc = $LASTEXITCODE
+            if ($m80pRc -notin @(0, 259, 3010)) {
+                $script:CriticalErrors++
+                Write-Warning ("[WARN][PEN] M80pKeys.inf install failed rc={0}: {1}" -f $m80pRc, (($m80pOut | Select-Object -First 3) -join ' | '))
+            } else {
+                if ($m80pRc -eq 3010) { $script:PendingFileReboot = $true }
+                Write-Host "[PEN] Verified M80pKeys Extension INF (rc=$m80pRc)."
+            }
+        } else {
+            $script:CriticalErrors++
+            Write-Warning "[ERROR][PEN] Mandatory M80pKeys Extension INF missing at $m80pInf"
         }
 
         # Ensure silent VBS launcher exists
@@ -1118,15 +1992,29 @@ try {
                 $penRegistered++
                 Write-Host "[PEN] Registered zero-polling auto-start task '$($pt.Name)' -> $exeFull $($pt.Args)"
                 if ($NoReboot -and (Get-Process explorer -ErrorAction SilentlyContinue)) {
-                    Start-ScheduledTask -TaskName $pt.Name -ErrorAction SilentlyContinue
+                    try {
+                        Start-ScheduledTask -TaskName $pt.Name -ErrorAction Stop
+                    } catch {
+                        $script:CriticalErrors++
+                        Write-Warning "[WARN][PEN] Failed starting scheduled task '$($pt.Name)': $($_.Exception.Message)"
+                    }
                 }
             }
         }
-        Write-Ckpt "STEP5F2_PEN_TOOLS_OK built=$penBuilt tasks=$penRegistered"
+        if ($penRegistered -lt $penTasks.Count) {
+            $script:CriticalErrors++
+            Write-Warning "[WARN][PEN] Only $penRegistered/$($penTasks.Count) Focus Pen logon tasks registered!"
+            Write-Ckpt "STEP5F2_PEN_TOOLS_WARN built=$penBuilt buildErrs=$penBuildErrors tasks=$penRegistered"
+        } else {
+            Write-Ckpt "STEP5F2_PEN_TOOLS_OK built=$penBuilt buildErrs=$penBuildErrors tasks=$penRegistered"
+        }
     } else {
-        Write-Ckpt "STEP5F2_PEN_TOOLS_SKIP"
+        $script:CriticalErrors++
+        Write-Warning "[ERROR][PEN] Mandatory Focus Pen tools directory missing: $penDir"
+        Write-Ckpt "STEP5F2_PEN_TOOLS_MISSING"
     }
 } catch {
+    $script:CriticalErrors++
     Write-Ckpt "STEP5F2_PEN_TOOLS_ERR $($_.Exception.Message)"
     Write-Warning "[WARN][PEN] Focus Pen tools setup failed (continuing): $($_.Exception.Message)"
 }
@@ -1219,19 +2107,33 @@ try {
     Write-Warning "[WARN][GFX] Windowed Game Optimization default failed (continuing): $($_.Exception.Message)"
 }
 
-# 5G. Optional FPC1553 fingerprint driver (WBDI) - install only when the package ships
+# 5G. FPC1553 fingerprint driver (WBDI) - mandatory release driver
 Write-Ckpt "STEP5G_FPC"
 try {
     $fpcDir = 'C:\WinSheng\drivers\FpcFingerprint'
     $fpcInf = Join-Path $fpcDir 'WinShengFpc.inf'
-    if (Test-Path $fpcInf) {
+    if (Test-Path -LiteralPath $fpcInf) {
         $fpcLog = Join-Path $LogDir 'winsheng_fpc.txt'
-        foreach ($fpcCer in @(Get-ChildItem $fpcDir -Filter '*.cer' -ErrorAction SilentlyContinue)) {
+        $fpcErrors = 0
+        $fpcCers = @(Get-ChildItem $fpcDir -Filter '*.cer' -ErrorAction SilentlyContinue)
+        if ($fpcCers.Count -eq 0) {
+            $fpcErrors++
+            Write-Warning "[ERROR][FPC] No signing certificate (.cer) found in $fpcDir"
+        }
+        foreach ($fpcCer in $fpcCers) {
             $prevEap = $ErrorActionPreference
             $ErrorActionPreference = 'Continue'
             try {
                 & certutil -addstore -f ROOT $fpcCer.FullName *>> $fpcLog
+                if ($LASTEXITCODE -ne 0) {
+                    $fpcErrors++
+                    Write-Warning "[ERROR][FPC] certutil -addstore ROOT failed for $($fpcCer.Name) (rc=$LASTEXITCODE)"
+                }
                 & certutil -addstore -f TrustedPublisher $fpcCer.FullName *>> $fpcLog
+                if ($LASTEXITCODE -ne 0) {
+                    $fpcErrors++
+                    Write-Warning "[ERROR][FPC] certutil -addstore TrustedPublisher failed for $($fpcCer.Name) (rc=$LASTEXITCODE)"
+                }
             } finally {
                 $ErrorActionPreference = $prevEap
             }
@@ -1262,7 +2164,18 @@ try {
         $fpcFw = Join-Path $fpcDir 'fpcsheng.elf'
         if (-not (Test-Path $fpcFw)) { $fpcFw = 'C:\WinSheng\firmware\fpcsheng.elf' }
         if (Test-Path $fpcFw) {
-            Copy-Item $fpcFw 'C:\Windows\System32\drivers\fpcsheng.elf' -Force -ErrorAction SilentlyContinue
+            $fpcFwRes = Install-ProtectedFile -Source $fpcFw -Destination 'C:\Windows\System32\drivers\fpcsheng.elf'
+            if ($fpcFwRes.Status -eq 'Failed') {
+                $fpcErrors++
+                $script:FileUpdateErrors++
+                Write-Warning "[ERROR][FPC] Failed installing fpcsheng.elf: $($fpcFwRes.Error)"
+            } elseif ($fpcFwRes.Status -in @('ReplacedViaRename', 'ScheduledOnReboot')) {
+                $script:PendingFileReboot = $true
+            }
+        } else {
+            $fpcErrors++
+            $script:FileUpdateErrors++
+            Write-Warning "[ERROR][FPC] Missing required fingerprint firmware fpcsheng.elf!"
         }
 
         # Install/upgrade kernel driver via pnputil FIRST so PnP decides the active DriverVer
@@ -1270,10 +2183,29 @@ try {
         $ErrorActionPreference = 'Continue'
         try {
             & pnputil /add-driver $fpcInf /install *>> $fpcLog
+            if ($LASTEXITCODE -notin @(0, 259, 3010)) {
+                $fpcErrors++
+                Write-Warning "[ERROR][FPC] pnputil /add-driver WinShengFpc.inf failed (rc=$LASTEXITCODE)"
+            } elseif ($LASTEXITCODE -eq 3010) {
+                $script:PendingFileReboot = $true
+            }
             $fpcMk = Join-Path $fpcDir 'create_root_dev.ps1'
-            if (Test-Path $fpcMk) {
+            if (Test-Path -LiteralPath $fpcMk) {
                 & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $fpcMk *>> $fpcLog
+                if ($LASTEXITCODE -ne 0) {
+                    $fpcErrors++
+                    Write-Warning "[ERROR][FPC] create_root_dev.ps1 failed (rc=$LASTEXITCODE)"
+                }
                 & pnputil /add-driver $fpcInf /install *>> $fpcLog
+                if ($LASTEXITCODE -notin @(0, 259, 3010)) {
+                    $fpcErrors++
+                    Write-Warning "[ERROR][FPC] pnputil /add-driver WinShengFpc.inf (post-root-dev) failed (rc=$LASTEXITCODE)"
+                } elseif ($LASTEXITCODE -eq 3010) {
+                    $script:PendingFileReboot = $true
+                }
+            } else {
+                $fpcErrors++
+                Write-Warning "[ERROR][FPC] Missing required helper script: $fpcMk"
             }
         } finally {
             $ErrorActionPreference = $prevEap
@@ -1300,42 +2232,46 @@ try {
         $skipEngineOverwrite = ($null -ne $instFpcVer) -and ($null -ne $pkgFpcVer) -and ($instFpcVer -gt $pkgFpcVer) -and (Test-Path -LiteralPath $engDst)
         if ($skipEngineOverwrite) {
             Add-Content -Path $fpcLog -Value ("[FPC] Installed driver v$instFpcVer > staged package v$pkgFpcVer; preserving existing WinShengFpcEngine.dll to avoid IOCTL ABI mismatch.") -ErrorAction SilentlyContinue
-        } elseif (Test-Path $engSrc) {
-            New-Item -ItemType Directory -Force -Path $engDstDir | Out-Null
-            try {
-                Copy-Item $engSrc $engDst -Force -ErrorAction Stop
-            } catch {
-                # Handle TrustedInstaller ACL or in-use file lock on System32\WinBioPlugins\WinShengFpcEngine.dll
-                $prevEap = $ErrorActionPreference
-                $ErrorActionPreference = 'Continue'
-                try {
-                    if (Test-Path -LiteralPath $engDst) {
-                        & takeown /f $engDst /a *>> $fpcLog
-                        & icacls $engDst /grant '*S-1-5-32-544:F' *>> $fpcLog
-                    }
-                } finally {
-                    $ErrorActionPreference = $prevEap
-                }
-                try {
-                    Copy-Item $engSrc $engDst -Force -ErrorAction Stop
-                } catch {
-                    $oldEng = "$engDst.old"
-                    Remove-Item $oldEng -Force -ErrorAction SilentlyContinue
-                    Move-Item $engDst $oldEng -Force -ErrorAction SilentlyContinue
-                    Copy-Item $engSrc $engDst -Force -ErrorAction SilentlyContinue
-                }
+        } elseif (Test-Path -LiteralPath $engSrc) {
+            $engRes = Install-ProtectedFile -Source $engSrc -Destination $engDst
+            if ($engRes.Status -eq 'Failed') {
+                $fpcErrors++
+                $script:FileUpdateErrors++
+                Write-Warning "[ERROR][FPC] Failed installing WinShengFpcEngine.dll: $($engRes.Error)"
+            } elseif ($engRes.Status -in @('ReplacedViaRename', 'ScheduledOnReboot')) {
+                $script:PendingFileReboot = $true
             }
+        } else {
+            $fpcErrors++
+            $script:FileUpdateErrors++
+            Write-Warning "[ERROR][FPC] Missing required WinShengFpcEngine.dll at $engSrc"
         }
         try {
-            Start-Service -Name 'WbioSrvc' -ErrorAction SilentlyContinue
-            $wbioAfter = Get-Service -Name 'WbioSrvc' -ErrorAction SilentlyContinue
-            Add-Content -Path $fpcLog -Value ("WbioSrvc status: " + $(if ($wbioAfter) { $wbioAfter.Status } else { 'missing' })) -ErrorAction SilentlyContinue
-        } catch {}
-        Write-Ckpt "STEP5G_FPC_OK"
+            $wbioSvc = Get-Service -Name 'WbioSrvc' -ErrorAction Stop
+            Start-Service -Name 'WbioSrvc' -ErrorAction Stop
+            $wbioAfter = Get-Service -Name 'WbioSrvc' -ErrorAction Stop
+            Add-Content -Path $fpcLog -Value ("WbioSrvc status: " + $wbioAfter.Status) -ErrorAction SilentlyContinue
+            if ($wbioAfter.Status -ne 'Running') {
+                $fpcErrors++
+                Write-Warning "[ERROR][FPC] WbioSrvc did not reach Running state (status=$($wbioAfter.Status))"
+            }
+        } catch {
+            $fpcErrors++
+            Write-Warning "[ERROR][FPC] Failed restarting WbioSrvc: $($_.Exception.Message)"
+        }
+        if ($fpcErrors -gt 0) {
+            $script:CriticalErrors += $fpcErrors
+            Write-Ckpt "STEP5G_FPC_WARN errs=$fpcErrors"
+        } else {
+            Write-Ckpt "STEP5G_FPC_OK"
+        }
     } else {
-        Write-Ckpt "STEP5G_FPC_SKIP"
+        $script:CriticalErrors++
+        Write-Warning "[ERROR][FPC] Mandatory fingerprint INF missing at $fpcInf"
+        Write-Ckpt "STEP5G_FPC_MISSING"
     }
 } catch {
+    $script:CriticalErrors++
     Write-Ckpt "STEP5G_FPC_ERR $($_.Exception.Message)"
     Write-Warning "[WARN][FPC] fingerprint driver install failed (continuing): $($_.Exception.Message)"
 }
@@ -1347,12 +2283,28 @@ pnputil /enum-devices /problem | Out-File "$LogDir\pnp_problems.txt"
 Get-CimInstance Win32_VideoController | Format-List Name,DriverVersion,AdapterRAM,CurrentHorizontalResolution,CurrentVerticalResolution,CurrentRefreshRate | Out-File "$LogDir\gpu_info.txt"
 Get-CimInstance Win32_SoundDevice | Format-List Name,Status | Out-File "$LogDir\audio_info.txt"
 Write-Ckpt "STEP7_GPUVERIFY"
-if (Test-Path 'C:\WinSheng\tools\WinShengGpuVerify.exe') {
-    & 'C:\WinSheng\tools\WinShengGpuVerify.exe'
-    Write-Ckpt "STEP7B_GPUVERIFY_RC=$LASTEXITCODE"
-    if (Test-Path 'C:\Users\Public\gpu_verify.log') {
+if (Test-Path -LiteralPath 'C:\WinSheng\tools\WinShengGpuVerify.exe') {
+    $gpuVerifyRc = -1
+    try {
+        $global:LASTEXITCODE = 0
+        & 'C:\WinSheng\tools\WinShengGpuVerify.exe'
+        $gpuVerifyRc = [int]$LASTEXITCODE
+    } catch {
+        $gpuVerifyRc = -1
+        Write-Warning "[ERROR][GPU] Launching WinShengGpuVerify.exe threw: $($_.Exception.Message)"
+    }
+    Write-Ckpt "STEP7B_GPUVERIFY_RC=$gpuVerifyRc"
+    if (Test-Path -LiteralPath 'C:\Users\Public\gpu_verify.log') {
         Copy-Item 'C:\Users\Public\gpu_verify.log' "$LogDir\gpu_verify.txt" -Force -ErrorAction SilentlyContinue
     }
+    if ($gpuVerifyRc -ne 0) {
+        $script:CriticalErrors++
+        Write-Warning "[ERROR][GPU] WinShengGpuVerify.exe reported failure (rc=$gpuVerifyRc); inspect $LogDir\gpu_verify.txt."
+    }
+} else {
+    $script:CriticalErrors++
+    Write-Ckpt "STEP7B_GPUVERIFY_MISSING"
+    Write-Warning "[ERROR][GPU] Mandatory C:\WinSheng\tools\WinShengGpuVerify.exe is missing."
 }
 Write-Ckpt "STEP8_COPYLOGS"
 foreach ($lf in @(
@@ -1371,12 +2323,71 @@ if ($script:PendingFileReboot) {
 if ($script:FileUpdateErrors -gt 0) {
     Write-Warning "[WARN] WinShengInit completed with $($script:FileUpdateErrors) file update error(s); check $InitLog."
 }
+# Final disarm & pending-flag cleanup BEFORE persisting structured result JSON so disarm failures are reflected!
+foreach ($roName in @('!WinShengDriverUpdate', 'WinShengDriverUpdate', '!WinShengTelemetry')) {
+    $roPath = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce'
+    if ($null -ne (Get-ItemProperty -LiteralPath $roPath -Name $roName -ErrorAction SilentlyContinue)) {
+        try {
+            Remove-ItemProperty -LiteralPath $roPath -Name $roName -ErrorAction Stop
+        } catch {
+            $script:CriticalErrors++
+            Write-Ckpt "STEP9_DISARM_ERR RunOnce=$roName $($_.Exception.Message)"
+        }
+    }
+}
+if (-not $RunAsSystemInternal) {
+    $inlineDisarm = Unregister-SystemTaskStrict 'WinShengInitSystem'
+    if (-not $inlineDisarm.Ok) {
+        $script:CriticalErrors++
+        Write-Ckpt "STEP9_DISARM_ERR Task=WinShengInitSystem $($inlineDisarm.Error)"
+    }
+}
+# Abort before writing RunResultFile if parent already canceled this RunId.
+# Note: init_pending.flag is NEVER cleared before authoritative completion (result persistence + task disarm) succeeds.
+if ($RunAsSystemInternal -and (Test-RunCanceled $RunId $CancelRunFile)) {
+    Write-Ckpt "STEP9_ABORTED_BY_PARENT_TIMEOUT runId=$RunId"
+    Stop-Transcript
+    Release-InitSyncLocks
+    exit 1460
+}
+
 $initExitCode = if ($script:CriticalErrors -gt 0 -or $script:FileUpdateErrors -gt 0) { 1 } else { 0 }
 Write-Host "=== WinSheng Unattended Init Complete (rc=$initExitCode, fileErrs=$($script:FileUpdateErrors), critErrs=$($script:CriticalErrors)) ==="
 Stop-Transcript
 Write-Ckpt "STEP9_DONE rc=$initExitCode errs=$($script:FileUpdateErrors) critErrs=$($script:CriticalErrors) pendingReboot=$($script:PendingFileReboot) sanPolicy=$($script:ActiveSanPolicy)"
 
-# Persist structured result for both Update-OnTablet.ps1 and SYSTEM parent verification
+# 6. Persist structured result FIRST, THEN mirror telemetry (including fresh init_last_result.json) to WINSTAGE.
+#    When running as delegated SYSTEM child (-RunAsSystemInternal), ONLY write RunResultFile (never touch
+#    ResultJson directly so a surviving timed-out child can NEVER overwrite the parent's authoritative result!).
+if ($RunAsSystemInternal) {
+    if (Test-RunCanceled $RunId $CancelRunFile) {
+        Write-Ckpt "STEP9_ABORTED_BY_PARENT_TIMEOUT runId=$RunId"
+        Release-InitSyncLocks
+        exit 1460
+    }
+    try {
+        $resPayload = [ordered]@{
+            RunId          = $RunId
+            Timestamp      = (Get-Date -Format 's')
+            ExitCode       = $initExitCode
+            FileErrors     = $script:FileUpdateErrors
+            CriticalErrors = $script:CriticalErrors
+            PendingReboot  = [bool]$script:PendingFileReboot
+            SanPolicy      = $script:ActiveSanPolicy
+            UfsPinned      = $script:UfsPinnedSummary
+        } | ConvertTo-Json -Depth 3
+        Set-Content -LiteralPath $RunResultFile -Value $resPayload -Encoding UTF8 -ErrorAction Stop
+    } catch {
+        Write-Ckpt "STEP9_RESULT_WRITE_ERR $($_.Exception.Message)"
+        if ($initExitCode -eq 0) { $initExitCode = 1 }
+        Remove-Item -LiteralPath $RunResultFile -Force -ErrorAction SilentlyContinue
+    }
+    Release-InitSyncLocks
+    exit $initExitCode
+}
+
+# Direct (non-delegated) execution: persist ResultJson FIRST, then mirror $LogDir\* to WINSTAGE so WINSTAGE
+# always receives the freshly persisted init_last_result.json.
 try {
     $resPayload = [ordered]@{
         RunId          = $RunId
@@ -1388,27 +2399,26 @@ try {
         SanPolicy      = $script:ActiveSanPolicy
         UfsPinned      = $script:UfsPinnedSummary
     } | ConvertTo-Json -Depth 3
-    Set-Content -LiteralPath $ResultJson -Value $resPayload -Encoding UTF8 -ErrorAction SilentlyContinue
-    if ($RunAsSystemInternal) {
-        Set-Content -LiteralPath $RunResultFile -Value $resPayload -Encoding UTF8 -ErrorAction SilentlyContinue
+    Set-Content -LiteralPath $ResultJson -Value $resPayload -Encoding UTF8 -ErrorAction Stop
+} catch {
+    Write-Ckpt "STEP9_RESULT_WRITE_ERR $($_.Exception.Message)"
+    if ($initExitCode -eq 0) { $initExitCode = 1 }
+    Write-FailureResultStrict $ResultJson $RunId $initExitCode $script:FileUpdateErrors ($script:CriticalErrors + 1) ([bool]$script:PendingFileReboot) $script:ActiveSanPolicy $script:UfsPinnedSummary | Out-Null
+}
+if ($initExitCode -eq 0) {
+    try {
+        Remove-PendingFlagStrict
+    } catch {
+        $script:CriticalErrors++
+        $initExitCode = 1
+        Write-Ckpt "STEP9_PENDING_RM_ERR $($_.Exception.Message)"
+        Write-FailureResultStrict $ResultJson $RunId $initExitCode $script:FileUpdateErrors $script:CriticalErrors ([bool]$script:PendingFileReboot) $script:ActiveSanPolicy $script:UfsPinnedSummary | Out-Null
     }
-} catch {}
+}
 
-# 6. Mirror telemetry to FAT32 WINSTAGE volume (if mounted) & run unattended E2E stress if flagged
-$stageDrv = $null
-foreach ($drv in @('D','E','F','G','H','S','V')) {
-    if ((Test-Path "${drv}:\winsheng_pe_install.log") -or (Test-Path "${drv}:\WinShengDiag")) {
-        $stageDrv = "${drv}:"
-        break
-    }
-}
-if ($stageDrv) {
-    $outDiag = Join-Path $stageDrv 'WinShengDiag'
-    New-Item -ItemType Directory -Force -Path $outDiag | Out-Null
-    Copy-Item "$LogDir\*" $outDiag -Force -ErrorAction SilentlyContinue
-}
+$stageDrv = Mirror-InitLogsToWinstage
 $runStress = $false
-if (-not $NoReboot) {
+if (-not $NoReboot -and $initExitCode -eq 0) {
     if ($stageDrv -and (Test-Path "$stageDrv\winsheng_e2e_stress.flag")) {
         Remove-Item "$stageDrv\winsheng_e2e_stress.flag" -Force -ErrorAction SilentlyContinue
         $runStress = $true
@@ -1418,17 +2428,14 @@ if (-not $NoReboot) {
         $runStress = $true
     }
 }
-# Clear any RunOnce / one-shot entries so update-drivers/init can never loop
-Remove-Item -LiteralPath $PendingFlag -Force -ErrorAction SilentlyContinue
-Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce' -Name '!WinShengDriverUpdate','WinShengDriverUpdate','!WinShengTelemetry' -ErrorAction SilentlyContinue
-if (-not $RunAsSystemInternal) {
-    Unregister-ScheduledTask -TaskName 'WinShengInitSystem' -Confirm:$false -ErrorAction SilentlyContinue
-}
-if ($script:InitMutexOwned -and $script:InitMutex) {
-    try { $script:InitMutex.ReleaseMutex() } catch {}
-}
 
-if ($NoReboot) {
+Release-InitSyncLocks
+
+if ($NoReboot -or $initExitCode -ne 0) {
+    if ($initExitCode -ne 0 -and -not $NoReboot) {
+        Write-Ckpt "STEP10_SKIP_REBOOT_ON_ERR rc=$initExitCode"
+        Write-Warning "[WARN] Suppressing automatic reboot because WinShengInit reported errors (rc=$initExitCode); inspect $LogDir."
+    }
     exit $initExitCode
 } elseif ($runStress) {
     if (Test-Path 'C:\WinSheng\WinShengStress.ps1') {

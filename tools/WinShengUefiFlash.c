@@ -43,6 +43,21 @@ typedef uintptr_t SIZE_T;
 #define MEM_RESERVE 0x00002000U
 #define MEM_RELEASE 0x00008000U
 #define PAGE_READWRITE 0x04U
+#define IOCTL_STORAGE_QUERY_PROPERTY 0x002D1400U
+#define IOCTL_DISK_GET_LENGTH_INFO   0x0007405CU
+#define BUS_TYPE_UFS                 19U
+
+typedef struct _STORAGE_PROPERTY_QUERY_MIN {
+    DWORD PropertyId;
+    DWORD QueryType;
+    uint8_t AdditionalParameters[4];
+} STORAGE_PROPERTY_QUERY_MIN;
+
+__declspec(dllimport) BOOL __stdcall DeviceIoControl(
+    HANDLE hDevice, DWORD dwIoControlCode,
+    void *lpInBuffer, DWORD nInBufferSize,
+    void *lpOutBuffer, DWORD nOutBufferSize,
+    DWORD *lpBytesReturned, void *lpOverlapped);
 
 __declspec(dllimport) HANDLE __stdcall CreateFileW(
     const WCHAR *lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
@@ -175,7 +190,29 @@ static int write_all_bytes(HANDLE h, uint64_t byte_offset, const uint8_t *buf, u
         if (!WriteFile(h, buf + done, chunk, &put, (void *)0) || put != chunk) return 0;
         done += put;
     }
-    FlushFileBuffers(h);
+    if (!FlushFileBuffers(h)) return 0;
+    return 1;
+}
+
+static int query_disk_length_bytes(HANDLE h, uint64_t *out_bytes) {
+    LARGE_INTEGER len = 0;
+    DWORD ret = 0;
+    if (!DeviceIoControl(h, IOCTL_DISK_GET_LENGTH_INFO, (void *)0, 0U, &len, sizeof(len), &ret, (void *)0)) {
+        return 0;
+    }
+    if (ret < sizeof(len) || len <= 0) return 0;
+    *out_bytes = (uint64_t)len;
+    return 1;
+}
+
+static int validate_gpt_fits_disk(const uint8_t *gpt_buf, const WinShengGptBootSlots *s, uint64_t disk_bytes) {
+    uint64_t disk_lbas = disk_bytes / (uint64_t)WINSHENG_SECTOR_SIZE;
+    if (disk_lbas < 16ULL) return 0;
+    uint64_t ll_u = ws_rd64(gpt_buf + WINSHENG_SECTOR_SIZE + 48);
+    if (ll_u >= disk_lbas) return 0;
+    if (s->slot_a.last_lba >= disk_lbas || s->slot_b.last_lba >= disk_lbas) return 0;
+    if ((s->slot_a.last_lba + 1ULL) * (uint64_t)WINSHENG_SECTOR_SIZE > disk_bytes) return 0;
+    if ((s->slot_b.last_lba + 1ULL) * (uint64_t)WINSHENG_SECTOR_SIZE > disk_bytes) return 0;
     return 1;
 }
 
@@ -288,6 +325,35 @@ static int flash_and_verify(HANDLE hd, const char *tname, uint64_t byte_off, con
     return 1;
 }
 
+static int is_drive_bus_ufs(HANDLE h) {
+    STORAGE_PROPERTY_QUERY_MIN q;
+    q.PropertyId = 0U; /* StorageDeviceProperty */
+    q.QueryType  = 0U; /* PropertyStandardQuery */
+    q.AdditionalParameters[0] = 0;
+    q.AdditionalParameters[1] = 0;
+    q.AdditionalParameters[2] = 0;
+    q.AdditionalParameters[3] = 0;
+    uint8_t out[512];
+    for (unsigned i = 0; i < sizeof(out); i++) out[i] = 0;
+    DWORD ret = 0;
+    if (!DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q), out, sizeof(out), &ret, (void *)0)) {
+        return 0;
+    }
+    if (ret < 32U) return 0;
+    return (ws_rd32(out + 28) == BUS_TYPE_UFS) ? 1 : 0;
+}
+
+static void format_phys_drive(WCHAR *dpath, uint32_t idx) {
+    const char *pfx = "\\\\.\\PhysicalDrive";
+    int pos = 0;
+    while (pfx[pos]) { dpath[pos] = (WCHAR)pfx[pos]; pos++; }
+    if (idx >= 10U) {
+        dpath[pos++] = (WCHAR)(L'0' + (idx / 10U));
+    }
+    dpath[pos++] = (WCHAR)(L'0' + (idx % 10U));
+    dpath[pos] = 0;
+}
+
 void mainCRTStartup(void) {
     g_stdout = GetStdHandle(STD_OUTPUT_HANDLE);
     print_str("=== WinShengUefiFlash: Single-Slot Dualboot & Safe UEFI Boot Updater ===\r\n");
@@ -339,41 +405,75 @@ void mainCRTStartup(void) {
         ExitProcess(1U);
     }
 
-    /* 1. Locate UFS LUN containing boot_a & boot_b (LUN 4 on SM8550) */
+    /* 1. Locate UNIQUE internal UFS LUN containing boot_a & boot_b (scan 0..15 READ-ONLY first) */
     HANDLE hd = INVALID_HANDLE_VALUE;
     WinShengGptBootSlots slots;
     uint32_t found_disk = 99U;
+    int match_count = 0;
     DWORD access = dry_run ? GENERIC_READ : (GENERIC_READ | GENERIC_WRITE);
 
-    for (uint32_t idx = 0; idx < 8U; idx++) {
+    for (uint32_t idx = 0; idx < 16U; idx++) {
         WCHAR dpath[32];
-        const char *pfx = "\\\\.\\PhysicalDrive";
-        int pos = 0;
-        while (pfx[pos]) { dpath[pos] = (WCHAR)pfx[pos]; pos++; }
-        dpath[pos++] = (WCHAR)('0' + idx);
-        dpath[pos] = 0;
+        format_phys_drive(dpath, idx);
 
         HANDLE h = CreateFileW(
-            dpath, access, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            dpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
             (void *)0, OPEN_EXISTING,
-            FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH,
+            FILE_FLAG_NO_BUFFERING,
             (void *)0);
         if (h == INVALID_HANDLE_VALUE) continue;
 
+        int is_ufs = is_drive_bus_ufs(h);
+        uint64_t disk_bytes = 0ULL;
         DWORD got = 0;
-        if (ReadFile(h, g_gpt_buf, sizeof(g_gpt_buf), &got, (void *)0) && got == sizeof(g_gpt_buf)) {
-            if (winsheng_find_boot_slots_in_gpt(g_gpt_buf, sizeof(g_gpt_buf), &slots)) {
-                hd = h;
+        if (is_ufs && query_disk_length_bytes(h, &disk_bytes) &&
+            ReadFile(h, g_gpt_buf, sizeof(g_gpt_buf), &got, (void *)0) && got == sizeof(g_gpt_buf)) {
+            WinShengGptBootSlots cand;
+            if (winsheng_find_boot_slots_in_gpt(g_gpt_buf, sizeof(g_gpt_buf), &cand) &&
+                validate_gpt_fits_disk(g_gpt_buf, &cand, disk_bytes)) {
+                slots = cand;
                 found_disk = idx;
-                break;
+                match_count++;
             }
         }
         CloseHandle(h);
     }
 
-    if (hd == INVALID_HANDLE_VALUE) {
-        print_str("[ERROR] Could not locate UFS LUN containing boot_a & boot_b!\r\n");
+    if (match_count != 1) {
+        if (match_count == 0) {
+            print_str("[ERROR] Could not locate internal UFS LUN containing boot_a & boot_b!\r\n");
+        } else {
+            print_str("[ERROR] Ambiguous UFS LUNs containing boot_a & boot_b (multiple matches); refusing to write!\r\n");
+        }
         ExitProcess(1U);
+    }
+
+    {
+        WCHAR dpath[32];
+        format_phys_drive(dpath, found_disk);
+        hd = CreateFileW(
+            dpath, access, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            (void *)0, OPEN_EXISTING,
+            FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH,
+            (void *)0);
+        if (hd == INVALID_HANDLE_VALUE) {
+            print_str("[ERROR] Failed opening UFS PhysicalDrive");
+            print_u64(found_disk);
+            print_str(", err=");
+            print_u64(GetLastError());
+            print_str("\r\n");
+            ExitProcess(1U);
+        }
+        DWORD got = 0;
+        uint64_t disk_bytes = 0ULL;
+        if (!is_drive_bus_ufs(hd) || !query_disk_length_bytes(hd, &disk_bytes) ||
+            !ReadFile(hd, g_gpt_buf, sizeof(g_gpt_buf), &got, (void *)0) ||
+            got != sizeof(g_gpt_buf) || !winsheng_find_boot_slots_in_gpt(g_gpt_buf, sizeof(g_gpt_buf), &slots) ||
+            !validate_gpt_fits_disk(g_gpt_buf, &slots, disk_bytes)) {
+            print_str("[ERROR] UFS target verification failed after open!\r\n");
+            CloseHandle(hd);
+            ExitProcess(1U);
+        }
     }
     print_str("[UEFI] Found boot_a & boot_b on PhysicalDrive");
     print_u64(found_disk);
@@ -490,6 +590,42 @@ void mainCRTStartup(void) {
             ExitProcess(1U);
         }
 
+        /* Pre-load and validate legacy bridge UEFI BEFORE dry_run exit and BEFORE modifying target slot! */
+        uint8_t *bimg_buf = (uint8_t *)0;
+        uint32_t baligned_sz = 0;
+        const char *bname = (const char *)0;
+        uint64_t bbyte_off = 0ULL;
+        if (is_migrate && uefi_img_path[0] != 0) {
+            int bridge_slot = (plan.target_slot == WINSHENG_SLOT_A) ? WINSHENG_SLOT_B : WINSHENG_SLOT_A;
+            const WinShengBootSlotEntry *be = (bridge_slot == WINSHENG_SLOT_A) ? &slots.slot_a : &slots.slot_b;
+            bname = (bridge_slot == WINSHENG_SLOT_A) ? "boot_a" : "boot_b";
+            uint64_t bpart_bytes = (be->last_lba - be->first_lba + 1ULL) * (uint64_t)WINSHENG_SECTOR_SIZE;
+            bbyte_off = be->first_lba * (uint64_t)WINSHENG_SECTOR_SIZE;
+            uint32_t bimg_sz = 0, bnew_ksz = 0;
+            bimg_buf = load_file_alloc(uefi_img_path, WINSHENG_SECTOR_SIZE, WINSHENG_UEFI_MAX_IMAGE_SIZE, &bimg_sz, &baligned_sz);
+            if (!bimg_buf) {
+                print_str("[ERROR] Failed loading bridge UEFI image for legacy slot ");
+                print_str(bname);
+                print_str("!\r\n");
+                CloseHandle(hd);
+                VirtualFree(work_buf, 0, MEM_RELEASE);
+                VirtualFree(shim_buf, 0, MEM_RELEASE);
+                VirtualFree(fd_buf, 0, MEM_RELEASE);
+                ExitProcess(1U);
+            }
+            if (!winsheng_validate_uefi_image(bimg_buf, bimg_sz, bpart_bytes, &bnew_ksz)) {
+                print_str("[ERROR] Invalid bridge UEFI image for legacy slot ");
+                print_str(bname);
+                print_str("!\r\n");
+                VirtualFree(bimg_buf, 0, MEM_RELEASE);
+                CloseHandle(hd);
+                VirtualFree(work_buf, 0, MEM_RELEASE);
+                VirtualFree(shim_buf, 0, MEM_RELEASE);
+                VirtualFree(fd_buf, 0, MEM_RELEASE);
+                ExitProcess(1U);
+            }
+        }
+
         if (dry_run) {
             print_str("[DRY-RUN] Verified single-slot Dualboot patch for ");
             print_str(tname);
@@ -498,13 +634,26 @@ void mainCRTStartup(void) {
             print_u64(out_total);
             print_str(" new_ksz=");
             print_u64(out_ksz);
+            if (bimg_buf) {
+                print_str(" + bridge ");
+                print_str(bname);
+                print_str(" validated");
+                VirtualFree(bimg_buf, 0, MEM_RELEASE);
+            }
             print_str("\r\n");
             CloseHandle(hd);
+            VirtualFree(work_buf, 0, MEM_RELEASE);
+            VirtualFree(shim_buf, 0, MEM_RELEASE);
+            VirtualFree(fd_buf, 0, MEM_RELEASE);
             ExitProcess(0U);
         }
 
         if (!flash_and_verify(hd, tname, byte_off, work_buf, out_total)) {
+            if (bimg_buf) VirtualFree(bimg_buf, 0, MEM_RELEASE);
             CloseHandle(hd);
+            VirtualFree(work_buf, 0, MEM_RELEASE);
+            VirtualFree(shim_buf, 0, MEM_RELEASE);
+            VirtualFree(fd_buf, 0, MEM_RELEASE);
             ExitProcess(1U);
         }
         print_str("[OK] Single-slot Multi-OS Dualboot ");
@@ -517,27 +666,26 @@ void mainCRTStartup(void) {
         print_u64(out_ksz);
         print_str(", stock HyperOS kernel preserved, readback VERIFIED 100%)!\r\n");
 
-        /* On legacy 2-slot migration, ALSO update the currently active legacy UEFI slot with our new
-         * bridge UEFI-sheng.img (if supplied) so the very next reboot auto-switches A/B active slot
-         * (GPT TypeGUID/Attr + UFS bBootLunEn) straight onto the newly-patched Dualboot slot! */
-        if (is_migrate && uefi_img_path[0] != 0) {
-            int bridge_slot = (plan.target_slot == WINSHENG_SLOT_A) ? WINSHENG_SLOT_B : WINSHENG_SLOT_A;
-            const WinShengBootSlotEntry *be = (bridge_slot == WINSHENG_SLOT_A) ? &slots.slot_a : &slots.slot_b;
-            const char *bname = (bridge_slot == WINSHENG_SLOT_A) ? "boot_a" : "boot_b";
-            uint64_t bpart_bytes = (be->last_lba - be->first_lba + 1ULL) * (uint64_t)WINSHENG_SECTOR_SIZE;
-            uint64_t bbyte_off = be->first_lba * (uint64_t)WINSHENG_SECTOR_SIZE;
-            uint32_t bimg_sz = 0, baligned_sz = 0, bnew_ksz = 0;
-            uint8_t *bimg_buf = load_file_alloc(uefi_img_path, WINSHENG_SECTOR_SIZE, WINSHENG_UEFI_MAX_IMAGE_SIZE, &bimg_sz, &baligned_sz);
-            if (bimg_buf && winsheng_validate_uefi_image(bimg_buf, baligned_sz, bpart_bytes, &bnew_ksz)) {
-                if (flash_and_verify(hd, bname, bbyte_off, bimg_buf, baligned_sz)) {
-                    print_str("[OK] Bridge UEFI flashed to legacy slot ");
-                    print_str(bname);
-                    print_str(" -> next reboot will auto-switch active slot to ");
-                    print_str(tname);
-                    print_str("!\r\n");
-                }
+        /* On legacy 2-slot migration, ALSO update the currently active legacy UEFI slot with our pre-validated
+         * bridge UEFI-sheng.img so next reboot auto-switches active slot onto the Dualboot slot. */
+        if (bimg_buf) {
+            int bridge_ok = flash_and_verify(hd, bname, bbyte_off, bimg_buf, baligned_sz);
+            VirtualFree(bimg_buf, 0, MEM_RELEASE);
+            if (!bridge_ok) {
+                print_str("[ERROR] Failed flashing/verifying bridge UEFI on legacy slot ");
+                print_str(bname);
+                print_str("!\r\n");
+                CloseHandle(hd);
+                VirtualFree(work_buf, 0, MEM_RELEASE);
+                VirtualFree(shim_buf, 0, MEM_RELEASE);
+                VirtualFree(fd_buf, 0, MEM_RELEASE);
+                ExitProcess(1U);
             }
-            if (bimg_buf) VirtualFree(bimg_buf, 0, MEM_RELEASE);
+            print_str("[OK] Bridge UEFI flashed to legacy slot ");
+            print_str(bname);
+            print_str(" -> next reboot will auto-switch active slot to ");
+            print_str(tname);
+            print_str("!\r\n");
         }
         CloseHandle(hd);
         VirtualFree(work_buf, 0, MEM_RELEASE);
@@ -554,17 +702,17 @@ void mainCRTStartup(void) {
         ExitProcess(1U);
     }
     uint32_t new_ksz = 0;
-    if (!winsheng_validate_uefi_image(img_buf, aligned_sz, part_bytes, &new_ksz)) {
+    if (!winsheng_validate_uefi_image(img_buf, img_sz, part_bytes, &new_ksz)) {
         print_str("[ERROR] Candidate file is NOT a valid Sharky/WinSheng UEFI boot v4 image!\r\n");
         CloseHandle(hd);
         ExitProcess(1U);
     }
     if (dry_run) {
-        print_str("[DRY-RUN] Would update legacy UEFI on ");
+        print_str(single_boot ? "[DRY-RUN] Would update Single-Boot standalone UEFI on " : "[DRY-RUN] Would update legacy UEFI on ");
         print_str(tname);
         print_str(" in-place (");
         print_u64(aligned_sz);
-        print_str(" bytes, HyperOS slot untouched).\r\n");
+        print_str(single_boot ? " bytes, Single-Boot mode).\r\n" : " bytes, HyperOS slot untouched).\r\n");
         CloseHandle(hd);
         ExitProcess(0U);
     }

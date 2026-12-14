@@ -141,6 +141,8 @@ def patch_boot_bytes(boot_data: bytes, shim: bytes, uefi_fd: bytes, part_bytes: 
     fd_base, _ = validate_shim(shim)
     if not (MIN_FD_SIZE <= len(uefi_fd) <= MAX_FD_SIZE):
         raise ValueError(f"Invalid SILICIUM_UEFI.fd size: {len(uefi_fd)} bytes")
+    if uefi_fd[0x28:0x2C] != b"_FVH":
+        raise ValueError("Invalid SILICIUM_UEFI.fd: missing _FVH Firmware Volume signature at offset 0x28")
     aligned_fd = align_up(len(uefi_fd), SECTOR_SIZE)
 
     kbase = boot_data[SECTOR_SIZE:SECTOR_SIZE + cur_ksz]
@@ -478,8 +480,22 @@ def run_self_test(shim_path: Path | None) -> None:
     k[raw_k - 16:raw_k] = b"HYPEROS_TAIL_OK!"
     stock_boot = bytes(hdr) + bytes(k)
 
-    fd_v1 = b"UEFI_FD_V1_" + (b"\xA5" * (0x300000 - 11))
-    fd_v2 = b"UEFI_FD_V2_" + (b"\x5A" * (0x300000 - 11))
+    fd_v1_ba = bytearray(b"\xA5" * 0x300000)
+    fd_v1_ba[0:11] = b"UEFI_FD_V1_"
+    fd_v1_ba[0x28:0x2C] = b"_FVH"
+    fd_v1 = bytes(fd_v1_ba)
+
+    fd_v2_ba = bytearray(b"\x5A" * 0x300000)
+    fd_v2_ba[0:11] = b"UEFI_FD_V2_"
+    fd_v2_ba[0x28:0x2C] = b"_FVH"
+    fd_v2 = bytes(fd_v2_ba)
+
+    # Verify filler FD missing _FVH signature at 0x28 is strictly rejected
+    try:
+        patch_boot_bytes(stock_boot, shim, b"\xA5" * 0x300000)
+        raise AssertionError("Expected ValueError for FD missing _FVH signature")
+    except ValueError as exc:
+        assert "_FVH" in str(exc)
 
     assert inspect_boot_bytes(stock_boot)["kind"] == "stock-hyperos"
 

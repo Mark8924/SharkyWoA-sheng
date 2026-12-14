@@ -25,6 +25,15 @@ CHUNK_DONT_CARE = 0xCAC3
 BLK_SZ = 4096
 
 
+def _fastboot_exe() -> str:
+    if "WINSHENG_FASTBOOT" in os.environ:
+        fb = os.environ["WINSHENG_FASTBOOT"].strip()
+        if not fb:
+            raise ValueError("WINSHENG_FASTBOOT environment variable is set but empty/whitespace")
+        return fb
+    return "fastboot"
+
+
 def is_android_sparse(path: Path) -> bool:
     with open(path, "rb") as f:
         hdr = f.read(4)
@@ -52,7 +61,7 @@ def flash_raw_in_sparse_chunks(
     slice_blks = (chunk_mib * 1024 * 1024) // BLK_SZ
     num_slices = (total_blks + slice_blks - 1) // slice_blks
 
-    fb_base = ["fastboot"]
+    fb_base = [_fastboot_exe()]
     if serial:
         fb_base += ["-s", serial]
 
@@ -149,7 +158,7 @@ def main() -> int:
     args = ap.parse_args()
 
     if is_android_sparse(args.image):
-        cmd = ["fastboot"]
+        cmd = [_fastboot_exe()]
         if args.serial:
             cmd += ["-s", args.serial]
         cmd += ["-S", f"{args.chunk_mib}M", "flash", args.partition, str(args.image)]

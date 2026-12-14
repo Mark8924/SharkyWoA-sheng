@@ -88,6 +88,7 @@ def main() -> int:
                 pen_dst.mkdir(parents=True, exist_ok=True)
                 pen_files = [
                     pen_src / "arm64-preferred.manifest",
+                    pen_src / "Build-PenTools.ps1",
                     pen_src / "FindFocusPen.cs",
                     pen_src / "M80pPressureBridge.cs",
                     pen_src / "Start-PenBridge.ps1",
@@ -106,6 +107,34 @@ def main() -> int:
                     if fpath.is_file():
                         shutil.copy2(fpath, pen_dst / fpath.name)
                 print(f"[OK] Bundled Focus Pen tools into {pen_dst}")
+            m80p_src = drv_dir / "tools" / "pen-buttons" / "M80pKeysWdm.c"
+            m80p_inf = drv_dir / "tools" / "pen-buttons" / "M80pKeys.inf"
+            if not m80p_src.is_file() or not m80p_inf.is_file():
+                raise FileNotFoundError(
+                    f"Mandatory M80pKeys driver sources missing: src={m80p_src} (exists={m80p_src.is_file()}), "
+                    f"inf={m80p_inf} (exists={m80p_inf.is_file()})"
+                )
+            m80p_out = drv_dir / "out_m80pkeys"
+            if m80p_out.exists():
+                shutil.rmtree(m80p_out)
+            subprocess.check_call([
+                sys.executable, str(KIT / "tools" / "win_arm64_build.py"),
+                "--name", "M80pKeys",
+                "--src", str(m80p_src),
+                "--import-lib",
+                "ntoskrnl.exe:MmMapLockedPagesSpecifyCache,ZwCreateKey,ZwSetValueKey,IoInitializeTimer,IoStartTimer,IoStopTimer",
+                "--inf", str(m80p_inf),
+                "--out-dir", str(m80p_out),
+            ])
+            m80p_pkg = m80p_out / "pkg"
+            for req in ("M80pKeys.sys", "M80pKeys.inf", "M80pKeys.cat"):
+                if not (m80p_pkg / req).is_file():
+                    raise RuntimeError(f"M80pKeys build missing expected artifact: {m80p_pkg / req}")
+            m80p_target = DIST / "M80pKeys"
+            if m80p_target.exists():
+                shutil.rmtree(m80p_target)
+            shutil.copytree(m80p_pkg, m80p_target)
+            print(f"[OK] Built, signed, and packaged M80pKeys into {m80p_target}")
     # Build FpcFingerprint (WinShengFpc.sys + WinShengFpcEngine.dll + WinShengFpc.cat) when submodule is present,
     # preserving proprietary fpcsheng.elf and helper scripts in dist/drivers/FpcFingerprint/.
     fpc_dir = ROOT / "drivers" / "FpcFingerprint"

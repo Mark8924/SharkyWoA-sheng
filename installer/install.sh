@@ -215,11 +215,13 @@ def is_valid_install_root(p: Path) -> bool:
     gpt_py = p / "installer" / "gen_dual_gpt.py"
     pdb_py = p / "installer" / "patch_dualboot.py"
     ra_py = p / "installer" / "restore_android.py"
+    efb_py = p / "installer" / "ensure_fastboot.py"
     if not (
         (p / "installer" / "generate_payload.py").is_file()
         and ra_py.is_file()
         and gpt_py.is_file()
         and pdb_py.is_file()
+        and efb_py.is_file()
         and (p / "dist" / "UEFI-sheng.img").is_file()
         and (p / "dist" / "drivers").is_dir()
     ):
@@ -228,6 +230,7 @@ def is_valid_install_root(p: Path) -> bool:
         gpt_txt = gpt_py.read_text(encoding="utf-8", errors="ignore")
         pdb_txt = pdb_py.read_text(encoding="utf-8", errors="ignore")
         ra_txt = ra_py.read_text(encoding="utf-8", errors="ignore")
+        efb_txt = efb_py.read_text(encoding="utf-8", errors="ignore")
         return (
             "--fastboot-hex" in gpt_txt
             and "validate_backup_stock_gpt" in gpt_txt
@@ -235,6 +238,7 @@ def is_valid_install_root(p: Path) -> bool:
             and "preflight-fresh-repart" in ra_txt
             and "expected-total-userdata" in ra_txt
             and "check_getvar_all_no_foreign_parts" in ra_txt
+            and "ensure_fastboot" in efb_txt
         )
     except OSError:
         return False
@@ -243,16 +247,19 @@ def is_valid_restore_root(p: Path) -> bool:
     gpt_py = p / "installer" / "gen_dual_gpt.py"
     pdb_py = p / "installer" / "patch_dualboot.py"
     ra_py = p / "installer" / "restore_android.py"
+    efb_py = p / "installer" / "ensure_fastboot.py"
     if not (
         ra_py.is_file()
         and gpt_py.is_file()
         and pdb_py.is_file()
+        and efb_py.is_file()
     ):
         return False
     try:
         gpt_txt = gpt_py.read_text(encoding="utf-8", errors="ignore")
         pdb_txt = pdb_py.read_text(encoding="utf-8", errors="ignore")
         ra_txt = ra_py.read_text(encoding="utf-8", errors="ignore")
+        efb_txt = efb_py.read_text(encoding="utf-8", errors="ignore")
         return (
             "--restore-stock" in gpt_txt
             and "validate_backup_stock_gpt" in gpt_txt
@@ -261,6 +268,7 @@ def is_valid_restore_root(p: Path) -> bool:
             and "preflight-fresh-repart" in ra_txt
             and "expected-total-userdata" in ra_txt
             and "check_getvar_all_no_foreign_parts" in ra_txt
+            and "ensure_fastboot" in efb_txt
         )
     except OSError:
         return False
@@ -316,12 +324,27 @@ INSTALLER_DIR="$REPO_ROOT/installer"
 WORK_DIR="${WORK_DIR_OVERRIDE:-$REPO_ROOT/out_installer}"
 echo "[OK] Release root : $REPO_ROOT"
 
-if [[ "$ACTION" == "restore-android" ]]; then
-  if [[ "$SKIP_FLASH" == "0" ]] && ! command -v fastboot >/dev/null 2>&1; then
-    echo "[ERROR] Missing required tool: fastboot"
-    echo "  macOS: brew install android-platform-tools"
-    echo "  Linux: sudo apt install android-tools-fastboot"
+FASTBOOT_EXE="fastboot"
+ensure_fastboot_ready() {
+  local fb_resolved
+  if ! fb_resolved="$(python3 "$INSTALLER_DIR/ensure_fastboot.py" --release-dir "$REPO_ROOT" --work-dir "$WORK_DIR")"; then
+    echo "[ERROR] Could not provision a modern Android Platform-Tools fastboot binary."
     exit 1
+  fi
+  if [[ -z "$fb_resolved" || ! -f "$fb_resolved" ]]; then
+    echo "[ERROR] ensure_fastboot.py returned invalid fastboot path: '${fb_resolved:-<empty>}'"
+    exit 1
+  fi
+  local fb_dir
+  FASTBOOT_EXE="$fb_resolved"
+  fb_dir="$(dirname "$FASTBOOT_EXE")"
+  export WINSHENG_FASTBOOT="$FASTBOOT_EXE"
+  export PATH="$fb_dir:$PATH"
+}
+
+if [[ "$ACTION" == "restore-android" ]]; then
+  if [[ "$SKIP_FLASH" == "0" ]]; then
+    ensure_fastboot_ready
   fi
   RESTORE_ARGS=(
     "$INSTALLER_DIR/restore_android.py"
@@ -336,12 +359,15 @@ if [[ "$ACTION" == "restore-android" ]]; then
   exec python3 "${RESTORE_ARGS[@]}"
 fi
 
-for tool in fastboot wimlib-imagex mcopy; do
+if [[ "$SKIP_FLASH" == "0" ]]; then
+  ensure_fastboot_ready
+fi
+for tool in wimlib-imagex mcopy; do
   if ! command -v "$tool" >/dev/null 2>&1; then
-    if [[ "$SKIP_FLASH" == "1" && ("$tool" == "fastboot" || "$tool" == "mcopy") ]]; then continue; fi
+    if [[ "$SKIP_FLASH" == "1" && "$tool" == "mcopy" ]]; then continue; fi
     echo "[ERROR] Missing required tool: $tool"
-    echo "  macOS: brew install android-platform-tools wimlib dosfstools mtools"
-    echo "  Linux: sudo apt install android-tools-fastboot wimtools dosfstools mtools"
+    echo "  macOS: brew install wimlib dosfstools mtools"
+    echo "  Linux: sudo apt install wimtools dosfstools mtools"
     exit 1
   fi
 done
@@ -811,15 +837,15 @@ if [[ "$ACTION" == "install" && "$MODE" == "dual" && "$REPARTITION" == "yes" ]];
   echo "  Protected partitions 1..28 (xbl/abl/persist/modemst/super) will NEVER be touched."
   UDATA_SZ="$(python3 "$INSTALLER_DIR/restore_android.py" --helper preflight-fresh-repart --serial "$SERIAL")"
   python3 "$INSTALLER_DIR/gen_dual_gpt.py" --fastboot-hex --userdata-size "$UDATA_SZ" --win-gb "$WIN_GB" --out "$WORK_DIR/gpt_both0_dual.bin"
-  fastboot -s "$SERIAL" flash partition:0 "$WORK_DIR/gpt_both0_dual.bin"
-  fastboot -s "$SERIAL" reboot bootloader
+  "$FASTBOOT_EXE" -s "$SERIAL" flash partition:0 "$WORK_DIR/gpt_both0_dual.bin"
+  "$FASTBOOT_EXE" -s "$SERIAL" reboot bootloader
   python3 "$INSTALLER_DIR/restore_android.py" --helper wait-reboot --serial "$SERIAL"
   # Verify Dual-Boot partitions, requested WIN_GB, and exact pre-repartition LUN 0 total capacity BEFORE userdata erase!
   python3 "$INSTALLER_DIR/restore_android.py" --helper verify-mode --serial "$SERIAL" --mode dual --expected-win-gb "$WIN_GB" --expected-total-userdata "$UDATA_SZ"
   if [[ "$WIPE_USERDATA" == "yes" ]]; then
     echo "[STEP 2b/4] Erasing shrunk Android userdata & metadata (--wipe-userdata=yes)..."
-    fastboot -s "$SERIAL" erase userdata
-    fastboot -s "$SERIAL" erase metadata
+    "$FASTBOOT_EXE" -s "$SERIAL" erase userdata
+    "$FASTBOOT_EXE" -s "$SERIAL" erase metadata
   fi
 else
   echo "[STEP 2/4] Skipping GPT repartition (action=$ACTION, mode=$MODE, repartition=$REPARTITION)."
@@ -845,15 +871,15 @@ if [[ "$MODE" == "single" ]]; then
   fi
 fi
 echo "[STEP 3/4] Flashing 4K-sector FAT32 WinPE image to '$TARGET_STAGE_PART', then clearing previous ESP ('$TARGET_ESP_PART')..."
-fastboot -s "$SERIAL" erase "$TARGET_STAGE_PART"
+"$FASTBOOT_EXE" -s "$SERIAL" erase "$TARGET_STAGE_PART"
 python3 "$INSTALLER_DIR/flash_raw_sparse.py" --serial "$SERIAL" --partition "$TARGET_STAGE_PART" --image "$STAGE_IMG"
 rm -f "$STAGE_IMG"
 # Erase previous ESP ONLY after winstage has flashed cleanly so UEFI boots WinPE on winstage
 # while never leaving the device unbootable if flashing is interrupted.
-fastboot -s "$SERIAL" erase "$TARGET_ESP_PART"
+"$FASTBOOT_EXE" -s "$SERIAL" erase "$TARGET_ESP_PART"
 
 echo "[STEP 3b/4] Rebooting Fastboot cleanly to flush ABL download buffer before booting UEFI..."
-fastboot -s "$SERIAL" reboot bootloader
+"$FASTBOOT_EXE" -s "$SERIAL" reboot bootloader
 python3 "$INSTALLER_DIR/restore_android.py" --helper wait-reboot --serial "$SERIAL"
 
 if [[ "$ACTION" == "update-drivers" ]]; then
@@ -878,10 +904,10 @@ if [[ "$FLASH_UEFI" == "legacy-slot" ]]; then
   fi
   OTHER_SLOT="$LEGACY_OTHER_SLOT"
   echo "[STEP 4a/4] [Legacy 2-Slot] Flashing $(basename "$UEFI_IMG") to inactive slot 'boot_${OTHER_SLOT}' (preserving Android on 'boot_${CUR_SLOT}')..."
-  fastboot -s "$SERIAL" flash "boot_${OTHER_SLOT}" "$UEFI_IMG"
-  fastboot -s "$SERIAL" set_active "$OTHER_SLOT"
+  "$FASTBOOT_EXE" -s "$SERIAL" flash "boot_${OTHER_SLOT}" "$UEFI_IMG"
+  "$FASTBOOT_EXE" -s "$SERIAL" set_active "$OTHER_SLOT"
 fi
-fastboot -s "$SERIAL" boot "$UEFI_IMG"
+"$FASTBOOT_EXE" -s "$SERIAL" boot "$UEFI_IMG"
 echo ""
 echo "[OK] Handed off to WinPE! Do not disconnect power until Windows 11 desktop appears."
 if [[ "$FLASH_UEFI" == "dualboot" ]]; then

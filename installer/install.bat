@@ -44,6 +44,7 @@ set "NON_INTERACTIVE=0"
 set "DRY_RUN=0"
 set "CONFIRM_SINGLE_BOOT=0"
 set "CONFIRM_LEGACY_SLOT=0"
+set "FASTBOOT_EXE="
 set "WS_ELEVATED=0"
 set "WS_ELEV_EXTRA="
 
@@ -788,9 +789,8 @@ if "%DRY_RUN%"=="0" (
         call :maybe_pause
         exit /b 1
     )
-    fastboot --version >nul 2>&1
+    call :ensure_fastboot
     if errorlevel 1 (
-        echo [ERROR] fastboot.exe not found in PATH! Install Android Platform Tools.
         call :maybe_pause
         exit /b 1
     )
@@ -885,26 +885,48 @@ REM --- Step 2/5: Generate WinPE scripts, optional unattend.xml, and driver/firm
 echo [2/5] Generating WinPE scripts and driver/firmware bundle ^(action=%ACTION%^)...
 set "GEN_NONINT_ARG="
 if "%NON_INTERACTIVE%"=="1" if "%HAS_PAYLOAD_NONINT%"=="1" set "GEN_NONINT_ARG=--non-interactive"
-set "GEN_DUALBOOT_ARGS=--flash-uefi %FLASH_UEFI%"
+set "GEN_USE_IMG=0"
+set "GEN_USE_DB=0"
 if "%FLASH_UEFI%"=="dualboot" goto :set_gen_dualboot
 if "%FLASH_UEFI%"=="auto" goto :set_gen_auto
 goto :run_gen_payload
 :set_gen_dualboot
 if not exist "%DUALBOOT_SHIM%" goto :run_gen_payload
 if not exist "%UEFI_FD%" goto :run_gen_payload
-if exist "%UEFI_IMG%" set "GEN_DUALBOOT_ARGS=--flash-uefi dualboot --uefi-img "%UEFI_IMG%" --dualboot-shim "%DUALBOOT_SHIM%" --uefi-fd "%UEFI_FD%""
-if not exist "%UEFI_IMG%" set "GEN_DUALBOOT_ARGS=--flash-uefi dualboot --dualboot-shim "%DUALBOOT_SHIM%" --uefi-fd "%UEFI_FD%""
+set "GEN_USE_DB=1"
+if exist "%UEFI_IMG%" set "GEN_USE_IMG=1"
 goto :run_gen_payload
 :set_gen_auto
-if exist "%UEFI_IMG%" set "GEN_DUALBOOT_ARGS=--flash-uefi auto --uefi-img "%UEFI_IMG%""
-if exist "%UEFI_IMG%" if exist "%DUALBOOT_SHIM%" if exist "%UEFI_FD%" set "GEN_DUALBOOT_ARGS=--flash-uefi auto --uefi-img "%UEFI_IMG%" --dualboot-shim "%DUALBOOT_SHIM%" --uefi-fd "%UEFI_FD%""
+if exist "%UEFI_IMG%" set "GEN_USE_IMG=1"
+if exist "%UEFI_IMG%" if exist "%DUALBOOT_SHIM%" if exist "%UEFI_FD%" set "GEN_USE_DB=1"
 :run_gen_payload
-if "%HAS_PAYLOAD_ACTION%"=="1" (
-    "%PYTHON_EXE%" %PYTHON_ARG% "%INSTALLER_DIR%\generate_payload.py" --action "%ACTION%" --mode "%MODE%" --win-gb %WIN_GB% --esp-part %ESP_PART% --stage-part %STAGE_PART_NUM% --win-part %WIN_PART% --username "%WIN_USER%" --password "%WIN_PASS%" --index %EFFECTIVE_INDEX% %GEN_NONINT_ARG% %GEN_DUALBOOT_ARGS% --out "%PAYLOAD_DIR%" --skip-iso
-) else (
-    "%PYTHON_EXE%" %PYTHON_ARG% "%INSTALLER_DIR%\generate_payload.py" --mode "%MODE%" --win-gb %WIN_GB% --esp-part %ESP_PART% --stage-part %STAGE_PART_NUM% --win-part %WIN_PART% --username "%WIN_USER%" --password "%WIN_PASS%" --index %EFFECTIVE_INDEX% --out "%PAYLOAD_DIR%" --skip-iso
-)
-if errorlevel 1 (
+if not "%HAS_PAYLOAD_ACTION%"=="1" goto :gen_payload_legacy
+if "%GEN_USE_IMG%"=="1" if "%GEN_USE_DB%"=="1" goto :gen_payload_img_db
+if "%GEN_USE_DB%"=="1" goto :gen_payload_db
+if "%GEN_USE_IMG%"=="1" goto :gen_payload_img
+goto :gen_payload_plain
+
+:gen_payload_legacy
+"%PYTHON_EXE%" %PYTHON_ARG% "%INSTALLER_DIR%\generate_payload.py" --mode "%MODE%" --win-gb %WIN_GB% --esp-part %ESP_PART% --stage-part %STAGE_PART_NUM% --win-part %WIN_PART% --username "%WIN_USER%" --password "%WIN_PASS%" --index %EFFECTIVE_INDEX% --out "%PAYLOAD_DIR%" --skip-iso
+goto :after_gen_payload
+
+:gen_payload_img_db
+"%PYTHON_EXE%" %PYTHON_ARG% "%INSTALLER_DIR%\generate_payload.py" --action "%ACTION%" --mode "%MODE%" --win-gb %WIN_GB% --esp-part %ESP_PART% --stage-part %STAGE_PART_NUM% --win-part %WIN_PART% --username "%WIN_USER%" --password "%WIN_PASS%" --index %EFFECTIVE_INDEX% %GEN_NONINT_ARG% --flash-uefi "%FLASH_UEFI%" --uefi-img "%UEFI_IMG%" --dualboot-shim "%DUALBOOT_SHIM%" --uefi-fd "%UEFI_FD%" --out "%PAYLOAD_DIR%" --skip-iso
+goto :after_gen_payload
+
+:gen_payload_db
+"%PYTHON_EXE%" %PYTHON_ARG% "%INSTALLER_DIR%\generate_payload.py" --action "%ACTION%" --mode "%MODE%" --win-gb %WIN_GB% --esp-part %ESP_PART% --stage-part %STAGE_PART_NUM% --win-part %WIN_PART% --username "%WIN_USER%" --password "%WIN_PASS%" --index %EFFECTIVE_INDEX% %GEN_NONINT_ARG% --flash-uefi "%FLASH_UEFI%" --dualboot-shim "%DUALBOOT_SHIM%" --uefi-fd "%UEFI_FD%" --out "%PAYLOAD_DIR%" --skip-iso
+goto :after_gen_payload
+
+:gen_payload_img
+"%PYTHON_EXE%" %PYTHON_ARG% "%INSTALLER_DIR%\generate_payload.py" --action "%ACTION%" --mode "%MODE%" --win-gb %WIN_GB% --esp-part %ESP_PART% --stage-part %STAGE_PART_NUM% --win-part %WIN_PART% --username "%WIN_USER%" --password "%WIN_PASS%" --index %EFFECTIVE_INDEX% %GEN_NONINT_ARG% --flash-uefi "%FLASH_UEFI%" --uefi-img "%UEFI_IMG%" --out "%PAYLOAD_DIR%" --skip-iso
+goto :after_gen_payload
+
+:gen_payload_plain
+"%PYTHON_EXE%" %PYTHON_ARG% "%INSTALLER_DIR%\generate_payload.py" --action "%ACTION%" --mode "%MODE%" --win-gb %WIN_GB% --esp-part %ESP_PART% --stage-part %STAGE_PART_NUM% --win-part %WIN_PART% --username "%WIN_USER%" --password "%WIN_PASS%" --index %EFFECTIVE_INDEX% %GEN_NONINT_ARG% --flash-uefi "%FLASH_UEFI%" --out "%PAYLOAD_DIR%" --skip-iso
+
+:after_gen_payload
+if not "%ERRORLEVEL%"=="0" (
     echo [ERROR] Payload generation failed!
     goto :fail
 )
@@ -977,31 +999,8 @@ if "%FLASH_UEFI%"=="legacy-slot" (
 )
 
 if "%ACTION%"=="install" if "%MODE%"=="dual" if /i "%REPARTITION%"=="yes" (
-    echo [5a/5] Updating LUN 0 Dual-Boot GPT via native Fastboot ^(HyperOS 1/2/3/4 compatible^)...
-    echo        Protected partitions 1..28 ^(xbl/abl/persist/modemst/super^) will NEVER be touched.
-    call :preflight_fresh_repart
+    call :step5a_repart_dual
     if errorlevel 1 goto :fail
-    call :run_dual_gpt
-    if errorlevel 1 goto :fail
-    fastboot -s "%SERIAL%" flash partition:0 "%WORK_DIR%\gpt_both0_dual.bin"
-    if errorlevel 1 (
-        echo [ERROR] Failed to flash Dual-Boot GPT!
-        goto :fail
-    )
-    fastboot -s "%SERIAL%" reboot bootloader
-    if errorlevel 1 (
-        echo [ERROR] Failed to reboot to bootloader after GPT update!
-        goto :fail
-    )
-    call :wait_fastboot_ready
-    if errorlevel 1 goto :fail
-    REM Verify Dual-Boot partitions, requested WIN_GB, and exact pre-repartition total capacity BEFORE optional userdata erase!
-    call :verify_repart_dual
-    if errorlevel 1 goto :fail
-    if "%WIPE_USERDATA%"=="yes" (
-        call :wipe_shrunk_userdata
-        if errorlevel 1 goto :fail
-    )
 )
 if not "%ACTION%"=="install" goto :verify_layout_after_repart
 if not "%MODE%"=="dual" goto :verify_layout_after_repart
@@ -1019,7 +1018,7 @@ if "%MODE%"=="single" (
 )
 
 echo [5b/5] Streaming 4K FAT32 WinPE image to '%STAGE_PART%', then clearing previous ESP ^('%ESP_NAME%'^)...
-fastboot -s "%SERIAL%" erase "%STAGE_PART%"
+"%FASTBOOT_EXE%" -s "%SERIAL%" erase "%STAGE_PART%"
 if not "%ERRORLEVEL%"=="0" (
     echo [ERROR] Failed to erase '%STAGE_PART%' before flashing!
     goto :fail
@@ -1027,7 +1026,7 @@ if not "%ERRORLEVEL%"=="0" (
 if exist "%INSTALLER_DIR%\flash_raw_sparse.py" (
     "%PYTHON_EXE%" %PYTHON_ARG% "%INSTALLER_DIR%\flash_raw_sparse.py" --serial "%SERIAL%" --partition "%STAGE_PART%" --image "%STAGE_IMG%"
 ) else (
-    fastboot -s "%SERIAL%" -S 448M flash "%STAGE_PART%" "%STAGE_IMG%"
+    "%FASTBOOT_EXE%" -s "%SERIAL%" -S 448M flash "%STAGE_PART%" "%STAGE_IMG%"
 )
 if not "%ERRORLEVEL%"=="0" (
     echo [ERROR] Failed to flash '%STAGE_PART%'! Previous ESP '%ESP_NAME%' was NOT erased.
@@ -1035,13 +1034,13 @@ if not "%ERRORLEVEL%"=="0" (
 )
 del /f /q "%STAGE_IMG%"
 REM Erase previous ESP ONLY after winstage has flashed cleanly (install.sh parity)
-fastboot -s "%SERIAL%" erase "%ESP_NAME%"
+"%FASTBOOT_EXE%" -s "%SERIAL%" erase "%ESP_NAME%"
 if not "%ERRORLEVEL%"=="0" (
     echo [ERROR] Failed to erase previous ESP '%ESP_NAME%'!
     goto :fail
 )
 echo [5b/5] Rebooting Fastboot cleanly to flush ABL download buffer before booting UEFI...
-fastboot -s "%SERIAL%" reboot bootloader
+"%FASTBOOT_EXE%" -s "%SERIAL%" reboot bootloader
 if not "%ERRORLEVEL%"=="0" (
     echo [ERROR] Failed to reboot to bootloader after staging flash!
     goto :fail
@@ -1060,8 +1059,8 @@ if "%ACTION%"=="update-drivers" (
 ) else (
     echo [5c/5] Booting WinSheng UEFI ^("%UEFI_BASENAME%"^) into unattended WinPE installer...
 )
-fastboot -s "%SERIAL%" boot "%UEFI_IMG%"
-if errorlevel 1 (
+"%FASTBOOT_EXE%" -s "%SERIAL%" boot "%UEFI_IMG%"
+if not "%ERRORLEVEL%"=="0" (
     echo [ERROR] fastboot boot "%UEFI_IMG%" failed!
     goto :fail
 )
@@ -1087,7 +1086,7 @@ exit /b 0
 
 :do_restore_android
 if "%DRY_RUN%"=="0" (
-    call :check_fastboot
+    call :ensure_fastboot
     if errorlevel 1 (
         call :maybe_pause
         exit /b 1
@@ -1106,22 +1105,39 @@ if not "%ERRORLEVEL%"=="0" goto :fail
 call :maybe_pause
 exit /b 0
 
-:check_fastboot
-fastboot --version >nul 2>&1
+:ensure_fastboot
+set "WS_EFB_OUT=%TEMP%\winsheng_efb_%RANDOM%_%RANDOM%.txt"
+"%PYTHON_EXE%" %PYTHON_ARG% "%INSTALLER_DIR%\ensure_fastboot.py" --release-dir "%REPO_ROOT%" --work-dir "%WORK_DIR%" --out-file "%WS_EFB_OUT%" >nul
 if not "%ERRORLEVEL%"=="0" (
-    echo [ERROR] fastboot.exe not found in PATH! Install Android Platform Tools.
+    if exist "%WS_EFB_OUT%" del /f /q "%WS_EFB_OUT%" >nul 2>&1
+    echo [ERROR] Could not provision a modern Android Platform-Tools fastboot.exe!
     exit /b 1
 )
+set "FASTBOOT_EXE="
+if exist "%WS_EFB_OUT%" (
+    set /p FASTBOOT_EXE=<"%WS_EFB_OUT%"
+    del /f /q "%WS_EFB_OUT%" >nul 2>&1
+)
+if not defined FASTBOOT_EXE (
+    echo [ERROR] ensure_fastboot.py returned an empty fastboot path!
+    exit /b 1
+)
+if not exist "%FASTBOOT_EXE%" (
+    echo [ERROR] Resolved fastboot binary does not exist: "%FASTBOOT_EXE%"
+    exit /b 1
+)
+set "WINSHENG_FASTBOOT=%FASTBOOT_EXE%"
+for %%F in ("%FASTBOOT_EXE%") do set "PATH=%%~dpF;%PATH%"
 exit /b 0
 
 :wipe_shrunk_userdata
 echo [5a/5] Formatting shrunk Android userdata ^& metadata ^(--wipe-userdata=yes^)...
-fastboot -s "%SERIAL%" erase userdata
+"%FASTBOOT_EXE%" -s "%SERIAL%" erase userdata
 if not "%ERRORLEVEL%"=="0" (
     echo [ERROR] Failed to erase Android userdata!
     exit /b 1
 )
-fastboot -s "%SERIAL%" erase metadata
+"%FASTBOOT_EXE%" -s "%SERIAL%" erase metadata
 if not "%ERRORLEVEL%"=="0" (
     echo [ERROR] Failed to erase Android metadata!
     exit /b 1
@@ -1225,27 +1241,61 @@ exit /b %ERRORLEVEL%
 if "%NON_INTERACTIVE%"=="0" pause
 exit /b 0
 
+:step5a_repart_dual
+echo [5a/5] Updating LUN 0 Dual-Boot GPT via native Fastboot ^(HyperOS 1/2/3/4 compatible^)...
+echo        Protected partitions 1..28 ^(xbl/abl/persist/modemst/super^) will NEVER be touched.
+call :preflight_fresh_repart
+if not "%ERRORLEVEL%"=="0" exit /b 1
+call :run_dual_gpt
+if not "%ERRORLEVEL%"=="0" exit /b 1
+"%FASTBOOT_EXE%" -s "%SERIAL%" flash partition:0 "%WORK_DIR%\gpt_both0_dual.bin"
+if not "%ERRORLEVEL%"=="0" (
+    echo [ERROR] Failed to flash Dual-Boot GPT!
+    exit /b 1
+)
+"%FASTBOOT_EXE%" -s "%SERIAL%" reboot bootloader
+if not "%ERRORLEVEL%"=="0" (
+    echo [ERROR] Failed to reboot to bootloader after GPT update!
+    exit /b 1
+)
+call :wait_fastboot_ready
+if not "%ERRORLEVEL%"=="0" exit /b 1
+REM Verify Dual-Boot partitions, requested WIN_GB, and exact pre-repartition total capacity BEFORE optional userdata erase!
+call :verify_repart_dual
+if not "%ERRORLEVEL%"=="0" exit /b 1
+if not "%WIPE_USERDATA%"=="yes" exit /b 0
+call :wipe_shrunk_userdata
+if not "%ERRORLEVEL%"=="0" exit /b 1
+exit /b 0
+
 :find_python
-python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)" >nul 2>&1
-if not errorlevel 1 (
-    for /f "delims=" %%P in ('python -c "import sys; print(sys.executable)" 2^>nul') do set "PYTHON_EXE=%%P"
+set "PY_FIND_TMP=%TEMP%\winsheng_py_%RANDOM%_%RANDOM%.txt"
+del /f /q "%PY_FIND_TMP%" >nul 2>&1
+python -c "import ctypes,sys; sys.exit(1) if sys.version_info<(3,9) else None; p=sys.executable; cp=ctypes.windll.kernel32.GetConsoleCP(); enc=f'cp{cp}' if cp else 'mbcs'; enc_ok=lambda s:(s.encode(enc,'replace').decode(enc)==s); out=p if enc_ok(p) else (lambda b:(ctypes.windll.kernel32.GetShortPathNameW(p,b,len(b)),b.value)[1])(ctypes.create_unicode_buffer(32768)); open(sys.argv[1],'wb').write(out.encode(enc)+b'\r\n')" "%PY_FIND_TMP%" >nul 2>&1
+if "%ERRORLEVEL%"=="0" if exist "%PY_FIND_TMP%" (
+    set /p PYTHON_EXE=<"%PY_FIND_TMP%"
+    del /f /q "%PY_FIND_TMP%" >nul 2>&1
     if defined PYTHON_EXE exit /b 0
 )
-py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)" >nul 2>&1
-if not errorlevel 1 (
-    for /f "delims=" %%P in ('py -3 -c "import sys; print(sys.executable)" 2^>nul') do set "PYTHON_EXE=%%P"
+del /f /q "%PY_FIND_TMP%" >nul 2>&1
+py -3 -c "import ctypes,sys; sys.exit(1) if sys.version_info<(3,9) else None; p=sys.executable; cp=ctypes.windll.kernel32.GetConsoleCP(); enc=f'cp{cp}' if cp else 'mbcs'; enc_ok=lambda s:(s.encode(enc,'replace').decode(enc)==s); out=p if enc_ok(p) else (lambda b:(ctypes.windll.kernel32.GetShortPathNameW(p,b,len(b)),b.value)[1])(ctypes.create_unicode_buffer(32768)); open(sys.argv[1],'wb').write(out.encode(enc)+b'\r\n')" "%PY_FIND_TMP%" >nul 2>&1
+if "%ERRORLEVEL%"=="0" if exist "%PY_FIND_TMP%" (
+    set /p PYTHON_EXE=<"%PY_FIND_TMP%"
+    del /f /q "%PY_FIND_TMP%" >nul 2>&1
     if defined PYTHON_EXE exit /b 0
 )
+del /f /q "%PY_FIND_TMP%" >nul 2>&1
 for /d %%D in ("%LOCALAPPDATA%\Programs\Python\Python*" "C:\Python*") do (
-    if exist "%%~D\python.exe" (
-        "%%~D\python.exe" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)" >nul 2>&1
-        if not errorlevel 1 (
-            set "PYTHON_EXE=%%~D\python.exe"
-            exit /b 0
-        )
-    )
+    if not defined PYTHON_EXE if exist "%%~D\python.exe" call :probe_python_candidate "%%~D\python.exe"
 )
+if defined PYTHON_EXE exit /b 0
 exit /b 1
+
+:probe_python_candidate
+"%~1" -c "import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)" >nul 2>&1
+if not "%ERRORLEVEL%"=="0" exit /b 1
+set "PYTHON_EXE=%~1"
+exit /b 0
 
 :find_wim_tools
 for /f "delims=" %%Z in ('where 7z.exe 2^>nul') do if not defined SEVENZIP_EXE set "SEVENZIP_EXE=%%Z"
@@ -1275,7 +1325,7 @@ exit /b 0
 :try_release_root
 set "CAND=%~f1"
 if "%ACTION%"=="restore-android" (
-    if exist "%CAND%\installer\restore_android.py" if exist "%CAND%\installer\gen_dual_gpt.py" if exist "%CAND%\installer\patch_dualboot.py" (
+    if exist "%CAND%\installer\restore_android.py" if exist "%CAND%\installer\gen_dual_gpt.py" if exist "%CAND%\installer\patch_dualboot.py" if exist "%CAND%\installer\ensure_fastboot.py" (
         findstr /c:"validate_backup_stock_gpt" "%CAND%\installer\gen_dual_gpt.py" >nul 2>&1
         if not errorlevel 1 (
             findstr /c:"validate_stock_boot_bytes" "%CAND%\installer\patch_dualboot.py" >nul 2>&1
@@ -1297,7 +1347,7 @@ if "%ACTION%"=="restore-android" (
     )
     exit /b 1
 )
-if exist "%CAND%\installer\generate_payload.py" if exist "%CAND%\installer\gen_dual_gpt.py" if exist "%CAND%\installer\restore_android.py" if exist "%CAND%\installer\patch_dualboot.py" if exist "%CAND%\dist\UEFI-sheng.img" if exist "%CAND%\dist\drivers" (
+if exist "%CAND%\installer\generate_payload.py" if exist "%CAND%\installer\gen_dual_gpt.py" if exist "%CAND%\installer\restore_android.py" if exist "%CAND%\installer\patch_dualboot.py" if exist "%CAND%\installer\ensure_fastboot.py" if exist "%CAND%\dist\UEFI-sheng.img" if exist "%CAND%\dist\drivers" (
     findstr /c:"--fastboot-hex" "%CAND%\installer\gen_dual_gpt.py" >nul 2>&1
     if not errorlevel 1 (
         findstr /c:"validate_stock_boot_bytes" "%CAND%\installer\patch_dualboot.py" >nul 2>&1
@@ -1678,12 +1728,12 @@ if not defined OTHER_SLOT (
     exit /b 1
 )
 echo [5c-slot/5] Flashing %UEFI_BASENAME% to inactive slot 'boot_%OTHER_SLOT%' ^(preserving Android on 'boot_%CUR_SLOT%'^)...
-fastboot -s "%SERIAL%" flash "boot_%OTHER_SLOT%" "%UEFI_IMG%"
+"%FASTBOOT_EXE%" -s "%SERIAL%" flash "boot_%OTHER_SLOT%" "%UEFI_IMG%"
 if not "%ERRORLEVEL%"=="0" (
     echo [ERROR] Failed to flash UEFI to boot_%OTHER_SLOT%!
     exit /b 1
 )
-fastboot -s "%SERIAL%" set_active %OTHER_SLOT%
+"%FASTBOOT_EXE%" -s "%SERIAL%" set_active %OTHER_SLOT%
 if not "%ERRORLEVEL%"=="0" (
     echo [ERROR] Failed to set active slot to %OTHER_SLOT%!
     exit /b 1
@@ -1842,20 +1892,44 @@ def _console_encoding() -> str:
     return "utf-8"
 
 
+def _encode_cmd_lossless(text: str, enc: str) -> bytes | None:
+    try:
+        raw = text.encode(enc, errors="strict")
+        if raw.decode(enc, errors="strict") != text:
+            return None
+        return raw + b"\r\n"
+    except UnicodeError:
+        return None
+
+
 def _write_cmd_out(out_path: str, text: str) -> None:
     enc = _console_encoding()
-    Path(out_path).write_bytes((text + "\r\n").encode(enc, errors="replace"))
+    encoded = _encode_cmd_lossless(text, enc)
+    if encoded is None:
+        if sys.platform == "win32":
+            import ctypes
+            buf = ctypes.create_unicode_buffer(32768)
+            n = ctypes.windll.kernel32.GetShortPathNameW(text, buf, len(buf))
+            if n and n < len(buf):
+                encoded = _encode_cmd_lossless(buf.value, enc)
+        if encoded is None:
+            raise RuntimeError(
+                f"Path {text!r} cannot be losslessly represented in Windows console codepage {enc}"
+            )
+    Path(out_path).write_bytes(encoded)
 
 
 def _is_valid_release_root(p: Path) -> bool:
     gpt_py = p / "installer" / "gen_dual_gpt.py"
     pdb_py = p / "installer" / "patch_dualboot.py"
     ra_py = p / "installer" / "restore_android.py"
+    efb_py = p / "installer" / "ensure_fastboot.py"
     if not (
         (p / "installer" / "generate_payload.py").is_file()
         and ra_py.is_file()
         and gpt_py.is_file()
         and pdb_py.is_file()
+        and efb_py.is_file()
         and (p / "dist" / "UEFI-sheng.img").is_file()
         and (p / "dist" / "drivers").is_dir()
     ):
@@ -1864,6 +1938,7 @@ def _is_valid_release_root(p: Path) -> bool:
         gpt_txt = gpt_py.read_text(encoding="utf-8", errors="ignore")
         pdb_txt = pdb_py.read_text(encoding="utf-8", errors="ignore")
         ra_txt = ra_py.read_text(encoding="utf-8", errors="ignore")
+        efb_txt = efb_py.read_text(encoding="utf-8", errors="ignore")
         return (
             "--fastboot-hex" in gpt_txt
             and "validate_backup_stock_gpt" in gpt_txt
@@ -1871,6 +1946,7 @@ def _is_valid_release_root(p: Path) -> bool:
             and "preflight-fresh-repart" in ra_txt
             and "expected-total-userdata" in ra_txt
             and "check_getvar_all_no_foreign_parts" in ra_txt
+            and "ensure_fastboot" in efb_txt
         )
     except OSError:
         return False
@@ -1880,16 +1956,19 @@ def _is_valid_restore_root(p: Path) -> bool:
     gpt_py = p / "installer" / "gen_dual_gpt.py"
     pdb_py = p / "installer" / "patch_dualboot.py"
     ra_py = p / "installer" / "restore_android.py"
+    efb_py = p / "installer" / "ensure_fastboot.py"
     if not (
         ra_py.is_file()
         and gpt_py.is_file()
         and pdb_py.is_file()
+        and efb_py.is_file()
     ):
         return False
     try:
         gpt_txt = gpt_py.read_text(encoding="utf-8", errors="ignore")
         pdb_txt = pdb_py.read_text(encoding="utf-8", errors="ignore")
         ra_txt = ra_py.read_text(encoding="utf-8", errors="ignore")
+        efb_txt = efb_py.read_text(encoding="utf-8", errors="ignore")
         return (
             "--restore-stock" in gpt_txt
             and "validate_backup_stock_gpt" in gpt_txt
@@ -1898,6 +1977,7 @@ def _is_valid_restore_root(p: Path) -> bool:
             and "preflight-fresh-repart" in ra_txt
             and "expected-total-userdata" in ra_txt
             and "check_getvar_all_no_foreign_parts" in ra_txt
+            and "ensure_fastboot" in efb_txt
         )
     except OSError:
         return False
@@ -2279,6 +2359,24 @@ def cmd_inject_pe() -> int:
     peshl = payload_dir / "winpeshl.ini"
     gptfix = repo_root / "dist" / "tools" / "WinShengGptFix.exe"
     uefiflash = repo_root / "dist" / "tools" / "WinShengUefiFlash.exe"
+    flash_uefi = os.environ.get("WS_FLASH_UEFI", "").strip().lower()
+
+    if not gptfix.is_file():
+        print(f"[ERROR] Mandatory WinShengGptFix.exe missing for WinPE boot.wim injection: {gptfix}", file=sys.stderr)
+        return 1
+    gptfix_raw = gptfix.read_bytes()
+    missing_gpt_toks = [
+        t.decode("ascii")
+        for t in (b"--verify-part", b"--verify-vol", b"--verify-single-boot", b"SINGLE_BOOT_OK=", b"VERIFY_VOL_OK=", b"--find-vol", b"--fix-disk")
+        if t not in gptfix_raw
+    ]
+    if missing_gpt_toks:
+        print(f"[ERROR] Outdated/incompatible WinShengGptFix.exe ({gptfix}): missing {', '.join(missing_gpt_toks)}", file=sys.stderr)
+        return 1
+    require_uefi_flash = flash_uefi in ("auto", "dualboot", "yes")
+    if require_uefi_flash and not uefiflash.is_file():
+        print(f"[ERROR] Mandatory WinShengUefiFlash.exe missing for flash_uefi={flash_uefi}: {uefiflash}", file=sys.stderr)
+        return 1
 
     if use_wimlib:
         info = subprocess.check_output([wl_exe, "info", str(boot_wim)], text=True, errors="replace")
@@ -2286,12 +2384,13 @@ def cmd_inject_pe() -> int:
         cmds = (
             f'add "{pe_cmd}" /WinShengPeInstall.cmd\n'
             f'add "{peshl}" /Windows/System32/winpeshl.ini\n'
+            f'add "{gptfix}" /Windows/System32/WinShengGptFix.exe\n'
         )
-        injected = ["WinShengPeInstall.cmd", "winpeshl.ini"]
-        if gptfix.is_file():
-            cmds += f'add "{gptfix}" /Windows/System32/WinShengGptFix.exe\n'
-            injected.append("WinShengGptFix.exe")
-        if uefiflash.is_file():
+        injected = ["WinShengPeInstall.cmd", "winpeshl.ini", "WinShengGptFix.exe"]
+        if require_uefi_flash or uefiflash.is_file():
+            if not uefiflash.is_file():
+                print(f"[ERROR] Mandatory WinShengUefiFlash.exe disappeared before WIMLIB update: {uefiflash}", file=sys.stderr)
+                return 1
             cmds += f'add "{uefiflash}" /Windows/System32/WinShengUefiFlash.exe\n'
             injected.append("WinShengUefiFlash.exe")
         subprocess.run([wl_exe, "update", str(boot_wim), str(boot_idx), "--no-acls"], input=cmds, text=True, check=True)
@@ -2312,9 +2411,8 @@ def cmd_inject_pe() -> int:
         sys32 = mnt_dir / "Windows" / "System32"
         sys32.mkdir(parents=True, exist_ok=True)
         shutil.copy2(peshl, sys32 / "winpeshl.ini")
-        if gptfix.is_file():
-            shutil.copy2(gptfix, sys32 / "WinShengGptFix.exe")
-        if uefiflash.is_file():
+        shutil.copy2(gptfix, sys32 / "WinShengGptFix.exe")
+        if require_uefi_flash or uefiflash.is_file():
             shutil.copy2(uefiflash, sys32 / "WinShengUefiFlash.exe")
         subprocess.run(["dism", "/English", "/Unmount-Wim", f"/MountDir:{mnt_dir}", "/Commit"], check=True)
         committed = True
