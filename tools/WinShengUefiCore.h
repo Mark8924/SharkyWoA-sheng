@@ -491,7 +491,7 @@ static inline int winsheng_is_uefi_boot_hdr(
     if (!ws_memeq(sec4k, kMagic, 8)) return 0;
     if (hdr_ver != 4U) return 0;
     if (rsz != 0U) return 0;
-    if (hdr_sz < 1580U || hdr_sz > WINSHENG_SECTOR_SIZE) return 0;
+    if (hdr_sz < 1584U || hdr_sz > WINSHENG_SECTOR_SIZE) return 0;
     if (ksz < WINSHENG_UEFI_MIN_KERNEL_SIZE || ksz >= WINSHENG_UEFI_MAX_KERNEL_SIZE) return 0;
     return 1;
 }
@@ -572,7 +572,7 @@ static inline int winsheng_validate_dualboot_shim(
         return 0;
     }
     uint32_t code0 = ws_rd32(shim + 0x00U);
-    if ((code0 & 0xFC000000U) != 0x14000000U) return 0;
+    if ((code0 & 0xFC000000U) != 0x14000000U || (code0 & 0x03FFFFFFU) == 0U) return 0;
     if (!ws_memeq(shim + 0x38U, kArm64, 4)) return 0;
     if (!ws_memeq(shim + 0x40U, kSig, 8)) return 0;
     if (!ws_memeq(shim + 0x60U, kExt, 8)) return 0;
@@ -631,7 +631,7 @@ static inline int winsheng_patch_dualboot_inplace(
     uint32_t cur_ksz = ws_rd32(work_buf + 8U);
     uint32_t rsz     = ws_rd32(work_buf + 12U);
     uint32_t hdr_sz  = ws_rd32(work_buf + 20U);
-    if (hdr_ver != 4U || hdr_sz < 1580U || hdr_sz > WINSHENG_SECTOR_SIZE) {
+    if (hdr_ver != 4U || hdr_sz < 1584U || hdr_sz > WINSHENG_SECTOR_SIZE) {
         return WINSHENG_PATCH_ERR_BOOT_HDR;
     }
     int is_gzip_hdr = (cur_ksz >= 18U &&
@@ -724,7 +724,8 @@ static inline int winsheng_patch_dualboot_inplace(
     uint64_t orig_c01       = 0ULL;
     uint64_t orig_raw_pe    = 0ULL;
     uint64_t aligned_orig_k = 0ULL;
-    int      was_update     = 0;
+    int      was_update        = 0;
+    int      has_lossless_meta = 0;
 
     if (winsheng_is_dualboot_kernel_page(kbase, (void *)0)) {
         /* Lossless re-update of an already-patched single-slot Dualboot kernel */
@@ -733,18 +734,25 @@ static inline int winsheng_patch_dualboot_inplace(
         text_offset    = ws_rd64(khdr + 0x08U);
         flags          = ws_rd64(khdr + 0x18U);
         aligned_orig_k = ws_rd64(khdr + 0x30U);
-        if ((patched_branch & 0xFC000000U) != 0x14000000U) {
+        uint32_t upd_imm26 = patched_branch & 0x03FFFFFFU;
+        if ((patched_branch & 0xFC000000U) != 0x14000000U || upd_imm26 == 0U || (upd_imm26 & 0x02000000U) != 0U) {
             return WINSHENG_PATCH_ERR_BAD_ARM64;
         }
         if (aligned_orig_k < WINSHENG_UEFI_MAX_KERNEL_SIZE ||
             kstart + aligned_orig_k > (uint64_t)cur_ksz) {
             return WINSHENG_PATCH_ERR_BOOT_HDR;
         }
+        uint64_t upd_target = 4ULL + (uint64_t)upd_imm26 * 4ULL;
+        if (upd_target < (uint64_t)shim_len || upd_target + 4ULL > aligned_orig_k) {
+            return WINSHENG_PATCH_ERR_BAD_ARM64;
+        }
         if (ws_memeq(khdr + 0x60U, kExt, 8)) {
+            has_lossless_meta = 1;
             orig_img_sz = ws_rd64(khdr + 0x48U);
             orig_c01    = ws_rd64(khdr + 0x50U);
             orig_raw_pe = ws_rd64(khdr + 0x58U);
         } else {
+            has_lossless_meta = 0;
             orig_img_sz = ws_rd64(khdr + 0x10U);
             orig_c01    = 0ULL;
             orig_raw_pe = aligned_orig_k & 0xFFFFFFFFULL;
@@ -752,16 +760,28 @@ static inline int winsheng_patch_dualboot_inplace(
     } else {
         /* First-time patch of a stock HyperOS ARM64 kernel */
         was_update = 0;
+        has_lossless_meta = 1;
+        uint32_t raw_k = cur_ksz - kstart;
         uint32_t code0 = ws_rd32(khdr + 0x00U);
         uint32_t code1 = ws_rd32(khdr + 0x04U);
-        if ((code1 & 0xFC000000U) == 0x14000000U) {
-            /* Real Xiaomi sheng stock kernel: MZ stub at +0x00, B <entry> at +0x04 */
-            patched_branch = code1;
-        } else if ((code0 & 0xFC000000U) == 0x14000000U) {
+        if ((code0 & 0xFC000000U) == 0x14000000U) {
             /* Standard ARM64 B <entry> at +0x00 -> shifts by +4 bytes to +0x04 -> imm26 - 1 */
             uint32_t imm26 = code0 & 0x03FFFFFFU;
-            if (imm26 == 0U) return WINSHENG_PATCH_ERR_BAD_ARM64;
-            patched_branch = 0x14000000U | ((imm26 - 1U) & 0x03FFFFFFU);
+            if (imm26 <= 1U || (imm26 & 0x02000000U) != 0U) return WINSHENG_PATCH_ERR_BAD_ARM64;
+            uint64_t target_off = (uint64_t)imm26 * 4ULL;
+            if (target_off < (uint64_t)shim_len || target_off + 4ULL > (uint64_t)raw_k) {
+                return WINSHENG_PATCH_ERR_BAD_ARM64;
+            }
+            patched_branch = 0x14000000U | (imm26 - 1U);
+        } else if ((code1 & 0xFC000000U) == 0x14000000U) {
+            /* Real Xiaomi sheng stock kernel: MZ stub at +0x00, forward B <entry> at +0x04 */
+            uint32_t imm26 = code1 & 0x03FFFFFFU;
+            if (imm26 == 0U || (imm26 & 0x02000000U) != 0U) return WINSHENG_PATCH_ERR_BAD_ARM64;
+            uint64_t target_off = 4ULL + (uint64_t)imm26 * 4ULL;
+            if (target_off < (uint64_t)shim_len || target_off + 4ULL > (uint64_t)raw_k) {
+                return WINSHENG_PATCH_ERR_BAD_ARM64;
+            }
+            patched_branch = code1;
         } else {
             return WINSHENG_PATCH_ERR_BAD_ARM64;
         }
@@ -769,7 +789,6 @@ static inline int winsheng_patch_dualboot_inplace(
         orig_img_sz = ws_rd64(khdr + 0x10U);
         flags       = ws_rd64(khdr + 0x18U);
         uint32_t orig_pe = ws_rd32(khdr + 0x3CU);
-        uint32_t raw_k   = cur_ksz - kstart;
         orig_c01    = (uint64_t)code0 | ((uint64_t)code1 << 32);
         orig_raw_pe = (uint64_t)raw_k | ((uint64_t)orig_pe << 32);
         aligned_orig_k = ws_align_up_u64((uint64_t)raw_k, WINSHENG_SECTOR_SIZE);
@@ -809,6 +828,9 @@ static inline int winsheng_patch_dualboot_inplace(
     ws_wr64(khdr + 0x48U, orig_img_sz);
     ws_wr64(khdr + 0x50U, orig_c01);
     ws_wr64(khdr + 0x58U, orig_raw_pe);
+    if (!has_lossless_meta) {
+        ws_memset(khdr + 0x60U, 0, 8U);
+    }
 
     /* Append SILICIUM_UEFI.fd right at khdr + aligned_orig_k and zero-pad to 4K */
     uint8_t *fd_dst = khdr + aligned_orig_k;
@@ -833,9 +855,11 @@ static inline int winsheng_patch_dualboot_inplace(
         ws_memmove(work_buf + WINSHENG_SECTOR_SIZE + aln_new_k, rd_saved, aln_rsz);
     }
 
-    /* Update Android Boot Image v4 header kernel_size (+8), preserve ramdisk_size (+12), clear signature_size (+44) */
+    /* Update Android Boot Image v4 header kernel_size (+8), preserve cmdline (+44) & ramdisk_size (+12), clear signature_size (+1580) */
     ws_wr32(work_buf + 8U, (uint32_t)new_ksz_u64);
-    ws_wr32(work_buf + 44U, 0U);
+    if (hdr_sz >= 1584U) {
+        ws_wr32(work_buf + 1580U, 0U);
+    }
 
     *out_total_bytes = total_bytes;
     *out_new_ksz     = (uint32_t)new_ksz_u64;

@@ -208,10 +208,11 @@ static void test_dualboot_patching_and_planning(void) {
     memcpy(fd2, "FD_V2_MARKER", 12);
 
     make_boot_hdr(work, raw_k, 0, 1584, 4);
-    wr32_le(work + 44, 4096); /* Simulate AVB signature_size that must be cleared */
+    memcpy(work + 44, "console=ttyMSM0", 16); /* Verify v4 cmdline (+44) is preserved */
+    wr32_le(work + 1580, 4096); /* Simulate AVB v4 signature_size (+1580) that must be cleared */
     uint8_t *k = work + WINSHENG_SECTOR_SIZE;
     wr32_le(k + 0x00, 0xFA405A4DU);
-    wr32_le(k + 0x04, 0x14A1FFFFU);
+    wr32_le(k + 0x04, 0x14080000U); /* b +0x200000 (inside 4 MiB test kernel, past shim) */
     wr64_le(k + 0x08, 0ULL);
     wr64_le(k + 0x10, 0x2E00000ULL);
     wr64_le(k + 0x18, 0x0AULL);
@@ -235,9 +236,10 @@ static void test_dualboot_patching_and_planning(void) {
     assert(rc == WINSHENG_PATCH_OK && was_upd1 == 0);
     assert(out_ksz1 == (uint32_t)(aln_k + fd_sz));
     assert(out_tot1 == WINSHENG_SECTOR_SIZE + aln_k + fd_sz);
-    assert(ws_rd32(work + 44) == 0U); /* stale sig_sz cleared */
+    assert(memcmp(work + 44, "console=ttyMSM0", 16) == 0); /* v4 cmdline preserved */
+    assert(ws_rd32(work + 1580) == 0U); /* stale v4 sig_sz (+1580) cleared */
     assert(winsheng_classify_boot_slot(work, k, NULL, NULL) == WINSHENG_BOOT_DUALBOOT);
-    assert(ws_rd32(k + 0x04) == 0x14A1FFFFU);
+    assert(ws_rd32(k + 0x04) == 0x14080000U);
     assert(ws_rd64(k + 0x10) == 0x2E00000ULL); /* max(46 MiB, 8 MiB) aligned 2M = 46 MiB */
     assert(ws_rd64(k + 0x18) == 0x0AULL);
     assert(ws_rd64(k + 0x20) == 0xA7100000ULL);
@@ -258,7 +260,7 @@ static void test_dualboot_patching_and_planning(void) {
         &out_tot2, &out_ksz2, &was_upd2);
     assert(rc == WINSHENG_PATCH_OK && was_upd2 == 1);
     assert(out_tot2 == out_tot1 && out_ksz2 == out_ksz1);
-    assert(ws_rd32(k + 0x04) == 0x14A1FFFFU);
+    assert(ws_rd32(k + 0x04) == 0x14080000U);
     assert(ws_rd64(k + 0x30) == aln_k);
     assert(ws_rd64(k + 0x48) == 0x2E00000ULL);
     assert(memcmp(k + raw_k - 16, "HYPEROS_TAIL_OK!", 16) == 0);
@@ -300,6 +302,32 @@ static void test_dualboot_patching_and_planning(void) {
     assert(rc == WINSHENG_PATCH_OK && was_upd1 == 0);
     assert(ws_rd32(k + 0x04) == 0x140003FFU); /* b +0xFFC from +0x04 == exact same +0x1000 target! */
     assert(ws_rd64(k + 0x10) >= aln_k + fd_sz && (ws_rd64(k + 0x10) % (2ULL * 1024 * 1024)) == 0);
+
+    /* 2e. Round-6 #7: Reject forward entry branches landing inside BootShim overlay or past raw_k */
+    memset(work, 0, (size_t)cap);
+    make_boot_hdr(work, raw_k, 0, 1584, 4);
+    wr32_le(k + 0x00, 0x14000020U); /* target +0x80 < sizeof(shim)=400 -> must reject! */
+    memcpy(k + 0x38, "ARM\x64", 4);
+    rc = winsheng_patch_dualboot_inplace(
+        work, cap, cur_bytes, 192ULL * 1024 * 1024,
+        shim, sizeof(shim), fd1, fd_sz,
+        &out_tot1, &out_ksz1, &was_upd1);
+    assert(rc == WINSHENG_PATCH_ERR_BAD_ARM64);
+
+    wr32_le(k + 0x00, 0xFA405A4DU);
+    wr32_le(k + 0x04, 0x1400001FU); /* target +0x80 < sizeof(shim)=400 -> must reject! */
+    rc = winsheng_patch_dualboot_inplace(
+        work, cap, cur_bytes, 192ULL * 1024 * 1024,
+        shim, sizeof(shim), fd1, fd_sz,
+        &out_tot1, &out_ksz1, &was_upd1);
+    assert(rc == WINSHENG_PATCH_ERR_BAD_ARM64);
+
+    wr32_le(k + 0x04, 0x14FFFFFFU); /* target > raw_k -> must reject! */
+    rc = winsheng_patch_dualboot_inplace(
+        work, cap, cur_bytes, 192ULL * 1024 * 1024,
+        shim, sizeof(shim), fd1, fd_sz,
+        &out_tot1, &out_ksz1, &was_upd1);
+    assert(rc == WINSHENG_PATCH_ERR_BAD_ARM64);
 
     /* 3. Unified planner truth table (--dualboot and --auto) */
     uint64_t a_act = 0x007F000000000000ULL, b_in = 0x003A000000000000ULL;
@@ -465,7 +493,7 @@ static void test_ws_gunzip_and_hyperos4_patch(void) {
     assert(raw_kernel && ramdisk && gz_kernel && fd1 && fd2);
 
     wr32_le(raw_kernel + 0x00, 0xFA405A4DU);
-    wr32_le(raw_kernel + 0x04, 0x14B2EEEEU);
+    wr32_le(raw_kernel + 0x04, 0x14080000U); /* b +0x200000 (inside 5 MiB test kernel, past shim) */
     wr64_le(raw_kernel + 0x08, 0ULL);
     wr64_le(raw_kernel + 0x10, 0x2E00000ULL);
     wr64_le(raw_kernel + 0x18, 0x0AULL);
@@ -491,7 +519,8 @@ static void test_ws_gunzip_and_hyperos4_patch(void) {
     uint8_t *work = (uint8_t *)calloc(1, (size_t)work_cap);
     assert(work != NULL);
     make_boot_hdr(work, (uint32_t)gz_len, rsz, 1584, 4);
-    wr32_le(work + 44, 4096); /* stale AVB sig_size */
+    memcpy(work + 44, "console=ttyMSM0", 16); /* v4 cmdline (+44) */
+    wr32_le(work + 1580, 4096); /* stale AVB v4 sig_size (+1580) */
     memcpy(work + WINSHENG_SECTOR_SIZE, gz_kernel, gz_len);
     memcpy(work + WINSHENG_SECTOR_SIZE + aln_gz_k, ramdisk, rsz);
 
@@ -510,10 +539,11 @@ static void test_ws_gunzip_and_hyperos4_patch(void) {
     assert(out_tot1 == WINSHENG_SECTOR_SIZE + aln_raw_k + fd_sz + aln_rsz);
     assert(ws_rd32(work + 8) == out_ksz1);
     assert(ws_rd32(work + 12) == rsz);  /* ramdisk_size preserved! */
-    assert(ws_rd32(work + 44) == 0U);   /* sig_size cleared! */
+    assert(memcmp(work + 44, "console=ttyMSM0", 16) == 0); /* cmdline preserved! */
+    assert(ws_rd32(work + 1580) == 0U); /* v4 sig_size (+1580) cleared! */
     uint8_t *k = work + WINSHENG_SECTOR_SIZE;
     assert(winsheng_classify_boot_slot(work, k, NULL, NULL) == WINSHENG_BOOT_DUALBOOT);
-    assert(ws_rd32(k + 0x04) == 0x14B2EEEEU);
+    assert(ws_rd32(k + 0x04) == 0x14080000U);
     assert(memcmp(k + 0x2000, "HYPEROS4_KERNEL_BODY!", 21) == 0);
     assert(memcmp(k + raw_k - 21, "HYPEROS4_KERNEL_TAIL!", 21) == 0);
     assert(memcmp(k + aln_raw_k, "FD_H4_V1", 8) == 0);
