@@ -27,6 +27,9 @@ $ErrorActionPreference = 'Stop'
 $DiskClassGuid = '{4d36e967-e325-11ce-bfc1-08002be10318}'
 $FilterName    = 'WinShengGptGuard'
 
+if ($Install -and $Uninstall) {
+    throw "Cannot specify both -Install and -Uninstall in the same invocation."
+}
 if (-not ($Install -or $Uninstall -or $Status)) {
     $Status = $true
 }
@@ -145,6 +148,7 @@ function Update-UpperFiltersList {
     $result = [System.Collections.Generic.List[string]]::new()
     if (-not $RemoveOnly -and -not $hasPartmgr) {
         $result.Add($FilterName)
+        $result.Add('partmgr')
     }
     $inserted = (-not $RemoveOnly -and -not $hasPartmgr)
     foreach ($item in $clean) {
@@ -154,7 +158,17 @@ function Update-UpperFiltersList {
         }
         $result.Add($item)
     }
-    return [string[]]$result.ToArray()
+    return ,([string[]]$result.ToArray())
+}
+
+function Read-UpperFiltersList {
+    param([string]$ClassKeyPath)
+    $keyItem = Get-Item -LiteralPath $ClassKeyPath -ErrorAction Stop
+    $val = $keyItem.GetValue('UpperFilters', $null)
+    if ($null -eq $val) {
+        return ,@()
+    }
+    return ,([string[]]@($val))
 }
 
 $hiveLoaded = $false
@@ -168,7 +182,12 @@ if (-not [string]::IsNullOrWhiteSpace($OfflineSystemHive)) {
         throw "reg load HKLM\OFF_GPTG failed (exit=$LASTEXITCODE)"
     }
     $hiveLoaded = $true
-    $regRoot = 'HKLM:\OFF_GPTG\ControlSet001'
+    $defaultCs = 1
+    try {
+        $sel = Get-ItemProperty -Path 'HKLM:\OFF_GPTG\Select' -Name 'Default' -ErrorAction SilentlyContinue
+        if ($sel -and $sel.Default -ge 1) { $defaultCs = [int]$sel.Default }
+    } catch {}
+    $regRoot = ('HKLM:\OFF_GPTG\ControlSet{0:D3}' -f $defaultCs)
 }
 
 try {
@@ -180,17 +199,25 @@ try {
             throw "WinShengGptGuard.sys not found at $DriverSource"
         }
         $dstSys = Join-Path $TargetWindowsDir "System32\drivers\$FilterName.sys"
+        $hadExistingSys = Test-Path -LiteralPath $dstSys
         $copyRes = Install-ProtectedFile -Source $DriverSource -Destination $dstSys
         switch ($copyRes.Status) {
             'UpToDate'          { Write-Host "[OK] $dstSys already up to date (SHA256=$($copyRes.Hash)); skipped copy" }
             'Copied'            { Write-Host "[OK] Copied $DriverSource -> $dstSys" }
             'CopiedAfterAcl'    { Write-Host "[OK] Copied $DriverSource -> $dstSys (after granting Admin ACL)" }
             'ReplacedViaRename' { Write-Host "[OK] Replaced in-use $dstSys via atomic rename (reboot recommended)" }
-            'ScheduledOnReboot' { Write-Host "[OK] Scheduled $dstSys replacement on next reboot (PendingFileRenameOperations)" }
+            'ScheduledOnReboot' {
+                if (-not $hadExistingSys) {
+                    throw "Refusing to activate boot-start filter ${FilterName}: $dstSys does not yet exist on disk (only PendingFileRenameOperations was scheduled)."
+                }
+                Write-Host "[OK] Preserved existing boot-start $dstSys and scheduled upgrade on next reboot (PendingFileRenameOperations)"
+            }
             default             { throw "Failed installing $dstSys from ${DriverSource}: $($copyRes.Error)" }
         }
 
-        New-Item -Path $svcKey -Force | Out-Null
+        if (-not (Test-Path -LiteralPath $svcKey)) {
+            New-Item -Path $svcKey -ErrorAction Stop | Out-Null
+        }
         Set-ItemProperty -Path $svcKey -Name 'Type'         -Type DWord        -Value 1
         Set-ItemProperty -Path $svcKey -Name 'Start'        -Type DWord        -Value 0
         Set-ItemProperty -Path $svcKey -Name 'ErrorControl' -Type DWord        -Value 1
@@ -199,26 +226,16 @@ try {
         Set-ItemProperty -Path $svcKey -Name 'DisplayName'  -Type String       -Value 'WinSheng UFS GPT Guard Disk Class Upper Filter'
         Write-Host "[OK] Configured boot-start service $svcKey (Start=0, Type=1, ErrorControl=1)"
 
-        $existing = @()
-        try {
-            $val = (Get-ItemProperty -Path $clsKey -Name 'UpperFilters' -ErrorAction Stop).UpperFilters
-            if ($null -ne $val) { $existing = @($val) }
-        } catch {}
-
+        $existing = Read-UpperFiltersList -ClassKeyPath $clsKey
         $updated = Update-UpperFiltersList -Existing $existing -RemoveOnly $false
-        Set-ItemProperty -Path $clsKey -Name 'UpperFilters' -Type MultiString -Value $updated
+        Set-ItemProperty -Path $clsKey -Name 'UpperFilters' -Type MultiString -Value ([string[]]$updated)
         Write-Host "[OK] UpperFilters updated: [$($existing -join ', ')] -> [$($updated -join ', ')]"
     }
 
     if ($Uninstall) {
-        $existing = @()
-        try {
-            $val = (Get-ItemProperty -Path $clsKey -Name 'UpperFilters' -ErrorAction Stop).UpperFilters
-            if ($null -ne $val) { $existing = @($val) }
-        } catch {}
-
+        $existing = Read-UpperFiltersList -ClassKeyPath $clsKey
         $updated = Update-UpperFiltersList -Existing $existing -RemoveOnly $true
-        Set-ItemProperty -Path $clsKey -Name 'UpperFilters' -Type MultiString -Value $updated
+        Set-ItemProperty -Path $clsKey -Name 'UpperFilters' -Type MultiString -Value ([string[]]$updated)
         Write-Host "[OK] Removed $FilterName from UpperFilters: [$($existing -join ', ')] -> [$($updated -join ', ')]"
 
         if ($RemoveService -and (Test-Path $svcKey)) {
@@ -228,16 +245,14 @@ try {
     }
 
     if ($Status) {
-        $cur = @()
-        try {
-            $val = (Get-ItemProperty -Path $clsKey -Name 'UpperFilters' -ErrorAction Stop).UpperFilters
-            if ($null -ne $val) { $cur = @($val) }
-        } catch {}
+        $cur = Read-UpperFiltersList -ClassKeyPath $clsKey
         Write-Host "DiskDrive UpperFilters: [$($cur -join ', ')]"
         $idxG = [Array]::FindIndex($cur, [Predicate[string]]{ param($x) $x -ieq $FilterName })
         $idxP = [Array]::FindIndex($cur, [Predicate[string]]{ param($x) $x -ieq 'partmgr' })
-        if ($idxG -ge 0 -and ($idxP -lt 0 -or $idxG -lt $idxP)) {
+        if ($idxG -ge 0 -and $idxP -ge 0 -and $idxG -lt $idxP) {
             Write-Host "[OK] Stack order valid: $FilterName (index $idxG) is strictly BEFORE partmgr (index $idxP) -> sits below partmgr.sys and above disk.sys"
+        } elseif ($idxG -ge 0 -and $idxP -lt 0) {
+            Write-Warning "[WARN] partmgr is missing from DiskDrive UpperFilters: [$($cur -join ', ')]!"
         } elseif ($idxG -ge 0) {
             Write-Warning "[WARN] INVALID stack order: $FilterName (index $idxG) is AFTER partmgr (index $idxP)!"
         } else {

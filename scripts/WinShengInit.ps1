@@ -3,7 +3,8 @@
 param(
     [switch]$NoReboot,
     [switch]$RunAsSystemInternal,
-    [switch]$IfPending
+    [switch]$IfPending,
+    [string]$RunId = ''
 )
 $ErrorActionPreference = 'Continue'
 $LogDir = 'C:\WinSheng\logs'
@@ -12,6 +13,11 @@ $PendingFlag = "$LogDir\init_pending.flag"
 $ts = Get-Date -Format 'yyyyMMdd_HHmmss'
 $InitLog = "$LogDir\init_$ts.log"
 $CkptLog = "$LogDir\init_ckpt.log"
+$ResultJson = "$LogDir\init_last_result.json"
+if ([string]::IsNullOrWhiteSpace($RunId)) {
+    $RunId = [Guid]::NewGuid().ToString('N')
+}
+$RunResultFile = "$LogDir\init_run_$RunId.json"
 
 if ($IfPending -and (-not (Test-Path -LiteralPath $PendingFlag))) {
     exit 0
@@ -56,30 +62,89 @@ $isAdmin     = ([Security.Principal.WindowsPrincipal]$curIdentity).IsInRole([Sec
 
 # FirstLogonCommands (fresh install) runs under the new local user account, not LocalSystem.
 # Re-launch once as NT AUTHORITY\SYSTEM so Enum\* USB3/PCIe keys, Services\USB, and TrustedInstaller
-# files all have full privileges. Falls back inline if Task Scheduler is unavailable.
+# files all have full privileges. Propagates the SYSTEM child exit code and falls back inline ONLY
+# if Task Scheduler could not launch the child at all.
 if (-not $isSystem -and -not $RunAsSystemInternal -and $isAdmin) {
+    $taskName = 'WinShengInitSystem'
+    $launchTime = (Get-Date).AddSeconds(-2)
+    $delegatedStarted = $false
+    $delegatedDone = $false
+    $delegatedRc = 1
     try {
-        $taskName = 'WinShengInitSystem'
         $scriptPath = $MyInvocation.MyCommand.Path
         if (-not $scriptPath) { $scriptPath = 'C:\WinSheng\WinShengInit.ps1' }
-        $argList = "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$scriptPath`" -RunAsSystemInternal"
+        $argList = "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$scriptPath`" -RunAsSystemInternal -RunId `"$RunId`""
         if ($NoReboot) { $argList += ' -NoReboot' }
         $action    = New-ScheduledTaskAction -Execute 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -Argument $argList
         $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
         $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 15)
         Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
         Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
-        Write-Ckpt "STEP0_RELAUNCH_SYSTEM from=$($curIdentity.Name) sid=$curSid"
+        Write-Ckpt "STEP0_RELAUNCH_SYSTEM from=$($curIdentity.Name) sid=$curSid runId=$RunId"
         Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
-        $deadline = (Get-Date).AddSeconds(300)
-        Start-Sleep -Seconds 2
+
+        # Wait up to 900s (matching the 15-minute ExecutionTimeLimit) for start + terminal completion
+        $deadline = (Get-Date).AddSeconds(900)
+        $startDeadline = (Get-Date).AddSeconds(30)
         while ((Get-Date) -lt $deadline) {
-            $t = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-            if (-not $t -or ($t.State -ne 'Running')) { break }
             Start-Sleep -Seconds 2
+            if (Test-Path -LiteralPath $RunResultFile) {
+                $delegatedStarted = $true
+            }
+            $t = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+            $ti = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction SilentlyContinue
+            if ($t -and $t.State -eq 'Running') {
+                $delegatedStarted = $true
+                continue
+            }
+            if ($ti -and $ti.LastRunTime -ge $launchTime) {
+                $delegatedStarted = $true
+                $delegatedDone = $true
+                $delegatedRc = [int]$ti.LastTaskResult
+                break
+            }
+            if (Test-Path -LiteralPath $RunResultFile) {
+                $delegatedDone = $true
+                break
+            }
+            if (-not $delegatedStarted -and (Get-Date) -ge $startDeadline) {
+                break
+            }
+            if (-not $t) {
+                break
+            }
         }
-        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-        exit 0
+
+        $stillRunning = $false
+        $tFinal = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        if ($tFinal -and $tFinal.State -eq 'Running') {
+            $stillRunning = $true
+        } else {
+            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+        }
+
+        if (Test-Path -LiteralPath $RunResultFile) {
+            try {
+                $resObj = Get-Content -LiteralPath $RunResultFile -Raw -ErrorAction Stop | ConvertFrom-Json
+                if ($null -ne $resObj.ExitCode) { $delegatedRc = [int]$resObj.ExitCode }
+                $delegatedDone = $true
+            } catch {}
+            Remove-Item -LiteralPath $RunResultFile -Force -ErrorAction SilentlyContinue
+        }
+
+        if ($delegatedDone) {
+            Write-Ckpt "STEP0_RELAUNCH_SYSTEM_DONE runId=$RunId rc=$delegatedRc"
+            if ($script:InitMutexOwned -and $script:InitMutex) { try { $script:InitMutex.ReleaseMutex() } catch {} }
+            exit $delegatedRc
+        }
+        if ($stillRunning) {
+            Write-Ckpt "STEP0_RELAUNCH_SYSTEM_TIMEOUT runId=$RunId"
+            Write-Warning "[WARN] SYSTEM task '$taskName' is still running after timeout; NOT launching duplicate inline run."
+            if ($script:InitMutexOwned -and $script:InitMutex) { try { $script:InitMutex.ReleaseMutex() } catch {} }
+            exit 1460
+        }
+        Write-Ckpt "STEP0_RELAUNCH_SYSTEM_NOSTART runId=$RunId"
+        Write-Warning "[WARN] SYSTEM task did not start within 30s; falling back to inline Administrator execution."
     } catch {
         Write-Ckpt "STEP0_RELAUNCH_SYSTEM_FALLBACK err=$($_.Exception.Message)"
         Write-Warning "[WARN] Could not re-launch as SYSTEM ($($_.Exception.Message)); continuing as $($curIdentity.Name)"
@@ -240,8 +305,11 @@ function Install-ProtectedFile {
 
 $script:PendingFileReboot = $false
 $script:FileUpdateErrors  = 0
+$script:CriticalErrors    = 0
+$script:ActiveSanPolicy   = $null
+$script:UfsPinnedSummary  = ''
 
-Write-Ckpt "STEP0_START user=$($curIdentity.Name) sid=$curSid"
+Write-Ckpt "STEP0_START user=$($curIdentity.Name) sid=$curSid runId=$RunId"
 # Immediately disarm the one-shot LocalSystem boot service, pending flag, & RunOnce so init can never loop
 Remove-Item -LiteralPath $PendingFlag -Force -ErrorAction SilentlyContinue
 reg delete "HKLM\SYSTEM\CurrentControlSet\Services\WinShengInit" /f 2>$null | Out-Null
@@ -250,10 +318,21 @@ Start-Transcript -Path $InitLog -Append
 
 Write-Host "=== WinSheng Unattended Init (Xiaomi Pad 6S Pro / SM8550) ==="
 
-# 1. Keep Android UFS LUNs offline (SanPolicy = 4), disable unsupported S4 Hibernate / Fast Startup
-#    (prevents 0x133 DPC_WATCHDOG_VIOLATION on 5% critical battery or hybrid shutdown), guard GPT, keep testsigning on
+# 1. Preserve existing SanPolicy=1 on upgrades (never clobber working USB mount policy before STEP5E verifies UFS);
+#    on fresh installs or uninitialized policy, default safely to SanPolicy=4 until STEP5E pins all non-boot UFS LUNs.
+#    Also disable unsupported S4 Hibernate / Fast Startup (prevents 0x133 DPC_WATCHDOG_VIOLATION), guard GPT, keep testsigning on.
 Write-Ckpt 'STEP1_GPTFIX'
-reg add "HKLM\SYSTEM\CurrentControlSet\Services\partmgr\Parameters" /v SanPolicy /t REG_DWORD /d 4 /f | Out-Null
+$prevSanPolicy = $null
+try {
+    $prevSanPolicy = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\partmgr\Parameters' -Name SanPolicy -ErrorAction SilentlyContinue).SanPolicy
+} catch {}
+if ($prevSanPolicy -ne 1) {
+    reg add "HKLM\SYSTEM\CurrentControlSet\Services\partmgr\Parameters" /v SanPolicy /t REG_DWORD /d 4 /f | Out-Null
+    $script:ActiveSanPolicy = 4
+} else {
+    $script:ActiveSanPolicy = 1
+    Write-Host "[SAN] Preserving existing SanPolicy=1 during upgrade (UFS LUN protection will be re-verified in STEP5E)."
+}
 reg add "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power" /v HiberbootEnabled /t REG_DWORD /d 0 /f | Out-Null
 reg add "HKLM\SYSTEM\CurrentControlSet\Control\Power" /v HibernateEnabled /t REG_DWORD /d 0 /f | Out-Null
 reg add "HKLM\SYSTEM\CurrentControlSet\Control\Power" /v HibernateEnabledDefault /t REG_DWORD /d 0 /f | Out-Null
@@ -487,8 +566,8 @@ try {
 #     never causes a brightness mismatch/oscillation.
 $prevInitDone = $false
 try {
-    if (Test-Path -LiteralPath (Join-Path $LogDir 'init_checkpoint.txt')) {
-        $prevInitDone = [bool](Select-String -Path (Join-Path $LogDir 'init_checkpoint.txt') -Pattern 'STEP9_DONE' -Quiet -ErrorAction SilentlyContinue)
+    if (Test-Path -LiteralPath $CkptLog) {
+        $prevInitDone = [bool](Select-String -Path $CkptLog -Pattern 'STEP9_DONE' -Quiet -ErrorAction SilentlyContinue)
     }
 } catch {}
 try {
@@ -553,40 +632,60 @@ if (($vHcIdle -ne 1) -or ($vHub3Lpm -ne 1) -or ($usbWdfTotal -gt 0 -and $usbWdfO
     Write-Warning "[WARN][USB3] One or more USB3 PM registry keys failed verification; check permissions."
 }
 
-# 4e. Pin non-boot Android UFS LUNs (LUN 1..5) persistently Offline+ReadOnly via
+# 4e. Pin ALL non-boot Android UFS LUNs (LUN 1..5) persistently Offline+ReadOnly via
 #     IOCTL_DISK_SET_DISK_ATTRIBUTES (Persist=TRUE), then switch SanPolicy to OnlineAll (1)
-#     so fixed-media USB drives/SSDs auto-mount online+writable without exposing Android UFS
-#     firmware partitions. Falls back to SanPolicy=4 only if pinning genuinely fails.
-#     NOTE: Never check MSFT_Disk.OfflineReason -eq 'User' -- Windows MSFT_Disk defines
-#     OfflineReason=1 ('Policy') for user-requested offline too; verify via IOCTL_DISK_GET_DISK_ATTRIBUTES.
+#     and ensure MountMgr automount is enabled so fixed-media USB drives/SSDs auto-mount
+#     online+writable without exposing Android UFS firmware partitions.
+#     NOTE: Wait for complete UFS LUN enumeration (all 5 non-boot LUNs on SM8550 sheng, or
+#     stable multi-LUN count) so an early-boot partial snapshot can NEVER prematurely unlock OnlineAll.
 Write-Ckpt "STEP5E_SAN_USB"
 try {
-    # Wait briefly for Storage Management (smphost) to warm up when launched from early boot service
+    $expectedNonBootLuns = 5
+    $ufsAll = @()
     $ufsNonBoot = @()
-    for ($waitTry = 0; $waitTry -lt 15; $waitTry++) {
+    $prevCount = -1
+    $stableTicks = 0
+    for ($waitTry = 0; $waitTry -lt 20; $waitTry++) {
+        if ($waitTry -eq 3 -or $waitTry -eq 10) {
+            Update-HostStorageCache -ErrorAction SilentlyContinue
+        }
         $allDisks = @(Get-Disk -ErrorAction SilentlyContinue)
-        $ufsNonBoot = @($allDisks | Where-Object { (($_.BusType -eq 'UFS') -or ($_.BusType -eq 19)) -and (-not $_.IsBoot) -and (-not $_.IsSystem) })
-        if ($ufsNonBoot.Count -gt 0) { break }
+        $ufsAll = @($allDisks | Where-Object { ($_.BusType -eq 'UFS') -or ($_.BusType -eq 19) })
+        $ufsNonBoot = @($ufsAll | Where-Object { (-not $_.IsBoot) -and (-not $_.IsSystem) })
+        if ($ufsNonBoot.Count -ge $expectedNonBootLuns) {
+            if ($ufsNonBoot.Count -eq $prevCount) {
+                $stableTicks++
+                if ($stableTicks -ge 1) { break }
+            } else {
+                $prevCount = $ufsNonBoot.Count
+                $stableTicks = 0
+            }
+        }
         Start-Sleep -Seconds 1
     }
 
     $ufsPinned = 0
     foreach ($d in $ufsNonBoot) {
         $diskNum = [int]$d.Number
+        $persistOk = $false
         $rc = [WinSheng.InitNativeOps]::SetDiskOfflineReadOnlyPersist($diskNum)
-        if ($rc -ne 0) {
+        if ($rc -eq 0) {
+            $persistOk = $true
+        } else {
             Write-Warning "[WARN][SAN] SetDiskOfflineReadOnlyPersist(Disk $diskNum) win32=$rc; trying diskpart fallback"
             try {
-                @("select disk $diskNum", "offline disk noerr", "attributes disk set readonly noerr") | diskpart | Out-Null
+                $dpOut = @("select disk $diskNum", "offline disk", "attributes disk set readonly") | diskpart 2>&1
+                if ($LASTEXITCODE -eq 0) { $persistOk = $true }
+                else { Write-Warning "[WARN][SAN] diskpart fallback failed for Disk $diskNum (rc=$LASTEXITCODE)" }
             } catch {}
         }
         [int64]$attrs = 0
         $grc = [WinSheng.InitNativeOps]::GetDiskAttributes($diskNum, [ref]$attrs)
         $bothSet = ($grc -eq 0) -and (($attrs -band 3) -eq 3)
-        if ($bothSet) {
+        if ($persistOk -and $bothSet) {
             $ufsPinned++
         } else {
-            Write-Warning "[WARN][SAN] Disk $diskNum readback failed: setRc=$rc getRc=$grc attrs=0x$($attrs.ToString('X'))"
+            Write-Warning "[WARN][SAN] Disk $diskNum pin verification failed: persistOk=$persistOk setRc=$rc getRc=$grc attrs=0x$($attrs.ToString('X'))"
         }
     }
 
@@ -595,24 +694,92 @@ try {
         Start-Sleep -Milliseconds 300
     }
 
-    $activeSanPolicy = 4
-    if (($ufsNonBoot.Count -gt 0) -and ($ufsPinned -eq $ufsNonBoot.Count)) {
-        reg add "HKLM\SYSTEM\CurrentControlSet\Services\partmgr\Parameters" /v SanPolicy /t REG_DWORD /d 1 /f | Out-Null
-        "san policy=OnlineAll" | diskpart | Out-Null
-        $activeSanPolicy = 1
-        Write-Host "[SAN] Pinned $ufsPinned/$($ufsNonBoot.Count) non-boot UFS LUNs persistently Offline+ReadOnly (IOCTL verified); enabled SanPolicy=1 (OnlineAll) for USB fixed disks."
+    # Re-enumerate after cache refresh to confirm no extra unpinned non-boot UFS LUN appeared
+    $ufsNonBootAfter = @(Get-Disk -ErrorAction SilentlyContinue | Where-Object { (($_.BusType -eq 'UFS') -or ($_.BusType -eq 19)) -and (-not $_.IsBoot) -and (-not $_.IsSystem) })
+    $allNonBootCount = [math]::Max($ufsNonBoot.Count, $ufsNonBootAfter.Count)
+    $completeUfsInventory = ($allNonBootCount -ge $expectedNonBootLuns) -and ($ufsPinned -eq $allNonBootCount)
+    $preserveExistingUpgrade = ($prevSanPolicy -eq 1) -and ($allNonBootCount -gt 0) -and ($ufsPinned -eq $allNonBootCount)
+
+    $activeSanPolicy = if ($prevSanPolicy -eq 1) { 1 } else { 4 }
+    if ($completeUfsInventory -or $preserveExistingUpgrade) {
+        $regOk = $false
+        & reg.exe add "HKLM\SYSTEM\CurrentControlSet\Services\partmgr\Parameters" /v SanPolicy /t REG_DWORD /d 1 /f 2>&1 | Out-Null
+        if ($LASTEXITCODE -eq 0) { $regOk = $true }
+        $liveOk = $false
+        try {
+            Set-StorageSetting -NewDiskPolicy OnlineAll -ErrorAction Stop
+            $liveOk = $true
+        } catch {
+            "san policy=OnlineAll" | diskpart 2>&1 | Out-Null
+            if ($LASTEXITCODE -eq 0) { $liveOk = $true }
+        }
+        $curSanReg = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\partmgr\Parameters' -Name SanPolicy -ErrorAction SilentlyContinue).SanPolicy
+        if ($regOk -and $curSanReg -eq 1) {
+            $activeSanPolicy = 1
+            Write-Host "[SAN] Pinned $ufsPinned/$allNonBootCount non-boot UFS LUNs persistently Offline+ReadOnly (IOCTL verified); SanPolicy=1 (OnlineAll, live=$liveOk) active for USB fixed disks."
+        } else {
+            $activeSanPolicy = [int]$curSanReg
+            $script:CriticalErrors++
+            Write-Warning "[WARN][SAN] Failed verifying SanPolicy=1 write (regOk=$regOk curSanReg=$curSanReg liveOk=$liveOk)."
+        }
     } else {
-        Write-Host "[SAN] Kept SanPolicy=4 (OfflineInternal) because non-boot UFS pin count was $ufsPinned/$($ufsNonBoot.Count)."
+        # Ensure restrictive fallback if UFS LUNs could not be fully verified
+        & reg.exe add "HKLM\SYSTEM\CurrentControlSet\Services\partmgr\Parameters" /v SanPolicy /t REG_DWORD /d 4 /f 2>&1 | Out-Null
+        $activeSanPolicy = 4
+        $script:CriticalErrors++
+        Write-Warning "[WARN][SAN] Kept SanPolicy=4 (OfflineInternal) because non-boot UFS pin count was $ufsPinned/$allNonBootCount (expected >= $expectedNonBootLuns)."
+    }
+    $script:ActiveSanPolicy = $activeSanPolicy
+    $script:UfsPinnedSummary = "$ufsPinned/$allNonBootCount"
+
+    # Ensure MountMgr automount is enabled (never run automount scrub which forgets existing mount points)
+    $noAutoMount = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\mountmgr' -Name NoAutoMount -ErrorAction SilentlyContinue).NoAutoMount
+    if ($null -ne $noAutoMount -and [int]$noAutoMount -ne 0) {
+        Write-Host "[SAN] MountMgr NoAutoMount=$noAutoMount detected; enabling automount so external USB drives receive drive letters..."
+        & reg.exe add "HKLM\SYSTEM\CurrentControlSet\Services\mountmgr" /v NoAutoMount /t REG_DWORD /d 0 /f 2>&1 | Out-Null
+        "automount enable" | diskpart 2>&1 | Out-Null
     }
 
+    # Safely bring policy-offline attached USB drives online (skipping signature collisions / hardware errors / boot disks)
     $usbOnlined = 0
-    $usbDisks = @(Get-Disk -ErrorAction SilentlyContinue | Where-Object { ($_.BusType -eq 'USB') -or ($_.BusType -eq 7) })
+    $usbDisks = @(Get-Disk -ErrorAction SilentlyContinue | Where-Object { (($_.BusType -eq 'USB') -or ($_.BusType -eq 7)) -and (-not $_.IsBoot) -and (-not $_.IsSystem) })
     foreach ($u in $usbDisks) {
-        if ($u.IsReadOnly) { Set-Disk -Number $u.Number -IsReadOnly $false -ErrorAction SilentlyContinue }
-        if ($u.IsOffline)  { Set-Disk -Number $u.Number -IsOffline  $false -ErrorAction SilentlyContinue; $usbOnlined++ }
+        try {
+            $reason = [string]$u.OfflineReason
+            if ($u.IsOffline) {
+                if ($reason -match 'Signature|Collision|Redundant|Error|Boot') {
+                    Write-Warning "[WARN][SAN] Skipping USB Disk $($u.Number) (OfflineReason=$reason) to avoid destructive repair."
+                    continue
+                }
+                if ($u.IsReadOnly) {
+                    Set-Disk -Number $u.Number -IsReadOnly $false -ErrorAction Stop
+                }
+                Set-Disk -Number $u.Number -IsOffline $false -ErrorAction Stop
+                $uCheck = Get-Disk -Number $u.Number -ErrorAction Stop
+                if (-not $uCheck.IsOffline) {
+                    $usbOnlined++
+                    Write-Host "[SAN] Brought USB Disk $($u.Number) ($($u.FriendlyName)) online."
+                    # Assign drive letter to basic data partitions that lack any access path and do not have NoDefaultDriveLetter
+                    $parts = @(Get-Partition -DiskNumber $u.Number -ErrorAction SilentlyContinue | Where-Object {
+                        ($_.Type -in @('Basic', 'IFS')) -and
+                        (-not $_.NoDefaultDriveLetter) -and
+                        (-not $_.DriveLetter) -and
+                        ((-not $_.AccessPaths) -or ($_.AccessPaths.Count -le 1))
+                    })
+                    foreach ($pt in $parts) {
+                        try {
+                            Add-PartitionAccessPath -DiskNumber $u.Number -PartitionNumber $pt.PartitionNumber -AssignDriveLetter -ErrorAction Stop
+                        } catch {}
+                    }
+                }
+            }
+        } catch {
+            Write-Warning "[WARN][SAN] Could not bring USB Disk $($u.Number) online: $($_.Exception.Message)"
+        }
     }
-    Write-Ckpt "STEP5E_SAN_USB_DONE ufsPinned=$ufsPinned/$($ufsNonBoot.Count) sanPolicy=$activeSanPolicy usbOnlined=$usbOnlined"
+    Write-Ckpt "STEP5E_SAN_USB_DONE ufsPinned=$ufsPinned/$allNonBootCount sanPolicy=$activeSanPolicy usbOnlined=$usbOnlined noAutoMount=$noAutoMount"
 } catch {
+    $script:CriticalErrors++
     Write-Ckpt "STEP5E_SAN_USB_ERR $($_.Exception.Message)"
     Write-Warning "[WARN][SAN] USB/SAN setup encountered an error (continuing): $($_.Exception.Message)"
 }
@@ -700,9 +867,14 @@ try {
                 if ($csFiles.Count -eq 0) { $csFiles = @($smSrc) }
                 $cscOut = & $csc /nologo /platform:anycpu "/win32manifest:$smManifest" /target:winexe /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/out:$tmpExe" @csFiles 2>&1
                 if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tmpExe)) {
-                    Move-Item -LiteralPath $tmpExe -Destination $smExe -Force
-                    Set-Content -LiteralPath $smSha -Value $srcHash -Encoding Ascii -NoNewline
-                    Write-Host "[TRAY] Built unified ShengSurfaceMode.exe from source."
+                    try {
+                        Move-Item -LiteralPath $tmpExe -Destination $smExe -Force -ErrorAction Stop
+                        Set-Content -LiteralPath $smSha -Value $srcHash -Encoding Ascii -NoNewline
+                        Write-Host "[TRAY] Built unified ShengSurfaceMode.exe from source."
+                    } catch {
+                        Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue
+                        Write-Warning "[WARN][TRAY] Failed replacing ShengSurfaceMode.exe (file locked?): $($_.Exception.Message)"
+                    }
                 } else {
                     Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue
                     Write-Warning "[WARN][TRAY] csc.exe build failed (rc=$LASTEXITCODE): $($cscOut -join ' ')"
@@ -849,10 +1021,15 @@ try {
                 $cArgs = @($spec.Args) + @("/out:$tmpOut", $srcPath)
                 $cOut = & $cscPen @cArgs 2>&1
                 if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tmpOut)) {
-                    Move-Item -LiteralPath $tmpOut -Destination $exePath -Force
-                    Set-Content -LiteralPath $shaPath -Value $srcHash -Encoding Ascii -NoNewline
-                    $penBuilt++
-                    Write-Host "[PEN] Built $($spec.Exe) from source."
+                    try {
+                        Move-Item -LiteralPath $tmpOut -Destination $exePath -Force -ErrorAction Stop
+                        Set-Content -LiteralPath $shaPath -Value $srcHash -Encoding Ascii -NoNewline
+                        $penBuilt++
+                        Write-Host "[PEN] Built $($spec.Exe) from source."
+                    } catch {
+                        Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue
+                        Write-Warning "[WARN][PEN] Failed replacing $($spec.Exe) (file locked?): $($_.Exception.Message)"
+                    }
                 } else {
                     Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue
                     Write-Warning "[WARN][PEN] Failed to compile $($spec.Src) (rc=$LASTEXITCODE): $($cOut -join ' ')"
@@ -1194,9 +1371,28 @@ if ($script:PendingFileReboot) {
 if ($script:FileUpdateErrors -gt 0) {
     Write-Warning "[WARN] WinShengInit completed with $($script:FileUpdateErrors) file update error(s); check $InitLog."
 }
-Write-Host "=== WinSheng Unattended Init Complete ==="
+$initExitCode = if ($script:CriticalErrors -gt 0 -or $script:FileUpdateErrors -gt 0) { 1 } else { 0 }
+Write-Host "=== WinSheng Unattended Init Complete (rc=$initExitCode, fileErrs=$($script:FileUpdateErrors), critErrs=$($script:CriticalErrors)) ==="
 Stop-Transcript
-Write-Ckpt "STEP9_DONE errs=$($script:FileUpdateErrors) pendingReboot=$($script:PendingFileReboot)"
+Write-Ckpt "STEP9_DONE rc=$initExitCode errs=$($script:FileUpdateErrors) critErrs=$($script:CriticalErrors) pendingReboot=$($script:PendingFileReboot) sanPolicy=$($script:ActiveSanPolicy)"
+
+# Persist structured result for both Update-OnTablet.ps1 and SYSTEM parent verification
+try {
+    $resPayload = [ordered]@{
+        RunId          = $RunId
+        Timestamp      = (Get-Date -Format 's')
+        ExitCode       = $initExitCode
+        FileErrors     = $script:FileUpdateErrors
+        CriticalErrors = $script:CriticalErrors
+        PendingReboot  = [bool]$script:PendingFileReboot
+        SanPolicy      = $script:ActiveSanPolicy
+        UfsPinned      = $script:UfsPinnedSummary
+    } | ConvertTo-Json -Depth 3
+    Set-Content -LiteralPath $ResultJson -Value $resPayload -Encoding UTF8 -ErrorAction SilentlyContinue
+    if ($RunAsSystemInternal) {
+        Set-Content -LiteralPath $RunResultFile -Value $resPayload -Encoding UTF8 -ErrorAction SilentlyContinue
+    }
+} catch {}
 
 # 6. Mirror telemetry to FAT32 WINSTAGE volume (if mounted) & run unattended E2E stress if flagged
 $stageDrv = $null
@@ -1212,31 +1408,38 @@ if ($stageDrv) {
     Copy-Item "$LogDir\*" $outDiag -Force -ErrorAction SilentlyContinue
 }
 $runStress = $false
-if ($stageDrv -and (Test-Path "$stageDrv\winsheng_e2e_stress.flag")) {
-    Remove-Item "$stageDrv\winsheng_e2e_stress.flag" -Force -ErrorAction SilentlyContinue
-    $runStress = $true
+if (-not $NoReboot) {
+    if ($stageDrv -and (Test-Path "$stageDrv\winsheng_e2e_stress.flag")) {
+        Remove-Item "$stageDrv\winsheng_e2e_stress.flag" -Force -ErrorAction SilentlyContinue
+        $runStress = $true
+    }
+    if (Test-Path 'C:\WinSheng\winsheng_e2e_stress.flag') {
+        Remove-Item 'C:\WinSheng\winsheng_e2e_stress.flag' -Force -ErrorAction SilentlyContinue
+        $runStress = $true
+    }
 }
-if (Test-Path 'C:\WinSheng\winsheng_e2e_stress.flag') {
-    Remove-Item 'C:\WinSheng\winsheng_e2e_stress.flag' -Force -ErrorAction SilentlyContinue
-    $runStress = $true
-}
-# Clear any RunOnce / one-shot SYSTEM task entries before rebooting so update-drivers/init can never loop
+# Clear any RunOnce / one-shot entries so update-drivers/init can never loop
 Remove-Item -LiteralPath $PendingFlag -Force -ErrorAction SilentlyContinue
 Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce' -Name '!WinShengDriverUpdate','WinShengDriverUpdate','!WinShengTelemetry' -ErrorAction SilentlyContinue
-Unregister-ScheduledTask -TaskName 'WinShengInitSystem' -Confirm:$false -ErrorAction SilentlyContinue
+if (-not $RunAsSystemInternal) {
+    Unregister-ScheduledTask -TaskName 'WinShengInitSystem' -Confirm:$false -ErrorAction SilentlyContinue
+}
 if ($script:InitMutexOwned -and $script:InitMutex) {
     try { $script:InitMutex.ReleaseMutex() } catch {}
 }
 
-if ($runStress) {
+if ($NoReboot) {
+    exit $initExitCode
+} elseif ($runStress) {
     if (Test-Path 'C:\WinSheng\WinShengStress.ps1') {
         & 'C:\WinSheng\WinShengStress.ps1' -SoakSeconds 120 -RebootWhenDone
     } else {
         Write-Ckpt "STEP10_REBOOT_STRESS"
         & shutdown /r /t 3 /f | Out-Null
     }
-} elseif (-not $NoReboot) {
+} else {
     Write-Ckpt "STEP10_REBOOT"
     Write-Host "[REBOOT] Rebooting device in 5s so WCN7850 Wi-Fi PCIe/DMA, USB3, and driver settings take effect..."
     & shutdown /r /t 5 /f /c 'WinSheng: Applying Wi-Fi PCIe/DMA, USB3, and driver settings' | Out-Null
 }
+exit $initExitCode

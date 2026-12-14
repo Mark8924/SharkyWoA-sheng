@@ -95,6 +95,8 @@ if (-not $AsSystem) {
         $self = $MyInvocation.MyCommand.Path
         $taskName = 'WinShengFixWcnPm'
         $delegatedOk = $false
+        $taskStillRunning = $false
+        $launchTime = (Get-Date).AddSeconds(-2)
         try {
             Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
             $psExe     = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -104,26 +106,38 @@ if (-not $AsSystem) {
             Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
             Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
 
-            for ($i = 0; $i -lt 30; $i++) {
+            # Wait up to 120s (matching the 2-minute ExecutionTimeLimit) so we never race a running SYSTEM task
+            $deadline = (Get-Date).AddSeconds(120)
+            while ((Get-Date) -lt $deadline) {
                 Start-Sleep -Milliseconds 500
                 $t = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-                if (-not $t -or $t.State -ne 'Running') { break }
+                $ti = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction SilentlyContinue
+                if ($t -and $t.State -eq 'Running') { continue }
+                if ($ti -and $ti.LastRunTime -ge $launchTime) { break }
+                if (-not $t) { break }
             }
-            Start-Sleep -Milliseconds 300
-            $info = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction SilentlyContinue
-            if ($info -and $info.LastRunTime -gt [datetime]'2000-01-01' -and $info.LastTaskResult -eq 0) {
-                $delegatedOk = $true
-                Log ("[OK] Delegated PCI Enum + NIC Class registry hardening to SYSTEM task (LastTaskResult=0)")
+            $tFinal = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+            if ($tFinal -and $tFinal.State -eq 'Running') {
+                $taskStillRunning = $true
+                Log ("[WARN] SYSTEM task '$taskName' still running after 120s timeout; skipping concurrent direct writes.")
             } else {
-                $code = if ($info) { $info.LastTaskResult } else { 'unknown' }
-                Log ("[WARN] SYSTEM task did not confirm success (LastTaskResult=$code); attempting direct registry writes")
+                $info = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction SilentlyContinue
+                if ($info -and $info.LastRunTime -ge $launchTime -and $info.LastTaskResult -eq 0) {
+                    $delegatedOk = $true
+                    Log ("[OK] Delegated PCI Enum + NIC Class registry hardening to SYSTEM task (LastTaskResult=0)")
+                } else {
+                    $code = if ($info) { $info.LastTaskResult } else { 'unknown' }
+                    Log ("[WARN] SYSTEM task did not confirm success (LastTaskResult=$code); attempting direct registry writes")
+                }
             }
         } catch {
             Log ("[WARN] Register/Start-ScheduledTask failed ($($_.Exception.Message)); attempting direct registry writes")
         } finally {
-            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+            if (-not $taskStillRunning) {
+                Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+            }
         }
-        if ($delegatedOk) {
+        if ($delegatedOk -or $taskStillRunning) {
             if (-not $NoReboot) {
                 Log '[INFO] Rebooting Windows in 5s so updated WCN7850 DMA & power settings take effect...'
                 & shutdown /r /t 5 /f /c 'WinSheng: Applying WCN7850 Wi-Fi PCIe/DMA settings' | Out-Null

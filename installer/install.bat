@@ -185,22 +185,14 @@ echo ========================================================================
 echo.
 
 REM --- 0. Smart on-tablet detection: offer zero-PC direct Update-OnTablet.bat when run ON the ARM64 tablet ---
+set "HANDOFF_DONE=0"
+set "HANDOFF_RC=0"
 if "%NON_INTERACTIVE%"=="0" if "%DRY_RUN%"=="0" if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" (
     if exist "%SCRIPT_DIR%..\Update-OnTablet.bat" (
-        if exist "C:\WinSheng" (
-            echo [INFO] Detected that you are running directly ON the ARM64 Xiaomi Pad 6S Pro tablet!
-            echo        You do NOT need a PC, Python, USB cable, or Fastboot to update drivers/tools/UEFI.
-            echo.
-            set "TABLET_HANDOFF="
-            set /p "TABLET_HANDOFF=Run Direct On-Tablet Updater (Update-OnTablet.bat) now? [Y/n]: "
-            if /i not "%TABLET_HANDOFF%"=="n" if /i not "%TABLET_HANDOFF%"=="no" (
-                call "%SCRIPT_DIR%..\Update-OnTablet.bat"
-                exit /b %ERRORLEVEL%
-            )
-            echo.
-        )
+        if exist "C:\WinSheng" call :offer_tablet_handoff
     )
 )
+if "%HANDOFF_DONE%"=="1" exit /b %HANDOFF_RC%
 
 REM --- 1. Discover Python 3.9+ executable (avoid Microsoft Store stub) ---
 set "PYTHON_EXE="
@@ -793,6 +785,9 @@ if "%ACTION%"=="install" if "%MODE%"=="dual" if /i "%REPARTITION%"=="yes" (
 if "%MODE%"=="dual" (
     call :verify_dual_partitions
     if errorlevel 1 goto :fail
+) else (
+    call :verify_not_dual_for_single
+    if errorlevel 1 goto :fail
 )
 
 echo [5b/5] Streaming 4K FAT32 WinPE image to '%STAGE_PART%', then clearing previous ESP ^('%ESP_NAME%'^)...
@@ -1206,8 +1201,16 @@ set "RAW_SLOT="
 for /f "tokens=2 delims=:" %%A in ('fastboot -s "%SERIAL%" getvar current-slot 2^>^&1 ^| findstr /i /c:"current-slot"') do (
     for /f "tokens=1" %%B in ("%%A") do set "RAW_SLOT=%%B"
 )
-set "CUR_SLOT=a"
-set "OTHER_SLOT=b"
+set "CUR_SLOT="
+set "OTHER_SLOT="
+if /i "%RAW_SLOT%"=="a" (
+    set "CUR_SLOT=a"
+    set "OTHER_SLOT=b"
+)
+if /i "%RAW_SLOT%"=="_a" (
+    set "CUR_SLOT=a"
+    set "OTHER_SLOT=b"
+)
 if /i "%RAW_SLOT%"=="b" (
     set "CUR_SLOT=b"
     set "OTHER_SLOT=a"
@@ -1215,6 +1218,10 @@ if /i "%RAW_SLOT%"=="b" (
 if /i "%RAW_SLOT%"=="_b" (
     set "CUR_SLOT=b"
     set "OTHER_SLOT=a"
+)
+if not defined CUR_SLOT (
+    echo [ERROR] Could not determine active A/B boot slot ^(raw current-slot='%RAW_SLOT%'^). Aborting to avoid overwriting the active slot!
+    exit /b 1
 )
 echo [5c-slot/5] Flashing %UEFI_BASENAME% to inactive slot 'boot_%OTHER_SLOT%' ^(preserving Android on 'boot_%CUR_SLOT%'^)...
 fastboot -s "%SERIAL%" flash "boot_%OTHER_SLOT%" "%UEFI_IMG%"
@@ -1268,6 +1275,41 @@ if /i not "%FB_UNLOCKED%"=="yes" (
     exit /b 1
 )
 echo [OK] Verified target device: serial=%SERIAL%, product=%FB_PROD%, unlocked=%FB_UNLOCKED%
+exit /b 0
+
+:offer_tablet_handoff
+set "HANDOFF_DONE=0"
+set "HANDOFF_RC=0"
+echo [INFO] Detected that you are running directly ON the ARM64 Xiaomi Pad 6S Pro tablet!
+echo        You do NOT need a PC, Python, USB cable, or Fastboot to update drivers/tools/UEFI.
+echo.
+set "TABLET_HANDOFF="
+set /p "TABLET_HANDOFF=Run Direct On-Tablet Updater (Update-OnTablet.bat) now? [Y/n]: "
+if /i "%TABLET_HANDOFF%"=="n" (
+    echo.
+    exit /b 0
+)
+if /i "%TABLET_HANDOFF%"=="no" (
+    echo.
+    exit /b 0
+)
+call "%SCRIPT_DIR%..\Update-OnTablet.bat"
+set "HANDOFF_RC=%ERRORLEVEL%"
+set "HANDOFF_DONE=1"
+exit /b 0
+
+:verify_not_dual_for_single
+set "DUAL_HIT="
+for %%P in (winesp winstage win11) do (
+    for /f "tokens=3 delims=:" %%A in ('fastboot -s "%SERIAL%" getvar partition-size:%%P 2^>^&1 ^| findstr /i /c:"partition-size:%%P:"') do (
+        for /f "tokens=1" %%B in ("%%A") do if not "%%B"=="0x0" set "DUAL_HIT=%%P"
+    )
+)
+if defined DUAL_HIT (
+    echo [ERROR] Refusing Single-Boot operation: Dual-Boot partition '%DUAL_HIT%' exists on this device!
+    echo         Continuing in Single-Boot mode would erase Android 'super' and 'rescue'. Re-run in Dual-Boot mode instead.
+    exit /b 1
+)
 exit /b 0
 
 :verify_dual_partitions
