@@ -482,11 +482,30 @@ try {
     Write-Warning "[WARN] BLE HID power-management hardening skipped: $($_.Exception.Message)"
 }
 
-# 4c. Enable Windows Adaptive Brightness (backed by QcomAudio FastRPC QSH ALS -> QcomSensors HID ALS)
-& powercfg /setacvalueindex SCHEME_CURRENT SUB_VIDEO ADAPTBRIGHT 1 | Out-Null
-& powercfg /setdcvalueindex SCHEME_CURRENT SUB_VIDEO ADAPTBRIGHT 1 | Out-Null
+# 4c. Enable Windows Adaptive Brightness on first-time init (preserve user toggle on upgrades)
+#     and sync active power plan VIDEONORMALLEVEL to current monitor brightness so powercfg /setactive
+#     never causes a brightness mismatch/oscillation.
+$prevInitDone = $false
+try {
+    if (Test-Path -LiteralPath (Join-Path $LogDir 'init_checkpoint.txt')) {
+        $prevInitDone = [bool](Select-String -Path (Join-Path $LogDir 'init_checkpoint.txt') -Pattern 'STEP9_DONE' -Quiet -ErrorAction SilentlyContinue)
+    }
+} catch {}
+try {
+    $curBri = (Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue | Select-Object -First 1).CurrentBrightness
+    if ($null -ne $curBri -and [int]$curBri -ge 0 -and [int]$curBri -le 100) {
+        & powercfg /setacvalueindex SCHEME_CURRENT SUB_VIDEO VIDEONORMALLEVEL ([int]$curBri) | Out-Null
+        & powercfg /setdcvalueindex SCHEME_CURRENT SUB_VIDEO VIDEONORMALLEVEL ([int]$curBri) | Out-Null
+    }
+} catch {}
+if (-not $prevInitDone) {
+    & powercfg /setacvalueindex SCHEME_CURRENT SUB_VIDEO ADAPTBRIGHT 1 | Out-Null
+    & powercfg /setdcvalueindex SCHEME_CURRENT SUB_VIDEO ADAPTBRIGHT 1 | Out-Null
+    Write-Host "[ALS] Enabled Windows Adaptive Brightness (ADAPTBRIGHT=1 on AC & DC)."
+} else {
+    Write-Host "[ALS] Preserved existing user Adaptive Brightness setting on upgrade."
+}
 & powercfg /setactive SCHEME_CURRENT | Out-Null
-Write-Host "[ALS] Enabled Windows Adaptive Brightness (ADAPTBRIGHT=1 on AC & DC)."
 
 # 4d. Keep SM8550 USB3 DWC3 xHCI Host Controller out of broken S0 D3/D2 idle and disable U1/U2 LPM
 #     (matches sm8550.dtsi dis-u1-entry-quirk/dis-u2-entry-quirk; without a Qualcomm PDC wake driver,
@@ -1109,10 +1128,25 @@ try {
             try {
                 Copy-Item $engSrc $engDst -Force -ErrorAction Stop
             } catch {
-                $oldEng = "$engDst.old"
-                Remove-Item $oldEng -Force -ErrorAction SilentlyContinue
-                Move-Item $engDst $oldEng -Force -ErrorAction SilentlyContinue
-                Copy-Item $engSrc $engDst -Force -ErrorAction SilentlyContinue
+                # Handle TrustedInstaller ACL or in-use file lock on System32\WinBioPlugins\WinShengFpcEngine.dll
+                $prevEap = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                try {
+                    if (Test-Path -LiteralPath $engDst) {
+                        & takeown /f $engDst /a *>> $fpcLog
+                        & icacls $engDst /grant '*S-1-5-32-544:F' *>> $fpcLog
+                    }
+                } finally {
+                    $ErrorActionPreference = $prevEap
+                }
+                try {
+                    Copy-Item $engSrc $engDst -Force -ErrorAction Stop
+                } catch {
+                    $oldEng = "$engDst.old"
+                    Remove-Item $oldEng -Force -ErrorAction SilentlyContinue
+                    Move-Item $engDst $oldEng -Force -ErrorAction SilentlyContinue
+                    Copy-Item $engSrc $engDst -Force -ErrorAction SilentlyContinue
+                }
             }
         }
         try {

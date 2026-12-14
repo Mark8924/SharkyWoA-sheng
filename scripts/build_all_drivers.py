@@ -177,15 +177,23 @@ def main() -> int:
         ])
         k32_lib = _make_imp("kernel32.dll", ["DeviceIoControl", "GetLastError", "GetProcessHeap", "HeapAlloc", "HeapFree"], 1)
         unsig_dll = fpc_out / "WinShengFpcEngine.dll"
+        # Windows 11 ARM64 LdrLoadDll rejects freestanding (no CRT / no LOAD_CONFIG) DLLs
+        # with MajorSubsystemVersion >= 6.3 and a non-zero AddressOfEntryPoint (0xC000007B).
+        # Use /SUBSYSTEM:WINDOWS,6.00 + /NOENTRY (DllMain only returns TRUE) + /INTEGRITYCHECK.
         subprocess.check_call([
-            lld, "/NOLOGO", "/DLL", "/SUBSYSTEM:WINDOWS,10.00", "/OSVERSION:10.0",
+            lld, "/NOLOGO", "/DLL", "/SUBSYSTEM:WINDOWS,6.00", "/OSVERSION:6.0",
             "/DYNAMICBASE", "/HIGHENTROPYVA", "/FIXED:NO", "/NXCOMPAT", "/INTEGRITYCHECK",
-            "/INCREMENTAL:NO", "/ENTRY:DllMain",
+            "/INCREMENTAL:NO", "/NOENTRY",
             f"/OUT:{unsig_dll}", str(eng_obj), str(k32_lib),
         ])
         dll_hdr = unsig_dll.read_bytes()
         dll_pe = struct.unpack_from("<I", dll_hdr, 0x3C)[0]
-        assert struct.unpack_from("<H", dll_hdr, dll_pe + 24 + 70)[0] & 0x0080, "FORCE_INTEGRITY missing on WinShengFpcEngine.dll"
+        dll_entry = struct.unpack_from("<I", dll_hdr, dll_pe + 24 + 16)[0]
+        dll_maj_sub, dll_min_sub = struct.unpack_from("<HH", dll_hdr, dll_pe + 24 + 48)
+        dll_chars = struct.unpack_from("<H", dll_hdr, dll_pe + 24 + 70)[0]
+        assert dll_entry == 0, f"Expected /NOENTRY (entry=0), got 0x{dll_entry:X}"
+        assert (dll_maj_sub, dll_min_sub) == (6, 0), f"Expected subsystem 6.0, got {dll_maj_sub}.{dll_min_sub}"
+        assert dll_chars & 0x0080, "FORCE_INTEGRITY missing on WinShengFpcEngine.dll"
 
         fpc_dist = DIST / "FpcFingerprint"
         fpc_dist.mkdir(parents=True, exist_ok=True)
