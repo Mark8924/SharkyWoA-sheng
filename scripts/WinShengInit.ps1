@@ -1030,12 +1030,28 @@ try {
     $fpcInf = Join-Path $fpcDir 'WinShengFpc.inf'
     if (Test-Path $fpcInf) {
         $fpcLog = Join-Path $LogDir 'winsheng_fpc.txt'
-        $fpcCer = Get-ChildItem $fpcDir -Filter '*.cer' -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($fpcCer) {
-            certutil -addstore -f ROOT $fpcCer.FullName *>> $fpcLog
-            certutil -addstore -f TrustedPublisher $fpcCer.FullName *>> $fpcLog
+        foreach ($fpcCer in @(Get-ChildItem $fpcDir -Filter '*.cer' -ErrorAction SilentlyContinue)) {
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                & certutil -addstore -f ROOT $fpcCer.FullName *>> $fpcLog
+                & certutil -addstore -f TrustedPublisher $fpcCer.FullName *>> $fpcLog
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
         }
-        # Stop WbioSrvc cleanly (no-op if not running) before replacing WinShengFpcEngine.dll
+        # Parse staged package DriverVer (e.g. 12/12/2026,1.0.49.0 -> [version]'1.0.49.0')
+        $pkgFpcVer = $null
+        try {
+            $dvLine = Get-Content -LiteralPath $fpcInf -ErrorAction SilentlyContinue |
+                Where-Object { $_ -match '^\s*DriverVer\s*=\s*[^,]+,\s*(\d+\.\d+\.\d+\.\d+)' } |
+                Select-Object -First 1
+            if ($dvLine -and ($dvLine -match ',\s*(\d+\.\d+\.\d+\.\d+)')) {
+                $pkgFpcVer = [version]$Matches[1]
+            }
+        } catch {}
+
+        # Stop WbioSrvc cleanly (no-op if not running) before pnputil / Engine DLL sync
         try {
             $wbio = Get-Service -Name 'WbioSrvc' -ErrorAction SilentlyContinue
             if ($wbio -and $wbio.Status -ne 'Stopped') {
@@ -1046,11 +1062,50 @@ try {
                 Where-Object { $_.ProcessId -gt 0 } |
                 ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
         } catch {}
+
+        $fpcFw = Join-Path $fpcDir 'fpcsheng.elf'
+        if (-not (Test-Path $fpcFw)) { $fpcFw = 'C:\WinSheng\firmware\fpcsheng.elf' }
+        if (Test-Path $fpcFw) {
+            Copy-Item $fpcFw 'C:\Windows\System32\drivers\fpcsheng.elf' -Force -ErrorAction SilentlyContinue
+        }
+
+        # Install/upgrade kernel driver via pnputil FIRST so PnP decides the active DriverVer
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & pnputil /add-driver $fpcInf /install *>> $fpcLog
+            $fpcMk = Join-Path $fpcDir 'create_root_dev.ps1'
+            if (Test-Path $fpcMk) {
+                & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $fpcMk *>> $fpcLog
+                & pnputil /add-driver $fpcInf /install *>> $fpcLog
+            }
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+
+        # Guard Engine DLL copy against downgrading below the active installed kernel driver version
+        # (prevents IOCTL struct size mismatch 0x8007007A when an older package runs on a newer driver).
+        $instFpcVer = $null
+        try {
+            $fpcDev = Get-PnpDevice -ErrorAction SilentlyContinue |
+                Where-Object { $_.HardwareID -contains 'ROOT\SHENG_FPC' } |
+                Select-Object -First 1
+            if ($fpcDev) {
+                $verProp = (Get-PnpDeviceProperty -InstanceId $fpcDev.InstanceId -KeyName 'DEVPKEY_Device_DriverVersion' -ErrorAction SilentlyContinue).Data
+                if ($verProp -and ($verProp -match '^\d+\.\d+\.\d+\.\d+$')) {
+                    $instFpcVer = [version]$verProp
+                }
+            }
+        } catch {}
+
         $engSrc = Join-Path $fpcDir 'WinShengFpcEngine.dll'
         $engDstDir = 'C:\Windows\System32\WinBioPlugins'
-        if (Test-Path $engSrc) {
+        $engDst = Join-Path $engDstDir 'WinShengFpcEngine.dll'
+        $skipEngineOverwrite = ($null -ne $instFpcVer) -and ($null -ne $pkgFpcVer) -and ($instFpcVer -gt $pkgFpcVer) -and (Test-Path -LiteralPath $engDst)
+        if ($skipEngineOverwrite) {
+            Add-Content -Path $fpcLog -Value ("[FPC] Installed driver v$instFpcVer > staged package v$pkgFpcVer; preserving existing WinShengFpcEngine.dll to avoid IOCTL ABI mismatch.") -ErrorAction SilentlyContinue
+        } elseif (Test-Path $engSrc) {
             New-Item -ItemType Directory -Force -Path $engDstDir | Out-Null
-            $engDst = Join-Path $engDstDir 'WinShengFpcEngine.dll'
             try {
                 Copy-Item $engSrc $engDst -Force -ErrorAction Stop
             } catch {
@@ -1059,17 +1114,6 @@ try {
                 Move-Item $engDst $oldEng -Force -ErrorAction SilentlyContinue
                 Copy-Item $engSrc $engDst -Force -ErrorAction SilentlyContinue
             }
-        }
-        $fpcFw = Join-Path $fpcDir 'fpcsheng.elf'
-        if (-not (Test-Path $fpcFw)) { $fpcFw = 'C:\WinSheng\firmware\fpcsheng.elf' }
-        if (Test-Path $fpcFw) {
-            Copy-Item $fpcFw 'C:\Windows\System32\drivers\fpcsheng.elf' -Force -ErrorAction SilentlyContinue
-        }
-        & pnputil /add-driver $fpcInf /install *>> $fpcLog
-        $fpcMk = Join-Path $fpcDir 'create_root_dev.ps1'
-        if (Test-Path $fpcMk) {
-            & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $fpcMk *>> $fpcLog
-            & pnputil /add-driver $fpcInf /install *>> $fpcLog
         }
         try {
             Start-Service -Name 'WbioSrvc' -ErrorAction SilentlyContinue
