@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""
-build_all_drivers.py - Cross-compile, PE-verify, and Authenticode-sign all modular
-Windows 11 ARM64 drivers for Xiaomi Pad 6S Pro (sheng, SM8550).
-"""
+"""Build signed ARM64 packages on macOS or Linux without writing to submodules."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
-import tomllib
-from pathlib import Path
+import tempfile
 
-ROOT = Path(__file__).resolve().parents[1]
-WORKSPACE = ROOT.parent
-KIT = (ROOT / "kit" / "SM8550Kit") if (ROOT / "kit" / "SM8550Kit" / "tools" / "win_arm64_build.py").exists() else (WORKSPACE / "SM8550Kit")
-DIST = ROOT / "dist" / "drivers"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.release_signing import KIT, ROOT, Signer, tool
+from scripts import verify_release_package as verify
 
 DRIVERS = [
     ("WinShengGptGuard",["src/WinShengGptGuard.c"], [
@@ -25,231 +27,201 @@ DRIVERS = [
     ("QcomPower",       ["src/QcomPower.c", "src/QcomSmem.c", "src/QcomGlink.c", "src/ShengBattmgr.c"], ["battc.sys:BatteryClassInitializeDevice,BatteryClassIoctl,BatteryClassStatusNotify,BatteryClassSystemControl,BatteryClassQueryWmiDataBlock,BatteryClassUnload", "wmilib.sys:WmiCompleteRequest"]),
     ("QcomWcn7850",     ["src/QcomWcn7850.c", "src/QcomRpmh.c", "src/MhiBoot.c"], []),
     ("QcomUsb",         ["src/QcomUsb.c"], []),
+    ("M80pKeys", ["M80pKeysWdm.c"], [
+        "ntoskrnl.exe:MmMapLockedPagesSpecifyCache,ZwCreateKey,ZwSetValueKey,KeInitializeTimer,KeSetTimerEx,KeCancelTimer,KeInitializeDpc",
+    ]),
+    ("ShengKeys", ["src/ShengKeys.c"], ["hidclass.sys:HidRegisterMinidriver"]),
+    ("QcomBt7850", ["src/QcomBt7850.c"], ["ntoskrnl.exe:KeGetCurrentThread,KeSetPriorityThread"]),
+    ("WinShengFpc", ["src/WinShengFpc.c", "src/QteeFpc.c", "src/QcomRpmh.c"],
+     ["ntoskrnl.exe:ZwSetInformationFile,RtlFreeUnicodeString,IoRegisterDeviceInterface,IoSetDeviceInterfaceState"]),
+    ("QcomSensors", ["src/QcomSensors.c", "src/sns_adsp_hw.c", "src/qcom_adsp/*.c"],
+     ["hidclass.sys:HidRegisterMinidriver"]),
+    ("QcomIris", ["kmd/QcomIris.c", "src/*.c", "kits/sm8550/*.c", "kits/ArmSmmu4K/*.c"], [
+        "ntoskrnl.exe:IoFreeMdl,IoGetCurrentProcess,MmAllocatePagesForMdlEx,MmFreePagesFromMdl,MmMapLockedPagesSpecifyCache,MmUnmapLockedPages",
+    ]),
 ]
 
-COMPANION_SYS = {
-    "NanosicKeyboard": [
-        ("NanosicKeyboardHid", ["src/NanosicKeyboardHid.c"], ["hidclass.sys:HidRegisterMinidriver", "ntoskrnl.exe:IoBuildDeviceIoControlRequest"]),
-    ],
+SOURCE_DIRS = {
+    "WinShengGptGuard": "GptGuard",
+    "WinShengFpc": "FpcFingerprint",
+    "M80pKeys": "NovatekTouch/tools/pen-buttons",
+    "ShengKeys": "QcomPower",
+    "QcomBt7850": "QcomWcn7850",
 }
+WDK_DRIVERS = {
+    "QcomCamera": (["QcomCamera.c", "camss_core.c"], "ks"),
+    "QcomAudio": (["qcom_audio.cpp", "qcom_aud_hw.c", "qcom_mic_hw.c", "qcom_battmgr_mipps.c",
+                   "qcom_qrtr_servloc.c", "scm_arm64.S"], "portcls"),
+}
+PEN_FILES = (
+    "arm64-preferred.manifest", "Build-PenTools.ps1", "Install-PenTasks.ps1",
+    "FindFocusPen.cs", "M80pPressureBridge.cs", "Start-PenBridge.ps1", "Pair-FocusPen.ps1",
+    "Run-PenTask.vbs", "pen-buttons/M80pPenButtons.cs", "pen-buttons/Start-PenButtons.ps1",
+    "pen-dock/M80pPenDock.cs", "pen-dock/ReadPenBattery.cs", "pen-dock/Watch-PenDock.ps1",
+    "pen-dock/Get-PenDockState.ps1", "pen-dock/PenPlacement.ps1", "pen-dock/PenTelemetry.ps1",
+)
+SURFACE_FILES = ("ShengSurfaceMode.cs", "AudioEqForm.cs", "GraphicsCompatForm.cs",
+                 "FpsHudForm.cs", "Start-SurfaceMode.ps1", "README.md")
+TARGET = "--target=aarch64-pc-windows-msvc"
+CFLAGS = [TARGET, "-ffreestanding", "-fno-stack-protector", "-mno-stack-arg-probe", "-O2", "-Werror"]
 
-def main() -> int:
-    manifest = tomllib.loads((ROOT / "components.toml").read_text())
-    print(f"Building modular drivers for {manifest['board']['model']} ({manifest['board']['soc']})")
-    DIST.mkdir(parents=True, exist_ok=True)
-    for name, srcs, imports in DRIVERS:
-        dir_name = "GptGuard" if name == "WinShengGptGuard" else name
-        sub_dir = ROOT / "drivers" / dir_name
-        drv_dir = sub_dir if (sub_dir / "src").exists() else (WORKSPACE / dir_name)
-        out_dir = drv_dir / "out"
-        if out_dir.exists():
-            shutil.rmtree(out_dir)
-        for comp_name, comp_srcs, comp_imports in COMPANION_SYS.get(name, []):
-            ccmd = [
-                sys.executable, str(KIT / "tools" / "win_arm64_build.py"),
-                "--name", comp_name,
-                "--include", str(drv_dir / "src"),
-                "--out-dir", str(out_dir),
-            ]
-            for s in comp_srcs:
-                ccmd += ["--src", str(drv_dir / s)]
-            for imp in comp_imports:
-                ccmd += ["--import-lib", imp]
-            subprocess.check_call(ccmd)
-        cmd = [
-            sys.executable, str(KIT / "tools" / "win_arm64_build.py"),
-            "--name", name,
-            "--include", str(drv_dir / "src"),
-            "--inf", str(drv_dir / f"{name}.inf"),
-            "--out-dir", str(out_dir),
-        ]
-        for s in srcs:
-            cmd += ["--src", str(drv_dir / s)]
-        for imp in imports:
-            cmd += ["--import-lib", imp]
-        subprocess.check_call(cmd)
-        target = DIST / name
-        if target.exists():
-            shutil.rmtree(target)
-        shutil.copytree(out_dir / "pkg", target)
-        if name == "NovatekTouch":
-            sm_src = drv_dir / "tools" / "surface-mode"
-            if (sm_src / "ShengSurfaceMode.cs").is_file():
-                sm_dst = ROOT / "dist" / "tools" / "surface-mode"
-                sm_dst.mkdir(parents=True, exist_ok=True)
-                for fname in ("ShengSurfaceMode.cs", "AudioEqForm.cs", "GraphicsCompatForm.cs", "FpsHudForm.cs", "Start-SurfaceMode.ps1", "README.md"):
-                    fpath = sm_src / fname
-                    if fpath.is_file():
-                        shutil.copy2(fpath, sm_dst / fname)
-                print(f"[OK] Bundled ShengSurfaceMode sources into {sm_dst}")
-            pen_src = drv_dir / "tools"
-            if (pen_src / "FindFocusPen.cs").is_file():
-                pen_dst = ROOT / "dist" / "tools" / "pen"
-                pen_dst.mkdir(parents=True, exist_ok=True)
-                pen_files = [
-                    pen_src / "arm64-preferred.manifest",
-                    pen_src / "Build-PenTools.ps1",
-                    pen_src / "FindFocusPen.cs",
-                    pen_src / "M80pPressureBridge.cs",
-                    pen_src / "Start-PenBridge.ps1",
-                    pen_src / "Pair-FocusPen.ps1",
-                    pen_src / "Run-PenTask.vbs",
-                    pen_src / "pen-buttons" / "M80pPenButtons.cs",
-                    pen_src / "pen-buttons" / "Start-PenButtons.ps1",
-                    pen_src / "pen-dock" / "M80pPenDock.cs",
-                    pen_src / "pen-dock" / "ReadPenBattery.cs",
-                    pen_src / "pen-dock" / "Watch-PenDock.ps1",
-                    pen_src / "pen-dock" / "Get-PenDockState.ps1",
-                    pen_src / "pen-dock" / "PenPlacement.ps1",
-                    pen_src / "pen-dock" / "PenTelemetry.ps1",
-                ]
-                for fpath in pen_files:
-                    if fpath.is_file():
-                        shutil.copy2(fpath, pen_dst / fpath.name)
-                print(f"[OK] Bundled Focus Pen tools into {pen_dst}")
-            m80p_src = drv_dir / "tools" / "pen-buttons" / "M80pKeysWdm.c"
-            m80p_inf = drv_dir / "tools" / "pen-buttons" / "M80pKeys.inf"
-            if not m80p_src.is_file() or not m80p_inf.is_file():
-                raise FileNotFoundError(
-                    f"Mandatory M80pKeys driver sources missing: src={m80p_src} (exists={m80p_src.is_file()}), "
-                    f"inf={m80p_inf} (exists={m80p_inf.is_file()})"
-                )
-            m80p_out = drv_dir / "out_m80pkeys"
-            if m80p_out.exists():
-                shutil.rmtree(m80p_out)
-            subprocess.check_call([
-                sys.executable, str(KIT / "tools" / "win_arm64_build.py"),
-                "--name", "M80pKeys",
-                "--src", str(m80p_src),
-                "--import-lib",
-                "ntoskrnl.exe:MmMapLockedPagesSpecifyCache,ZwCreateKey,ZwSetValueKey,IoInitializeTimer,IoStartTimer,IoStopTimer",
-                "--inf", str(m80p_inf),
-                "--out-dir", str(m80p_out),
-            ])
-            m80p_pkg = m80p_out / "pkg"
-            for req in ("M80pKeys.sys", "M80pKeys.inf", "M80pKeys.cat"):
-                if not (m80p_pkg / req).is_file():
-                    raise RuntimeError(f"M80pKeys build missing expected artifact: {m80p_pkg / req}")
-            m80p_target = DIST / "M80pKeys"
-            if m80p_target.exists():
-                shutil.rmtree(m80p_target)
-            shutil.copytree(m80p_pkg, m80p_target)
-            print(f"[OK] Built, signed, and packaged M80pKeys into {m80p_target}")
-    # Build FpcFingerprint (WinShengFpc.sys + WinShengFpcEngine.dll + WinShengFpc.cat) when submodule is present,
-    # preserving proprietary fpcsheng.elf and helper scripts in dist/drivers/FpcFingerprint/.
-    fpc_dir = ROOT / "drivers" / "FpcFingerprint"
-    if (fpc_dir / "src" / "WinShengFpc.c").is_file() and (fpc_dir / "src" / "WinShengFpcEngine.c").is_file():
-        import struct
-        sys.path.insert(0, str(KIT / "tools"))
-        import win_arm64_build as wab
-        cc = wab.find_tool("WIN_CC", ["/opt/homebrew/opt/llvm/bin/clang", "clang-18", "clang-19", "clang"])
-        lld = wab.find_tool("WIN_LLD", ["/opt/homebrew/bin/lld-link", "lld-link-18", "lld-link-19", "lld-link"])
-        dlltool = wab.find_tool("WIN_DLLTOOL", ["/opt/homebrew/opt/llvm/bin/llvm-dlltool", "llvm-dlltool-18", "llvm-dlltool"])
-        ossl = wab.find_tool("OSSLSIGNCODE", ["/opt/homebrew/bin/osslsigncode", "osslsigncode"])
-        key, pem, der = wab.ensure_test_cert(Path.home() / ".winsheng_test_cert")
 
-        fpc_out = fpc_dir / "out" / "arm64_build"
-        if fpc_out.exists():
-            shutil.rmtree(fpc_out)
-        fpc_out.mkdir(parents=True, exist_ok=True)
+def kit_driver(name, src, patterns, imports, out):
+    cmd = [sys.executable, KIT / "tools/win_arm64_build.py", "--name", name,
+           "--out-dir", out, "--no-sign", "--include", src / "src"]
+    if name == "QcomIris":
+        for sub in ("kmd/kmd_inc", "kmd", "include", "shim", "kits/sm8550", "kits/ArmSmmu4K"):
+            cmd.extend(["--include", src / sub])
+    for pattern in patterns:
+        files = sorted(src.glob(pattern))
+        if not files:
+            raise FileNotFoundError(src / pattern)
+        for f in files:
+            cmd.extend(["--src", f])
+    for spec in imports:
+        cmd.extend(["--import-lib", spec])
+    subprocess.run(cmd, check=True)
+    return out / f"{name}.sys"
 
-        def _make_imp(dll_name: str, syms: list[str], idx: int) -> Path:
-            stem = dll_name.rsplit(".", 1)[0]
-            def_p = fpc_out / f"{stem}_{idx}.def"
-            lib_p = fpc_out / f"{stem}_{idx}.lib"
-            def_p.write_text(f"LIBRARY {dll_name}\nEXPORTS\n" + "\n".join(f"  {s}" for s in syms) + "\n")
-            subprocess.check_call([dlltool, "-m", "arm64", "-d", str(def_p), "-l", str(lib_p)])
-            return lib_p
 
-        nt_lib = _make_imp("ntoskrnl.exe", [
-            "MmMapIoSpace", "MmUnmapIoSpace", "MmAllocateContiguousMemorySpecifyCache",
-            "MmFreeContiguousMemorySpecifyCache", "MmGetPhysicalAddress",
-            "ZwCreateFile", "ZwReadFile", "ZwWriteFile", "ZwFlushBuffersFile",
-            "ZwDeviceIoControlFile", "ZwClose", "ZwQueryInformationFile", "ZwSetInformationFile",
-            "KeDelayExecutionThread", "KeStallExecutionProcessor", "KeQueryPerformanceCounter",
-            "KeInitializeEvent", "KeSetEvent", "KeWaitForSingleObject",
-            "IoCreateDevice", "IoDeleteDevice", "IoAttachDeviceToDeviceStack", "IoDetachDevice",
-            "IoForwardIrpSynchronously", "IofCallDriver", "IofCompleteRequest",
-            "IoRegisterDeviceInterface", "IoSetDeviceInterfaceState",
-            "PoCallDriver", "PoStartNextPowerIrp",
-            "PoRegisterPowerSettingCallback", "PoUnregisterPowerSettingCallback",
-            "RtlInitUnicodeString", "RtlFreeUnicodeString",
-            "ExAllocatePool2", "ExFreePoolWithTag",
-        ], 0)
-        k_objs = []
-        for sname in ("WinShengFpc.c", "QteeFpc.c", "QcomRpmh.c"):
-            obj = fpc_out / (Path(sname).stem + ".obj")
-            subprocess.check_call([
-                cc, "--target=aarch64-pc-windows-msvc",
-                "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-mno-stack-arg-probe",
-                "-O2", "-Wall", "-Wextra",
-                f"-I{KIT / 'include'}", f"-I{fpc_dir / 'src'}",
-                "-c", str(fpc_dir / "src" / sname), "-o", str(obj),
-            ])
-            k_objs.append(str(obj))
-        unsig_sys = fpc_out / "WinShengFpc.sys"
-        subprocess.check_call([
-            lld, "/NOLOGO", "/DRIVER:WDM", "/SUBSYSTEM:NATIVE,10.00", "/OSVERSION:10.0",
-            "/BASE:0x1C0000000", "/DYNAMICBASE", "/HIGHENTROPYVA", "/FIXED:NO",
-            "/NXCOMPAT", "/TSAWARE:NO", "/INTEGRITYCHECK", "/INCREMENTAL:NO", "/ENTRY:DriverEntry",
-            f"/OUT:{unsig_sys}", *k_objs, str(nt_lib),
-        ])
-        wab.verify_pe_arm64_sys(unsig_sys)
+def wdk_driver(name, src, out, wdk):
+    # Linux filesystems are case-sensitive, unlike WDK #include directives.
+    inc = max(p for p in (wdk / "Include").glob("10.*") if (p / "km/ntddk.h").exists())
+    lib = next(p for p in (wdk / "Lib" / inc.name / "km").iterdir() if p.name.lower() == "arm64")
+    libs = {p.stem.lower(): p for p in lib.iterdir() if p.suffix.lower() == ".lib"}
+    flags = [*CFLAGS, "-D_KERNEL_MODE", "-D_ARM64_", "-DARM64", "-DWINNT", "-D_WIN32_WINNT=0x0A00",
+             "-DNTDDI_VERSION=0x0A000010", "-DPOOL_ZERO_DOWN_LEVEL_SUPPORT=1"]
+    for sub in ("km", "km/crt", "shared"):
+        flags += ["-isystem", inc / sub]
+    if sys.platform.startswith("linux"):
+        overlay = out / "wdk.json"
+        headers = [{"type": "file", "name": str(p), "external-contents": str(p)}
+                   for sub in ("km", "shared") for p in (inc / sub).rglob("*") if p.is_file()]
+        overlay.write_text(json.dumps({"version": 0, "case-sensitive": False, "roots": headers}))
+        flags += ["-ivfsoverlay", overlay, "-Wno-nonportable-include-path"]
+    sources, library = WDK_DRIVERS[name]
+    objects = []
+    for file in sources:
+        obj = out / (Path(file).stem + ".obj")
+        opts = flags.copy()
+        if file.endswith(".cpp"):
+            opts += ["-fno-exceptions", "-fno-rtti", "-fno-sized-deallocation", "-Wno-microsoft-exception-spec", "-Wno-writable-strings"]
+        elif file == "QcomCamera.c":
+            opts += ["-Wno-incompatible-pointer-types-discards-qualifiers"]
+        elif file.endswith(".S"):
+            opts = [TARGET]
+        subprocess.run([os.environ["WIN_CC"], *opts, "-c", src / "src" / file, "-o", obj], check=True)
+        objects.append(obj)
+    binary = out / f"{name}.sys"
+    subprocess.run([os.environ["WIN_LLD"], "/driver", "/subsystem:native,10.00", "/entry:DriverEntry",
+                    "/nodefaultlib", "/dynamicbase", "/fixed:no", "/integritycheck", "/tsaware:no",
+                    "/timestamp:0", f"/out:{binary}", *objects,
+                    *(libs[k] for k in ("ntoskrnl", "hal", library, "ksguid", "libcntpr"))], check=True)
+    return binary
 
-        eng_obj = fpc_out / "WinShengFpcEngine.obj"
-        subprocess.check_call([
-            cc, "--target=aarch64-pc-windows-msvc",
-            "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-mno-stack-arg-probe",
-            "-O2", "-Wall", "-Wextra",
-            f"-I{KIT / 'include'}", f"-I{fpc_dir / 'src'}",
-            "-c", str(fpc_dir / "src" / "WinShengFpcEngine.c"), "-o", str(eng_obj),
-        ])
-        k32_lib = _make_imp("kernel32.dll", ["DeviceIoControl", "GetLastError", "GetProcessHeap", "HeapAlloc", "HeapFree"], 1)
-        unsig_dll = fpc_out / "WinShengFpcEngine.dll"
-        # Windows 11 ARM64 LdrLoadDll rejects freestanding (no CRT / no LOAD_CONFIG) DLLs
-        # with MajorSubsystemVersion >= 6.3 and a non-zero AddressOfEntryPoint (0xC000007B).
-        # Use /SUBSYSTEM:WINDOWS,6.00 + /NOENTRY (DllMain only returns TRUE) + /INTEGRITYCHECK.
-        subprocess.check_call([
-            lld, "/NOLOGO", "/DLL", "/SUBSYSTEM:WINDOWS,6.00", "/OSVERSION:6.0",
-            "/DYNAMICBASE", "/HIGHENTROPYVA", "/FIXED:NO", "/NXCOMPAT", "/INTEGRITYCHECK",
-            "/INCREMENTAL:NO", "/NOENTRY",
-            f"/OUT:{unsig_dll}", str(eng_obj), str(k32_lib),
-        ])
-        dll_hdr = unsig_dll.read_bytes()
-        dll_pe = struct.unpack_from("<I", dll_hdr, 0x3C)[0]
-        dll_entry = struct.unpack_from("<I", dll_hdr, dll_pe + 24 + 16)[0]
-        dll_maj_sub, dll_min_sub = struct.unpack_from("<HH", dll_hdr, dll_pe + 24 + 48)
-        dll_chars = struct.unpack_from("<H", dll_hdr, dll_pe + 24 + 70)[0]
-        assert dll_entry == 0, f"Expected /NOENTRY (entry=0), got 0x{dll_entry:X}"
-        assert (dll_maj_sub, dll_min_sub) == (6, 0), f"Expected subsystem 6.0, got {dll_maj_sub}.{dll_min_sub}"
-        assert dll_chars & 0x0080, "FORCE_INTEGRITY missing on WinShengFpcEngine.dll"
 
-        fpc_dist = DIST / "FpcFingerprint"
-        fpc_dist.mkdir(parents=True, exist_ok=True)
-        for dst_name, src_pe, desc in (
-            ("WinShengFpc.sys", unsig_sys, "WinSheng WinShengFpc Driver"),
-            ("WinShengFpcEngine.dll", unsig_dll, "WinSheng WinShengFpc Engine Adapter"),
-        ):
-            dst_pe = fpc_dist / dst_name
-            if dst_pe.exists():
-                dst_pe.unlink()
-            subprocess.check_call([
-                ossl, "sign", "-certs", str(pem), "-key", str(key),
-                "-h", "sha256", "-n", desc,
-                "-in", str(src_pe), "-out", str(dst_pe),
-            ])
-        shutil.copy2(fpc_dir / "WinShengFpc.inf", fpc_dist / "WinShengFpc.inf")
-        shutil.copy2(der, fpc_dist / "winsheng_test.cer")
-        if (fpc_dist / "winsheng_fpc_test.cer").exists():
-            shutil.copy2(der, fpc_dist / "winsheng_fpc_test.cer")
-        subprocess.check_call([
-            sys.executable, str(KIT / "tools" / "make_cat.py"),
-            str(fpc_dist), str(fpc_dist / "WinShengFpc.cat"), str(pem), str(key),
-        ])
-        print(f"[OK] Built, signed, and packaged FpcFingerprint into {fpc_dist}")
+def user_pe(src, out, engine=False):
+    binary = out / (src.stem + (".dll" if engine else ".exe"))
+    obj = binary.with_suffix(".obj")
+    subprocess.run([os.environ["WIN_CC"], *CFLAGS, "-fno-builtin", f"-I{KIT / 'include'}",
+                    "-c", src, "-o", obj], check=True)
+    imports = {
+        "kernel32": "CreateFileW ReadFile WriteFile DeviceIoControl SetFilePointerEx FlushFileBuffers "
+                    "CloseHandle GetStdHandle GetLastError GetCommandLineW ExitProcess GetFileSizeEx "
+                    "VirtualAlloc VirtualFree GetModuleHandleW GetProcAddress Sleep LoadLibraryW "
+                    "GetSystemPowerStatus GetProcessHeap HeapAlloc HeapFree",
+        "advapi32": "RegOpenKeyExW RegCreateKeyExW RegQueryValueExW RegSetValueExW RegCloseKey",
+    }
+    libs = []
+    for dll, symbols in imports.items():
+        spec, lib = out / f"{dll}.def", out / f"{dll}.lib"
+        spec.write_text(f"LIBRARY {dll}.dll\nEXPORTS\n" + "\n".join(symbols.split()) + "\n")
+        subprocess.run([os.environ["WIN_DLLTOOL"], "-m", "arm64", "-d", spec, "-l", lib], check=True)
+        libs.append(lib)
+    # The freestanding WinBio adapter needs /NOENTRY and subsystem 6.0 on Windows 11 ARM64.
+    flags = (["/dll", "/subsystem:windows,6.00", "/osversion:6.0", "/noentry", "/integritycheck"]
+             if engine else ["/subsystem:console,10.00", "/entry:mainCRTStartup"])
+    subprocess.run([os.environ["WIN_LLD"], "/nodefaultlib", "/dynamicbase", "/nxcompat", "/timestamp:0",
+                    *flags, f"/out:{binary}", obj, *libs], check=True)
+    if engine:
+        data = binary.read_bytes()
+        opt = struct.unpack_from("<I", data, 0x3C)[0] + 24
+        if (struct.unpack_from("<I", data, opt + 16)[0] or
+                struct.unpack_from("<HH", data, opt + 48) != (6, 0) or
+                not struct.unpack_from("<H", data, opt + 70)[0] & 0x80):
+            raise ValueError("Invalid WinBio engine entry point, subsystem or integrity flags")
+    return binary
 
-    print(f"\n[OK] Packaged modular drivers into {DIST}")
-    return 0
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--cert-dir", type=Path, default=Path.home() / ".winsheng_test_cert")
+    ap.add_argument("--dist-dir", type=Path, default=ROOT / "dist")
+    ap.add_argument("--wdk-root", type=Path, default=os.environ.get("WDK_ROOT", Path.home() / ".winsheng_wdk/c"))
+    ap.add_argument("--with-tools", action="store_true")
+    ap.add_argument("--unsigned", action="store_true", help="Intermediate CI inputs only, sign in assembly")
+    args = ap.parse_args()
+    for var, exe, prefix in (("WIN_CC", "clang", "opt/llvm/bin"), ("WIN_LLD", "lld-link", "bin"),
+                             ("WIN_DLLTOOL", "llvm-dlltool", "opt/llvm/bin")):
+        os.environ[var] = tool(var, f"/opt/homebrew/{prefix}/{exe}", exe + "-18", exe)
+        print(var, os.environ[var], flush=True)
+    signer = None if args.unsigned else Signer(args.cert_dir, generate=True)
+    if signer:
+        os.environ["OSSLSIGNCODE"] = signer.ossl
+        print("OSSLSIGNCODE", signer.ossl, "certificate SHA-256", signer.sha256, flush=True)
+    def stage(src, dst):
+        if signer:
+            signer.sign(src, dst)
+            verify.verify_signed_pe(dst, signer.der, signer.sha256)
+        else:
+            shutil.copyfile(src, dst)
+        image, err = verify.parse_pe_image(dst)
+        if err or image["machine"] != verify.IMAGE_FILE_MACHINE_ARM64:
+            raise ValueError(f"{dst}: {err or 'expected ARM64'}")
+
+    dist = args.dist_dir.resolve()
+    with tempfile.TemporaryDirectory() as temp:
+        work = Path(temp)
+        for name, patterns, imports in DRIVERS + [(n, [], []) for n in WDK_DRIVERS]:
+            src = ROOT / "drivers" / SOURCE_DIRS.get(name, name)
+            package = "FpcFingerprint" if name == "WinShengFpc" else name
+            out = work / package
+            out.mkdir()
+            if name in WDK_DRIVERS:
+                binary = wdk_driver(name, src, out, args.wdk_root.resolve())
+            else:
+                binary = kit_driver(name, src, patterns, imports, out)
+            binaries = [binary]
+            if name == "NanosicKeyboard":
+                binaries.append(kit_driver("NanosicKeyboardHid", src, ["src/NanosicKeyboardHid.c"],
+                                ["hidclass.sys:HidRegisterMinidriver", "ntoskrnl.exe:IoBuildDeviceIoControlRequest"], out))
+            if name == "WinShengFpc":
+                binaries.append(user_pe(src / "src/WinShengFpcEngine.c", out, engine=True))
+            target = dist / "drivers" / package
+            target.mkdir(parents=True, exist_ok=True)
+            inf = (src / "kmd" if name == "QcomIris" else src) / f"{name}.inf"
+            shutil.copyfile(inf, target / inf.name)
+            for pe in binaries:
+                stage(pe, target / pe.name)
+            if signer:
+                if name == "WinShengFpc" and (target / "winsheng_fpc_test.cer").exists():
+                    shutil.copyfile(signer.der, target / "winsheng_fpc_test.cer")
+                signer.catalog(target)
+                err = verify.verify_pkcs7_catalog(target / f"{name}.cat", signer.sha256)
+                if err:
+                    raise ValueError(f"{name}: {err}")
+        tools = dist / "tools"
+        source = ROOT / "drivers/NovatekTouch/tools"
+        for directory, files, origin in (("pen", PEN_FILES, source),
+                                         ("surface-mode", SURFACE_FILES, source / "surface-mode")):
+            (tools / directory).mkdir(parents=True, exist_ok=True)
+            for rel in files:
+                shutil.copyfile(origin / rel, tools / directory / Path(rel).name)
+        if args.with_tools:
+            for exe in verify.NATIVE_TOOLS:
+                stage(user_pe(ROOT / "tools" / Path(exe).with_suffix(".c"), work), tools / exe)
+    print(f"[OK] Built {len(DRIVERS) + len(WDK_DRIVERS)} driver packages in {dist}")
+
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

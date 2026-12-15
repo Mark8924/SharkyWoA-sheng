@@ -1,0 +1,280 @@
+name: Release packaging
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. v1.9.3)
+        required: true
+        type: string
+      publish_release:
+        description: Create a GitHub Release
+        type: boolean
+        default: false
+      draft:
+        description: Keep the release in draft
+        type: boolean
+        default: true
+      base_blobs_tag:
+        description: Release containing static firmware and vendor files
+        type: string
+        default: v1.9.2
+        required: true
+      rebuild_uefi:
+        description: Rebuild all three memory variants
+        type: boolean
+        default: true
+      notes_zh:
+        description: 中文更新说明
+        type: string
+      notes_en:
+        description: English release notes
+        type: string
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  adreno740:
+    uses: ./.github/workflows/adreno740-ci.yml
+    secrets: inherit
+
+  build-modular-drivers-and-tools:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
+          persist-credentials: false
+      - name: Install Clang and the same ARM64 WDK and SDK as Adreno
+        run: bash .github/scripts/install_arm64_kit.sh
+      - name: Cross-compile 15 drivers and four native tools for final signing
+        run: |
+          python3 scripts/build_all_drivers.py --with-tools --unsigned \
+            --wdk-root "$RUNNER_TEMP/wdk/c" --dist-dir "$RUNNER_TEMP/modular"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: modular-arm64
+          path: ${{ runner.temp }}/modular/
+          if-no-files-found: error
+
+  build-qcomiris-mft:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
+          persist-credentials: false
+      - name: Compile and verify WinQcomIrisMft ARM64X and x86 with llvm-mingw
+        run: |
+          sudo apt-get update && sudo apt-get install -y python3-yaml
+          /usr/bin/python3 .github/scripts/component_build.py iris
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qcomiris-mft-arm64x-x86
+          path: ${{ runner.temp }}/iris/out/iris-mft/
+          if-no-files-found: error
+
+  build-winui3-and-pentools:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Check and publish self-contained ShengControlCenter win-arm64
+        run: |
+          python -m pip install PyYAML
+          if ($LASTEXITCODE) { throw 'Cannot install PyYAML' }
+          python .github/scripts/component_build.py winui3
+      - name: Compile the five ARM64-preferred Focus Pen tools
+        run: |
+          Set-Location "$env:RUNNER_TEMP/winui3"
+          & ./tools/Build-PenTools.ps1 -Force
+          New-Item -ItemType Directory out/pen | Out-Null
+          Copy-Item out/ShengSurfaceMode.exe out/pen
+          foreach ($name in 'M80pPressureBridge','M80pPenButtons','M80pPenDock','FindFocusPen','ReadPenBattery') {
+            Copy-Item "out/$name.exe" out/pen
+            $src = @(Get-ChildItem tools -Recurse -File -Filter "$name.cs")
+            if ($src.Count -ne 1) { throw "Expected one source for $name" }
+            Copy-Item $src[0].FullName out/pen
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ShengControlCenter-win-arm64
+          path: ${{ runner.temp }}/winui3/out/ShengControlCenter-arm64/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: focus-pen
+          path: ${{ runner.temp }}/winui3/out/pen/
+          if-no-files-found: error
+
+  build-uefi:
+    if: github.event_name == 'push' || inputs.rebuild_uefi
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
+          persist-credentials: false
+      - name: Build ACPI, BootShim and Mu-Silicium DEBUG for 8, 12 and 16 GiB
+        run: |
+          sudo apt-get update && sudo apt-get install -y python3-yaml
+          /usr/bin/python3 .github/scripts/component_build.py uefi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uefi-sheng-artifacts
+          path: ${{ runner.temp }}/uefi/out_uefi/
+          if-no-files-found: error
+
+  assemble-and-release:
+    needs: [adreno740, build-modular-drivers-and-tools, build-qcomiris-mft, build-winui3-and-pentools, build-uefi]
+    if: >-
+      !cancelled() &&
+      needs.adreno740.result == 'success' &&
+      needs.build-modular-drivers-and-tools.result == 'success' &&
+      needs.build-qcomiris-mft.result == 'success' &&
+      needs.build-winui3-and-pentools.result == 'success' &&
+      (needs.build-uefi.result == 'success' ||
+       (github.event_name == 'workflow_dispatch' && !inputs.rebuild_uefi && needs.build-uefi.result == 'skipped'))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      BASE_TAG: ${{ inputs.base_blobs_tag || 'v1.9.2' }}
+      PUBLISH: ${{ github.event_name == 'push' || inputs.publish_release }}
+      DRAFT: ${{ github.event_name == 'push' || inputs.draft }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
+          persist-credentials: false
+      - name: Download only the selected base installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9][A-Za-z0-9._+-]*$ && "$BASE_TAG" =~ ^v[0-9][A-Za-z0-9._+-]*$ ]]
+          git check-ref-format "refs/tags/$TAG"
+          if [[ "$PUBLISH" == true && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            # gh release create ignores --target for an existing tag.
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" > "$RUNNER_TEMP/tag.json" 2>"$RUNNER_TEMP/tag-error"; then
+              target=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
+              [[ "$target" == "$GITHUB_SHA" ]] || { echo "::error::Tag points to another commit"; exit 1; }
+            else
+              grep -q 'HTTP 404' "$RUNNER_TEMP/tag-error" || { cat "$RUNNER_TEMP/tag-error"; exit 1; }
+            fi
+          fi
+          sudo apt-get update
+          sudo apt-get install -y osslsigncode
+          gh release download "$BASE_TAG" --pattern "SharkyWoA-sheng-installer-$BASE_TAG.zip" --output "$RUNNER_TEMP/base.zip"
+      - uses: actions/download-artifact@v4
+        with:
+          name: adreno740-arm64
+          path: inputs/adreno
+      - uses: actions/download-artifact@v4
+        with:
+          name: adreno740-d3d11-dxvk-arm64x
+          path: inputs/adreno
+      - uses: actions/download-artifact@v4
+        with:
+          name: adreno740-d3d11-dxvk-x86-wow64
+          path: inputs/adreno
+      - uses: actions/download-artifact@v4
+        with:
+          name: winadreno740-mesa-arm64x
+          path: inputs/adreno
+      - uses: actions/download-artifact@v4
+        with:
+          name: winadreno740-mesa-x86-wow64
+          path: inputs/adreno
+      - uses: actions/download-artifact@v4
+        with:
+          name: adreno740-d3d12-arm64x
+          path: inputs/adreno
+      - uses: actions/download-artifact@v4
+        with:
+          name: adreno740-d3d12-x86-wow64
+          path: inputs/adreno
+      - uses: actions/download-artifact@v4
+        with:
+          name: modular-arm64
+          path: inputs/modular
+      - uses: actions/download-artifact@v4
+        with:
+          name: qcomiris-mft-arm64x-x86
+          path: inputs/iris
+      - uses: actions/download-artifact@v4
+        with:
+          name: ShengControlCenter-win-arm64
+          path: inputs/ui
+      - uses: actions/download-artifact@v4
+        with:
+          name: focus-pen
+          path: inputs/pen
+      - uses: actions/download-artifact@v4
+        if: needs.build-uefi.result == 'success'
+        with:
+          name: uefi-sheng-artifacts
+          path: inputs/uefi
+      - name: Sign, verify and package
+        env:
+          CERT_B64: ${{ (github.event_name == 'push' || inputs.publish_release) && secrets.WINSHENG_SIGN_CERT_PEM || '' }}
+          KEY_B64: ${{ (github.event_name == 'push' || inputs.publish_release) && secrets.WINSHENG_SIGN_KEY_PEM || '' }}
+          NOTES_ZH: ${{ inputs.notes_zh }}
+          NOTES_EN: ${{ inputs.notes_en }}
+          REBUILT: ${{ needs.build-uefi.result }}
+        shell: bash
+        run: |
+          umask 077
+          cert=$(mktemp -d)
+          trap 'rm -rf "$cert"' EXIT
+          if [[ "$PUBLISH" == true ]]; then
+            if [[ -z "$CERT_B64" || -z "$KEY_B64" ]]; then
+              echo "::error::Publishing requires WINSHENG_SIGN_CERT_PEM and WINSHENG_SIGN_KEY_PEM"
+              exit 1
+            fi
+            printf '%s' "$CERT_B64" | base64 --decode > "$cert/winsheng_test.pem"
+            printf '%s' "$KEY_B64" | base64 --decode > "$cert/winsheng_test.key"
+            expected=993b12a0dda81fa6da064d64409584b06b8b68f1af5a3d2a8f2fdc6a3541f497
+          elif [[ "$PUBLISH" == false ]]; then
+            expected=$(python3 -c 'from pathlib import Path; import sys; from scripts.release_signing import Signer; print(Signer(Path(sys.argv[1]), generate=True).sha256)' "$cert")
+          else
+            echo "::error::Invalid publishing mode"
+            exit 1
+          fi
+          unset CERT_B64 KEY_B64
+          extra=()
+          if [[ "$REBUILT" == success ]]; then extra+=(--uefi-dir inputs/uefi); fi
+          python3 scripts/assemble_release.py --tag "$TAG" --base-zip "$RUNNER_TEMP/base.zip" \
+            --cert-dir "$cert" --expected-cert-sha256 "$expected" --output-dir release \
+            --modular-drivers-dir inputs/modular/drivers --tools-dir inputs/modular/tools \
+            --adreno-dir inputs/adreno --iris-mft-dir inputs/iris --winui3-dir inputs/ui \
+            --pen-dir inputs/pen --notes-zh="$NOTES_ZH" --notes-en="$NOTES_EN" "${extra[@]}"
+          (cd release && sha256sum --check ./*.zip.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-installer
+          path: release/
+          if-no-files-found: error
+          compression-level: 0
+      - name: Create release at the built commit
+        if: github.event_name == 'push' || inputs.publish_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=()
+          if [[ "$DRAFT" == true ]]; then flags+=(--draft); fi
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" \
+            --notes-file release/release-notes.md "${flags[@]}" release/*.zip release/*.zip.sha256
