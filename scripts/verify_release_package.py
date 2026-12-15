@@ -273,10 +273,15 @@ def parse_pe_image(path: Path) -> tuple[dict | None, str | None]:
     if num_rva > 2:
         res_rva, res_size = struct.unpack_from("<II", data, dd_off + 2 * 8)
 
+    os_version = struct.unpack_from("<HH", data, opt_off + 40)
+    subsystem_version = struct.unpack_from("<HH", data, opt_off + 48)
+
     return {
         "data": data,
         "machine": machine,
         "opt_magic": opt_magic,
+        "os_version": os_version,
+        "subsystem_version": subsystem_version,
         "sections": sections,
         "res_rva": res_rva,
         "res_size": res_size,
@@ -1873,17 +1878,25 @@ def verify_package(root: Path, write_sums: bool = False, expected_cert_sha256: s
                 errors.append(
                     f"Invalid ARM64 (0xAA64) PE for dist/{rel}: {perr or hex(pe['machine'])}"
                 )
-            elif rel == "tools/WinShengGptFix.exe":
-                raw_tool = fpath.read_bytes()
-                missing_toks = [
-                    t.decode("ascii")
-                    for t in (b"--verify-part", b"--verify-vol", b"--verify-single-boot", b"SINGLE_BOOT_OK=", b"VERIFY_VOL_OK=", b"--find-vol", b"--fix-disk")
-                    if t not in raw_tool
-                ]
-                if missing_toks:
-                    errors.append(
-                        f"dist/tools/WinShengGptFix.exe is outdated (missing verification tokens: {', '.join(missing_toks)})"
-                    )
+            else:
+                if rel.startswith("tools/") and rel.split("/", 1)[1] in NATIVE_TOOLS:
+                    if pe["os_version"] != (6, 0) or pe["subsystem_version"] != (6, 0):
+                        errors.append(
+                            f"Freestanding ARM64 native tool dist/{rel} must use OS/Subsystem 6.0 "
+                            f"(got os={pe['os_version']} subsys={pe['subsystem_version']}; "
+                            f"10.0 causes STATUS_INVALID_IMAGE_FORMAT 0xC000007B on Windows 11 ARM64)"
+                        )
+                if rel == "tools/WinShengGptFix.exe":
+                    raw_tool = fpath.read_bytes()
+                    missing_toks = [
+                        t.decode("ascii")
+                        for t in (b"--verify-part", b"--verify-vol", b"--verify-single-boot", b"SINGLE_BOOT_OK=", b"VERIFY_VOL_OK=", b"--find-vol", b"--fix-disk")
+                        if t not in raw_tool
+                    ]
+                    if missing_toks:
+                        errors.append(
+                            f"dist/tools/WinShengGptFix.exe is outdated (missing verification tokens: {', '.join(missing_toks)})"
+                        )
 
     verify_uefi_artifacts(dist, errors)
 
