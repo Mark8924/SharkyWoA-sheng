@@ -65,6 +65,44 @@ USERDATA_UNIQUE_HEX = "b0bce2c953570955c8b0f265db7e5fff"  # Official OS3.0.303.0
 ESP_TYPE_HEX        = "28732ac11ff8d211ba4b00a0c93ec93b"  # C12A7328-F81F-11D2-BA4B-00A0C93EC93B
 BASIC_TYPE_HEX      = "a2a0d0ebe5b9334487c068b6b72699c7"  # EBD0A0A2-B9E5-4433-87C0-68B6B72699C7
 
+# Stock ROMs can assign different unique GUIDs to identical LUN 0 layouts.
+# A backup must match one complete set (disk and slots 1..29, little endian).
+# Generation continues to use the OS3.0.303.0 template above.
+STOCK_UNIQUE_GUIDS = {
+    OFFICIAL_DISK_GUID: tuple(part[2] for part in OFFICIAL_PARTS_1_28) + (USERDATA_UNIQUE_HEX,),
+    "2d765e56343b918b7706c795bc3f5914": (  # OS3.0.306.0.WNXCNXM
+        "4210683845a0851718dd96332cb0c15f",  # switch
+        "9b2f8a0ed8b23827c98dda38da182f32",  # ssd
+        "edf69b93e455ad0c08678519d344e04f",  # dbg
+        "670a6328e8861b1b6539612c0af0b428",  # bk01
+        "469cd3d78290fded43568642a4c75ac3",  # bk02
+        "7f529e724558ab5ef5b4a7e47633c0fb",  # bk03
+        "6f34e2ef18573ec5abdff6d53bcb98ad",  # bk04
+        "1fbcd6b68e14a0c0f7e41bc4f7d61de3",  # keystore
+        "6135b20f8466f131fef39741c3d398e3",  # frp
+        "ace561972891e82ce8c958e0797301a4",  # countrycode
+        "975204f3bc44422e80c0d7fac10a5f99",  # misc
+        "160cd21e3968957e454c97253297c6a1",  # bk05
+        "8141d7d02bd8138bf3444192efa33316",  # logfs
+        "4c700dd1874cbce0eec8f0eb616956b5",  # ffu
+        "f6a70d25a198b79e5f7abc3f757ddf6e",  # devinfo
+        "770601ee86faf426cb5dbf85475cddb6",  # metadata
+        "5064ecd173eaffd0958cb3ce7b452cc7",  # mtdblk
+        "0dbd0337b29ab83047670263692693c3",  # blackbox
+        "0b2653c30a1818d94aff585bd7f52684",  # oops
+        "91153062ac4ffff600fc06b3a26b12f8",  # rawdump
+        "257f2a1c9a3dd29c886c92b124f9fc31",  # bk010
+        "dd16314457ca1a06ebd74afcac9f029b",  # vbmeta_system_a
+        "592fc9df582eaeacbcabd4a34d1d0916",  # vbmeta_system_b
+        "7ac760dcb80874a0323aa4ae5bf3f167",  # mem
+        "0aa98c5de9439e9762a046a9e76d6048",  # opconfig
+        "deb1dc08e2f74f726324d6c2d506e4d3",  # mbnconfig
+        "e9ed6f97edd0c3f2938903ba632a21da",  # rescue
+        "dcf6e2122e4006e3233bab04e93d271d",  # super
+        "0372cc8614a268d31926e8b51ec77e28",  # userdata
+    ),
+}
+
 EXPECTED_SUPER_BYTES = (3094591 - 211008 + 1) * LBS       # 11,811,160,064 bytes (0x2c0000000)
 OFFICIAL_ANCHOR_SIZES: dict[str, int] = {
     name: (llba - flba + 1) * LBS
@@ -289,13 +327,14 @@ def parse_and_validate_gpt_both0(blob: bytes) -> tuple[dict, list[tuple[str, int
         struct.pack_into("<I", chk, 16, 0)
         if (zlib.crc32(chk) & 0xFFFFFFFF) != crc:
             raise ValueError(f"Corrupt {label} GPT header CRC32")
-        if dguid != bytes.fromhex(OFFICIAL_DISK_GUID):
+        if dguid.hex() not in STOCK_UNIQUE_GUIDS:
             raise ValueError(f"Unexpected {label} GPT Disk GUID")
         if npe != 32 or esz != 128:
             raise ValueError(f"Unexpected {label} GPT entry layout (npe={npe}, esz={esz})")
         if (zlib.crc32(ent_pri[:npe * esz]) & 0xFFFFFFFF) != ecrc:
             raise ValueError(f"Corrupt {label} GPT partition entry array CRC32")
         return {
+            "disk_guid": dguid.hex(),
             "my_lba": my_lba,
             "alt_lba": alt_lba,
             "first_usable": first_u,
@@ -305,6 +344,8 @@ def parse_and_validate_gpt_both0(blob: bytes) -> tuple[dict, list[tuple[str, int
 
     ph = parse_hdr(pri, "primary")
     bh = parse_hdr(bak, "backup")
+    if ph["disk_guid"] != bh["disk_guid"]:
+        raise ValueError("Primary and backup GPT Disk GUIDs do not match")
     if ph["my_lba"] != 1 or bh["alt_lba"] != 1:
         raise ValueError("Invalid primary/backup header LBA cross-reference")
     if ph["last_usable"] != bh["last_usable"] or ph["first_usable"] != 6 or bh["first_usable"] != 6:
@@ -339,9 +380,10 @@ def parse_and_validate_gpt_both0(blob: bytes) -> tuple[dict, list[tuple[str, int
 def validate_backup_stock_gpt(blob: bytes) -> int:
     """Strictly validate a 45,056-byte stock sheng gpt_both0.bin backup by exact slot index; returns userdata bytes."""
     ph, slots = parse_and_validate_gpt_both0(blob)
-    for idx, (name, t_hex, u_hex, flba, llba, attrs) in enumerate(OFFICIAL_PARTS_1_28):
+    unique_guids = STOCK_UNIQUE_GUIDS[ph["disk_guid"]]
+    for idx, (name, t_hex, _, flba, llba, attrs) in enumerate(OFFICIAL_PARTS_1_28):
         entry = slots[idx]
-        if entry != (name, flba, llba, bytes.fromhex(t_hex), bytes.fromhex(u_hex), attrs):
+        if entry != (name, flba, llba, bytes.fromhex(t_hex), bytes.fromhex(unique_guids[idx]), attrs):
             raise ValueError(f"Backup GPT slot {idx + 1} does not match official sheng partition {name!r}")
     u_entry = slots[28]
     if u_entry is None:
@@ -352,7 +394,7 @@ def validate_backup_stock_gpt(blob: bytes) -> int:
         or u_flba != USERDATA_FIRST_LBA
         or u_llba != ph["last_usable"]
         or u_tg != bytes.fromhex(USERDATA_TYPE_HEX)
-        or u_ug != bytes.fromhex(USERDATA_UNIQUE_HEX)
+        or u_ug != bytes.fromhex(unique_guids[28])
         or u_attrs != 0
     ):
         raise ValueError("Backup GPT slot 29 does not match stock full-disk userdata entry")

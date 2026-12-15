@@ -33,15 +33,35 @@ import patch_dualboot  # noqa: E402
 FOREIGN_PART_NAMES = ("esp", "win", "linux", "ubuntu", "swap", "winpe", "rootfs", "windows", "efi", "msdos")
 DUAL_PART_NAMES = ("winesp", "winstage", "win11")
 OFFICIAL_LUN0_NAMES = frozenset(name for name, *_ in gen_dual_gpt.OFFICIAL_PARTS_1_28) | {"userdata"}
-KNOWN_STOCK_NON_LUN0_LARGE_NAMES = frozenset({
-    "cust", "modem_a", "modem_b", "boot_a", "boot_b", "vendor_boot_a", "vendor_boot_b",
-    "recovery_a", "recovery_b", "init_boot_a", "init_boot_b", "vendor_kernel_boot_a",
-    "vendor_kernel_boot_b", "vm-bootsys_a", "vm-bootsys_b", "dsp_a", "dsp_b",
-    "dtbo_a", "dtbo_b", "bluetooth_a", "bluetooth_b", "imagefv_a", "imagefv_b",
-    "pvmfw_a", "pvmfw_b", "xbl_a", "xbl_b", "uefi_a", "uefi_b", "abl_a", "abl_b",
-    "tz_a", "tz_b", "hyp_a", "hyp_b", "aop_a", "aop_b", "featenabler_a", "featenabler_b",
-    "persist", "persistbak", "modemst1", "modemst2", "fsg", "fsc", "spunvm", "logdump",
-    "last_parti", "minidump", "exaid", "gsort", "mi_ext",
+# ABL's getvar all combines UFS LUNs without LUN numbers. Use exact names from
+# sheng OS3.0.306.0.WNXCNXM gpt_main1..5 / rawprogram1..5 even for small entries.
+# In particular, xbl_sc_logs (#76 on LUN 4) can grow to fill the LUN tail.
+KNOWN_STOCK_NON_LUN0_NAMES = frozenset({
+    # LUNs 1 and 2
+    "xbl_a", "xbl_config_a", "multiimgqti_a", "multiimgoem_a", "apdp",
+    "xbl_b", "xbl_config_b", "multiimgqti_b", "multiimgoem_b", "apdpb",
+    # LUN 3
+    "align_to_128k_1", "bk31", "cdt", "bk32", "ddr",
+    # LUN 4
+    "uefi_a", "aop_a", "aop_config_a", "bk41_a", "tz_a", "hyp_a", "modem_a",
+    "bluetooth_a", "mdtpsecapp_a", "mdtp_a", "abl_a", "dsp_a", "keymaster_a", "boot_a",
+    "devcfg_a", "qupfw_a", "vbmeta_a", "dtbo_a", "uefisecapp_a", "imagefv_a", "shrm_a",
+    "cpucp_a", "featenabler_a", "vendor_boot_a", "qmcs", "qweslicstore_a", "recovery_a",
+    "xbl_ramdump_a", "rticmpdata_a", "init_boot_a",
+    "uefi_b", "aop_b", "aop_config_b", "bk41_b", "tz_b", "hyp_b", "modem_b",
+    "bluetooth_b", "mdtpsecapp_b", "mdtp_b", "abl_b", "dsp_b", "keymaster_b", "boot_b",
+    "devcfg_b", "qupfw_b", "vbmeta_b", "dtbo_b", "uefisecapp_b", "imagefv_b", "shrm_b",
+    "cpucp_b", "featenabler_b", "vendor_boot_b", "qweslicstore_b", "recovery_b",
+    "xbl_ramdump_b", "rticmpdata_b", "init_boot_b",
+    "dip", "bk42", "splash", "limits", "limits-cdsp", "toolsfv", "gsort", "bk43",
+    "storsec", "uefivarstore", "secdata", "mdcompress", "connsec", "tzsc", "spunvm",
+    "xbl_sc_test_mode", "xbl_sc_logs",
+    # LUN 5 and the shared tail label on LUNs 1..5
+    "align_to_128k_2", "bk51", "modemst1", "modemst2", "fsg", "fsc", "persist", "last_parti",
+    # Other HyperOS / MIUI regional and firmware variants
+    "cust", "opcust", "mi_ext", "exaid", "minidump", "logdump", "persistbak",
+    "pvmfw_a", "pvmfw_b", "vm-bootsys_a", "vm-bootsys_b", "vendor_kernel_boot_a",
+    "vendor_kernel_boot_b", "vbmeta_vendor_a", "vbmeta_vendor_b", "cache", "reserve", "carrier",
 })
 
 GETVAR_TIMEOUT_S = 15.0
@@ -231,7 +251,7 @@ def check_getvar_all_no_foreign_parts(
     if rc != 0:
         raise RuntimeError(f"'fastboot getvar all' failed unexpectedly (rc={rc}): {combined}")
 
-    allowed_names = set(OFFICIAL_LUN0_NAMES) | set(KNOWN_STOCK_NON_LUN0_LARGE_NAMES)
+    allowed_names = OFFICIAL_LUN0_NAMES | KNOWN_STOCK_NON_LUN0_NAMES
     if allow_dual:
         allowed_names |= set(DUAL_PART_NAMES)
     parsed_sizes: dict[str, int] = {}
@@ -250,14 +270,16 @@ def check_getvar_all_no_foreign_parts(
         except ValueError as exc:
             raise RuntimeError(f"Invalid hex size in getvar all for {pname!r}: {pval!r}") from exc
         pl = pname.lower()
+        # Each nonzero LUN has its own last_parti. Validate every value above,
+        # but there is no single size to cross-check and LUN 0 never uses it.
+        if pl == "last_parti":
+            continue
         if pl in parsed_sizes and parsed_sizes[pl] != psz:
             raise RuntimeError(
                 f"Conflicting duplicate partition-size for '{pname}' in getvar all: "
                 f"{parsed_sizes[pl]:#x} vs {psz:#x}!"
             )
         parsed_sizes[pl] = psz
-        if psz == 0:
-            continue
         if not allow_dual and pl in DUAL_PART_NAMES:
             raise RuntimeError(f"Detected existing Dual-Boot partition '{pname}' ({psz:#x} B) in getvar all!")
         if pl in FOREIGN_PART_NAMES:
