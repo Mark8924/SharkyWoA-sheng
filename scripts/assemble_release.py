@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from email.utils import parsedate_to_datetime
+import os
 from pathlib import Path
 import re
 import shutil
@@ -11,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -166,12 +168,42 @@ def applications(args, signer, tools):
         (pen / (cs + ".sha256")).write_text(digest + ":arm64manifest_v1\n", encoding="ascii")
 
 
-def write_archive(root, path):
+def _archive_date_time(epoch=None):
+    """Return a deterministic UTC ZIP timestamp strictly after DOS epoch (1980-01-01).
+
+    Windows robocopy treats 1980-01-01 00:00:00 as a zero/sentinel timestamp and silently
+    skips overwriting same-size files even with /IS /IT. Using the resolved release epoch
+    (SOURCE_DATE_EPOCH or HEAD commit timestamp) preserves reproducible builds while
+    keeping mtimes monotonic across releases.
+    """
+    if epoch is None:
+        raw = os.environ.get("SOURCE_DATE_EPOCH", "").strip()
+        if raw:
+            epoch = int(raw)
+        else:
+            out = subprocess.check_output(
+                ["git", "-C", str(ROOT), "log", "-1", "--format=%ct"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            if not out:
+                raise ValueError("Cannot determine deterministic archive timestamp; set SOURCE_DATE_EPOCH")
+            epoch = int(out)
+    else:
+        epoch = int(epoch)
+    # Clamp to valid non-sentinel DOS ZIP range: 1980-01-02 00:00:00 .. 2107-12-31 23:59:58
+    epoch = max(315619200, min(epoch, 4354819198))
+    tm = time.gmtime(epoch)
+    return (tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec & ~1)
+
+
+def write_archive(root, path, epoch=None):
+    stamp = _archive_date_time(epoch)
     with zipfile.ZipFile(path, "w") as archive:
         for file in sorted(root.rglob("*")):
             if not file.is_file():
                 continue
-            entry = zipfile.ZipInfo(file.relative_to(root.parent).as_posix())
+            entry = zipfile.ZipInfo(file.relative_to(root.parent).as_posix(), date_time=stamp)
             entry.create_system = 3
             mode = 0o755 if file.suffix in (".sh", ".py") else 0o644
             entry.external_attr = (stat.S_IFREG | mode) << 16
@@ -238,7 +270,7 @@ def assemble(args):
         subprocess.run([*gate, "--write-sums"], check=True)
         subprocess.run(gate, check=True)
         archive = work / f"{PREFIX}-installer-{args.tag}.zip"
-        write_archive(root, archive)
+        write_archive(root, archive, epoch=int(signer.epoch))
         checksum = f"{verify.sha256_file(archive)}  {archive.name}"
         sidecar = archive.with_suffix(".zip.sha256")
         sidecar.write_text(checksum + "\n", encoding="ascii")

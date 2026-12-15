@@ -347,26 +347,123 @@ try {
         @{ Src = $srcTools;   Dst = 'C:\WinSheng\tools';    Label = 'tools';                      Mirror = $false },
         @{ Src = $srcCompat;  Dst = 'C:\WinSheng\compat';   Label = 'compat (per-game DX packs)'; Mirror = $true  }
     )
+    # Reject reparse points (junctions / symlinks) anywhere along a staging path so robocopy
+    # and hash reconciliation can never be redirected outside C:\WinSheng.
+    function Assert-NoReparsePath {
+        param([Parameter(Mandatory = $true)][string]$Path)
+        $full = [System.IO.Path]::GetFullPath($Path)
+        $root = [System.IO.Path]::GetPathRoot($full)
+        $rel = $full.Substring($root.Length).Trim('\')
+        $cur = $root.TrimEnd('\')
+        if ([string]::IsNullOrEmpty($rel)) { return }
+        foreach ($part in ($rel -split '\\')) {
+            if ([string]::IsNullOrEmpty($part)) { continue }
+            $cur = if ($cur.EndsWith(':')) { "$cur\$part" } else { Join-Path $cur $part }
+            if (Test-Path -LiteralPath $cur) {
+                $attr = (Get-Item -LiteralPath $cur -Force).Attributes
+                if ($attr -band [System.IO.FileAttributes]::ReparsePoint) {
+                    throw "Refusing to stage through reparse point / junction: $cur"
+                }
+            }
+        }
+    }
+
+    # Reconcile every staged file by SHA-256 after robocopy so same-size files with equal/sentinel
+    # timestamps (e.g. 1980-01-01 from reproducible CI zips) are never silently skipped across upgrades.
+    function Sync-StagedFilesByHash {
+        param(
+            [Parameter(Mandatory = $true)][string]$SourceDir,
+            [Parameter(Mandatory = $true)][string]$DestDir
+        )
+        $srcRoot = (Resolve-Path -LiteralPath $SourceDir).ProviderPath.TrimEnd('\')
+        $dstRoot = [System.IO.Path]::GetFullPath($DestDir).TrimEnd('\')
+        Assert-NoReparsePath -Path $srcRoot
+        Assert-NoReparsePath -Path $dstRoot
+        $repaired = 0
+        foreach ($sf in (Get-ChildItem -LiteralPath $srcRoot -Recurse -File -Force)) {
+            Assert-NoReparsePath -Path $sf.FullName
+            $rel = $sf.FullName.Substring($srcRoot.Length).TrimStart('\')
+            $dstPath = Join-Path $dstRoot $rel
+            Assert-NoReparsePath -Path $dstPath
+            if (Test-Path -LiteralPath $dstPath -PathType Container) {
+                throw "File/directory collision at staging destination (expected file, found directory): $dstPath"
+            }
+            $needCopy = $false
+            $srcHash = $null
+            if (-not (Test-Path -LiteralPath $dstPath -PathType Leaf)) {
+                $needCopy = $true
+            } else {
+                $df = Get-Item -LiteralPath $dstPath -Force
+                if ($df.Length -ne $sf.Length) {
+                    $needCopy = $true
+                } else {
+                    $srcHash = (Get-FileHash -LiteralPath $sf.FullName -Algorithm SHA256).Hash
+                    $dstHash = (Get-FileHash -LiteralPath $dstPath -Algorithm SHA256).Hash
+                    if ($srcHash -ne $dstHash) {
+                        $needCopy = $true
+                    }
+                }
+            }
+            if ($needCopy) {
+                $dstParent = Split-Path -Parent $dstPath
+                if ($dstParent -and -not (Test-Path -LiteralPath $dstParent -PathType Container)) {
+                    if (Test-Path -LiteralPath $dstParent -PathType Leaf) {
+                        throw "File/directory collision at staging parent (expected directory, found file): $dstParent"
+                    }
+                    New-Item -ItemType Directory -Force -Path $dstParent | Out-Null
+                    Assert-NoReparsePath -Path $dstParent
+                }
+                if (Test-Path -LiteralPath $dstPath -PathType Leaf) {
+                    try {
+                        $item = Get-Item -LiteralPath $dstPath -Force
+                        if ($item.Attributes -band [System.IO.FileAttributes]::ReadOnly) {
+                            $item.Attributes = $item.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)
+                        }
+                    } catch {}
+                }
+                if (-not $srcHash) {
+                    $srcHash = (Get-FileHash -LiteralPath $sf.FullName -Algorithm SHA256).Hash
+                }
+                Copy-Item -LiteralPath $sf.FullName -Destination $dstPath -Force -ErrorAction Stop
+                $verifyHash = (Get-FileHash -LiteralPath $dstPath -Algorithm SHA256).Hash
+                if ($verifyHash -ne $srcHash) {
+                    throw "Staged file hash mismatch after copy: $dstPath (expected=$srcHash got=$verifyHash)"
+                }
+                $repaired++
+            }
+        }
+        return $repaired
+    }
+
+    Assert-NoReparsePath -Path 'C:\WinSheng'
     foreach ($m in $stageMap) {
         if (Test-Path -LiteralPath $m.Src) {
+            Assert-NoReparsePath -Path $m.Src
+            Assert-NoReparsePath -Path $m.Dst
             New-Item -ItemType Directory -Force -Path $m.Dst | Out-Null
+            Assert-NoReparsePath -Path $m.Dst
             $modeFlag = if ($m.Mirror) { '/MIR' } else { '/E' }
-            & robocopy $m.Src $m.Dst $modeFlag /R:3 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+            & robocopy $m.Src $m.Dst $modeFlag /XJ /R:3 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
             $rc = $LASTEXITCODE
             if ($rc -lt 0 -or $rc -ge 8) {
                 throw "robocopy ($modeFlag) failed for $($m.Label) (rc=$rc)"
             }
-            Write-Host "[OK] Staged $($m.Label) -> $($m.Dst)"
+            $repaired = Sync-StagedFilesByHash -SourceDir $m.Src -DestDir $m.Dst
+            $suffix = if ($repaired -gt 0) { " (hash-synced $repaired)" } else { "" }
+            Write-Host "[OK] Staged $($m.Label) -> $($m.Dst)$suffix"
         }
     }
     # Mirror ShengControlCenter publish dir cleanly so removed legacy x64 WebView2 files do not linger across upgrades
     $srcScc = Join-Path $srcTools 'surface-mode-winui3'
     if (Test-Path -LiteralPath $srcScc) {
-        & robocopy $srcScc 'C:\WinSheng\tools\surface-mode-winui3' /MIR /R:3 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+        Assert-NoReparsePath -Path $srcScc
+        Assert-NoReparsePath -Path 'C:\WinSheng\tools\surface-mode-winui3'
+        & robocopy $srcScc 'C:\WinSheng\tools\surface-mode-winui3' /MIR /XJ /R:3 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
         $sccRc = $LASTEXITCODE
         if ($sccRc -lt 0 -or $sccRc -ge 8) {
             throw "robocopy /MIR failed for surface-mode-winui3 (rc=$sccRc)"
         }
+        [void](Sync-StagedFilesByHash -SourceDir $srcScc -DestDir 'C:\WinSheng\tools\surface-mode-winui3')
     }
     foreach ($sf in @('WinShengInit.ps1', 'FixWcn7850PciePm.ps1', 'Configure-GptGuard.ps1', 'WinShengStress.ps1')) {
         $sp = Join-Path $srcScripts $sf
