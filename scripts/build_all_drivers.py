@@ -138,18 +138,22 @@ def user_pe(src, out, engine=False):
         spec.write_text(f"LIBRARY {dll}.dll\nEXPORTS\n" + "\n".join(symbols.split()) + "\n")
         subprocess.run([os.environ["WIN_DLLTOOL"], "-m", "arm64", "-d", spec, "-l", lib], check=True)
         libs.append(lib)
-    # The freestanding WinBio adapter needs /NOENTRY and subsystem 6.0 on Windows 11 ARM64.
+    # Freestanding /nodefaultlib ARM64 user-mode PEs must declare OS/Subsystem 6.0 on Windows 11 ARM64
+    # (subsystem 10.0 without CRT/LoadConfig fails to load with STATUS_INVALID_IMAGE_FORMAT 0xC000007B).
     flags = (["/dll", "/subsystem:windows,6.00", "/osversion:6.0", "/noentry", "/integritycheck"]
-             if engine else ["/subsystem:console,10.00", "/entry:mainCRTStartup"])
+             if engine else ["/subsystem:console,6.00", "/osversion:6.0", "/entry:mainCRTStartup"])
     subprocess.run([os.environ["WIN_LLD"], "/nodefaultlib", "/dynamicbase", "/nxcompat", "/timestamp:0",
                     *flags, f"/out:{binary}", obj, *libs], check=True)
+    data = binary.read_bytes()
+    opt = struct.unpack_from("<I", data, 0x3C)[0] + 24
+    os_ver = struct.unpack_from("<HH", data, opt + 40)
+    sub_ver = struct.unpack_from("<HH", data, opt + 48)
+    if os_ver != (6, 0) or sub_ver != (6, 0):
+        raise ValueError(f"Invalid freestanding PE version for {binary.name}: os={os_ver} subsys={sub_ver}")
     if engine:
-        data = binary.read_bytes()
-        opt = struct.unpack_from("<I", data, 0x3C)[0] + 24
         if (struct.unpack_from("<I", data, opt + 16)[0] or
-                struct.unpack_from("<HH", data, opt + 48) != (6, 0) or
                 not struct.unpack_from("<H", data, opt + 70)[0] & 0x80):
-            raise ValueError("Invalid WinBio engine entry point, subsystem or integrity flags")
+            raise ValueError("Invalid WinBio engine entry point or integrity flags")
     return binary
 
 
