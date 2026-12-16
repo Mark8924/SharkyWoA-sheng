@@ -17,15 +17,17 @@ static DWORD rc, last_error;
 static char output[4096];
 static size_t used;
 static unsigned writes, opened;
+static DWORD slept_ms;
 static uint8_t disk[GPTG_BOOT_READ_BYTES];
 static int volume_count, volume_error, disk_error, bad_bus, fail_read, changed_guid;
 static int other_disk_error, short_output, drop_write;
 static char other_disk;
-static char console, device, writable, volume;
+static char console, device, writable, volume, z_volume;
 
 HANDLE GetStdHandle(DWORD n) { return &console; }
 const WCHAR *GetCommandLineW(void) { return command; }
 DWORD GetLastError(void) { return last_error; }
+void Sleep(DWORD ms) { slept_ms += ms; }
 void ExitProcess(DWORD status) { rc = status; longjmp(done, 1); }
 BOOL CloseHandle(HANDLE h) { return 1; }
 BOOL FlushFileBuffers(HANDLE h) { return h == &writable; }
@@ -40,7 +42,8 @@ HANDLE CreateFileW(const WCHAR *path, DWORD access, DWORD share, void *attrs,
         if (path[4] >= 'C' && path[4] < 'C' + volume_count) return &volume;
         if (path[4] == 'Z') {
             if (volume_error == 1) last_error = 5;
-            if (volume_error >= 2) return &volume;
+            if (volume_error == 4) last_error = ERROR_NOT_READY;
+            if (volume_error == 2 || volume_error == 3 || volume_error == 5) return &z_volume;
         }
     } else {
         uint32_t index;
@@ -51,6 +54,7 @@ HANDLE CreateFileW(const WCHAR *path, DWORD access, DWORD share, void *attrs,
         if (index == 4) last_error = ERROR_PATH_NOT_FOUND;
         if (index == 7 && other_disk_error == 1) last_error = 5;
         if (index == 7 && other_disk_error == 2) return &other_disk;
+        if (index == 7 && other_disk_error == 3) last_error = ERROR_NOT_READY;
     }
     return INVALID_HANDLE_VALUE;
 }
@@ -64,11 +68,15 @@ BOOL DeviceIoControl(HANDLE h, DWORD code, void *in, DWORD ni, void *out, DWORD 
         gpt_wr32((uint8_t *)out + 28, bad_bus == 3 ? 7 : BUS_TYPE_UFS);
         return bad_bus != 1;
     }
-    assert(h == &volume && code == IOCTL_STORAGE_GET_DEVICE_NUMBER);
+    assert((h == &volume || h == &z_volume) && code == IOCTL_STORAGE_GET_DEVICE_NUMBER);
+    if (h == &z_volume && volume_error == 5) {
+        last_error = ERROR_INVALID_FUNCTION;
+        return 0;
+    }
     STORAGE_DEVICE_NUMBER_MIN mapping = {7, 15, 29};
     memcpy(out, &mapping, sizeof(mapping));
-    *got = volume_error == 3 ? 1 : sizeof(mapping);
-    return volume_error != 2;
+    *got = (h == &z_volume && volume_error == 3) ? 1 : sizeof(mapping);
+    return !(h == &z_volume && volume_error == 2);
 }
 
 BOOL ReadFile(HANDLE h, void *buf, DWORD n, DWORD *got, void *overlap) {
@@ -154,9 +162,26 @@ int main(void) {
         for (volume_count = 0; volume_count <= 1; volume_count++) run(find, 1, "");
         run(L"tool --verify-vol Z:15:29", 1, "");
     }
+    /* Empty removable media (ERROR_NOT_READY) or non-disk volumes (ERROR_INVALID_FUNCTION) must not abort --find-vol. */
+    volume_count = 1;
+    volume_error = 4;
+    run(find, 0, "C:\r\n");
+    volume_error = 5;
+    run(find, 0, "C:\r\n");
+    volume_error = 0;
+    slept_ms = 0;
+    run(L"tool --sleep-ms 2500", 0, "");
+    assert(slept_ms == 2500U);
+    run(L"tool --sleep-ms 0", 0, "");
+    assert(slept_ms == 2500U);
+    run(L"tool --sleep-ms 300001", 1, "");
+    run(L"tool --sleep-ms abc", 1, "");
     run(L"tool --find-vol 15:0", 1, "");
     make_disk(2);
     run(L"tool --find-lun0", 0, "15\r\n");
+    other_disk_error = 3;
+    run(L"tool --find-lun0", 0, "15\r\n");
+    other_disk_error = 0;
     run(L"tool", 0, NULL);
     short_output = 1;
     run(L"tool --find-lun0", 1, "");

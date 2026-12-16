@@ -130,25 +130,35 @@ def generate_unattend_xml(username: str, password: str, computer_name: str = "WI
 """
 
 
-_PE_DISCOVER_DISK = r"""set "ERRORLEVEL="
+_PE_DISCOVER_DISK = r"""if exist X:\Windows\System32\wpeinit.exe (
+    echo [INFO] Initializing WinPE PnP ^& storage ^(wpeinit^)...
+    X:\Windows\System32\wpeinit.exe
+)
+set "ERRORLEVEL="
+set "FAIL_STEP="
+set "FAIL_RC="
 set "UFS_DISK="
-for %%T in (1 2 3 4 5 6 7 8 9 10) do (
+for %%T in (1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) do (
     if not defined UFS_DISK (
         X:\Windows\System32\WinShengGptFix.exe --find-lun0 > X:\lun0.txt 2>nul
-        if "!ERRORLEVEL!"=="0" (
+        set "LUN_RC=!ERRORLEVEL!"
+        if "!LUN_RC!"=="0" (
             set "LUN_INDEX="
             set /p "LUN_INDEX="<X:\lun0.txt
             for %%I in (0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) do (
                 if "!LUN_INDEX!"=="%%I" set "UFS_DISK=%%I"
             )
         )
-        if not defined UFS_DISK ping -n 3 127.0.0.1 >nul
+        if not defined UFS_DISK (
+            echo [INFO] Waiting for internal UFS LUN0 ^(attempt %%T/15, rc=!LUN_RC!^)...
+            call :pe_sleep 2000
+        )
     )
 )
 if not defined UFS_DISK (
-    echo [FATAL] Could not uniquely verify internal sheng UFS LUN0! Refusing to touch any disk.
+    echo [FATAL] Could not uniquely verify internal sheng UFS LUN0 ^(last rc=!LUN_RC!^). Refusing to touch any disk.
     echo [FATAL] Unplug any external USB storage drives and retry.
-    ping -n 11 127.0.0.1 >nul
+    call :pe_sleep 15000
     wpeutil reboot
     goto :eof
 )
@@ -157,9 +167,21 @@ set "LOG=X:\winsheng_pe_early.log"
 """
 
 
+_PE_SLEEP_SUB = r"""
+:pe_sleep
+if exist X:\Windows\System32\WinShengGptFix.exe (
+    X:\Windows\System32\WinShengGptFix.exe --sleep-ms %~1 >nul 2>&1
+    if "!ERRORLEVEL!"=="0" exit /b 0
+)
+ping -n 6 127.0.0.1 >nul 2>&1
+exit /b 0
+"""
+
+
 def _pe_find_volume(part: int, variable: str) -> str:
     """Only confirmed absence leaves the drive variable unset. Keep probes on the RAM disk."""
-    return rf"""set "{variable}="
+    return rf"""set "FAIL_STEP=find-vol:part{part}"
+set "{variable}="
 X:\Windows\System32\WinShengGptFix.exe --find-vol %UFS_DISK%:{part} > X:\find_vol.txt 2>nul
 set "VOL_RC=!ERRORLEVEL!"
 if not "!VOL_RC!"=="0" if not "!VOL_RC!"=="2" goto :preflight_abort
@@ -171,9 +193,11 @@ if "!VOL_RC!"=="2" (
 ) else (
     rem Exactly one uppercase drive plus colon and CRLF. Never accept the WinPE RAM disk.
     if not "!VOL_BYTES!"=="4" goto :preflight_abort
-    findstr /r /x "[A-WY-Z]:" X:\find_vol.txt >nul 2>&1
-    if not "!ERRORLEVEL!"=="0" goto :preflight_abort
-    set /p "{variable}="<X:\find_vol.txt
+    set "_FV="
+    set /p "_FV="<X:\find_vol.txt
+    for %%M in (A B C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
+        if "!_FV!"=="%%M:" set "{variable}=%%M:"
+    )
     if not defined {variable} goto :preflight_abort
 )"""
 
@@ -183,8 +207,21 @@ def _pe_preflight(mode: str, stage_part: int, win_part: int, esp_part: int) -> s
     checks = []
     for role, part in (("stage", stage_part), ("win", win_part), ("esp", esp_part)):
         checks.append(
-            rf"X:\Windows\System32\WinShengGptFix.exe --verify-part %UFS_DISK%:{part}:{mode}-{role} >nul 2>&1"
-            '\nif not "!ERRORLEVEL!"=="0" goto :preflight_abort'
+            f'set "FAIL_STEP=verify-part:{mode}-{role}:part{part}"\n'
+            'set "VP_OK="\n'
+            'for %%V in (1 2 3 4 5 6 7 8) do (\n'
+            '    if not defined VP_OK (\n'
+            rf'        X:\Windows\System32\WinShengGptFix.exe --verify-part %UFS_DISK%:{part}:{mode}-{role} >nul 2>&1'
+            '\n        set "FAIL_RC=!ERRORLEVEL!"\n'
+            '        if "!FAIL_RC!"=="0" (\n'
+            '            set "VP_OK=1"\n'
+            '        ) else (\n'
+            f'            echo [INFO] Waiting for Disk %UFS_DISK% Part {part} ^({mode}-{role}^) layout ^(attempt %%V/8, rc=!FAIL_RC!^)...\n'
+            '            call :pe_sleep 2000\n'
+            '        )\n'
+            '    )\n'
+            ')\n'
+            'if not defined VP_OK goto :preflight_abort'
         )
     checks.extend((
         _pe_find_volume(win_part, "WIN_LTR"),
@@ -206,7 +243,7 @@ def _pe_preflight(mode: str, stage_part: int, win_part: int, esp_part: int) -> s
     ) > X:\\dp_stage_id.txt
     diskpart /s X:\\dp_stage_id.txt
     if not "!ERRORLEVEL!"=="0" goto :no_src
-    ping -n 16 127.0.0.1 >nul
+    call :pe_sleep 10000
     X:\\Windows\\System32\\WinShengGptFix.exe --verify-part %UFS_DISK%:{stage_part}:{mode}-stage >nul 2>&1
     if not "!ERRORLEVEL!"=="0" goto :no_src
     rem A rescan can mount the partition automatically. Only assign if still absent.
@@ -220,11 +257,13 @@ if not defined SRC (
     ) > X:\\dp_stage.txt
     diskpart /s X:\\dp_stage.txt
     if not "!ERRORLEVEL!"=="0" goto :no_src
-    ping -n 16 127.0.0.1 >nul
+    call :pe_sleep 10000
     set "SRC=!STAGE_LTR!:"
 )
+set "FAIL_STEP=verify-vol:stage:part{stage_part}"
 X:\\Windows\\System32\\WinShengGptFix.exe --verify-vol %SRC%%UFS_DISK%:{stage_part} >nul 2>&1
-if not "!ERRORLEVEL!"=="0" goto :no_src""")
+set "FAIL_RC=!ERRORLEVEL!"
+if not "!FAIL_RC!"=="0" goto :no_src""")
     return "\n".join(checks)
 
 
@@ -350,7 +389,7 @@ echo MODE={mode} UFS_DISK=%UFS_DISK% SRC=%SRC% ESP_PART={esp_part} STAGE_PART={s
 ) > X:\\dp_win_id.txt
 diskpart /s X:\\dp_win_id.txt >> "%LOG%" 2>&1
 if not "!ERRORLEVEL!"=="0" goto :no_w
-ping -n 16 127.0.0.1 >nul
+call :pe_sleep 10000
 X:\\Windows\\System32\\WinShengGptFix.exe --verify-part %UFS_DISK%:{win_part}:{mode}-win >> "%LOG%" 2>&1
 if not "!ERRORLEVEL!"=="0" goto :no_w
 (
@@ -360,7 +399,7 @@ if not "!ERRORLEVEL!"=="0" goto :no_w
 ) > X:\\dp_win_fmt.txt
 diskpart /s X:\\dp_win_fmt.txt >> "%LOG%" 2>&1
 if not "!ERRORLEVEL!"=="0" goto :no_w
-ping -n 16 127.0.0.1 >nul
+call :pe_sleep 10000
 {_pe_find_volume(win_part, "WIN_MOUNT")}
 if defined WIN_MOUNT (
     set "WIN_LTR=!WIN_MOUNT:~0,1!"
@@ -374,7 +413,7 @@ if defined WIN_MOUNT (
     ) > X:\\dp_win_assign.txt
     diskpart /s X:\\dp_win_assign.txt >> "%LOG%" 2>&1
     if not "!ERRORLEVEL!"=="0" goto :no_w
-    ping -n 2 127.0.0.1 >nul
+    call :pe_sleep 2000
 )
 X:\\Windows\\System32\\WinShengGptFix.exe --verify-vol !WIN_LTR!:%UFS_DISK%:{win_part} >> "%LOG%" 2>&1
 if not "!ERRORLEVEL!"=="0" goto :no_w
@@ -392,7 +431,7 @@ if not "!ERRORLEVEL!"=="0" goto :esp_fail
 ) > X:\\dp_esp_id.txt
 diskpart /s X:\\dp_esp_id.txt >> "%LOG%" 2>&1
 if not "!ERRORLEVEL!"=="0" goto :esp_fail
-ping -n 16 127.0.0.1 >nul
+call :pe_sleep 10000
 X:\\Windows\\System32\\WinShengGptFix.exe --verify-part %UFS_DISK%:{esp_part}:{mode}-esp >> "%LOG%" 2>&1
 if not "!ERRORLEVEL!"=="0" goto :esp_fail
 (
@@ -403,7 +442,7 @@ diskpart /s X:\\dp_esp_fmt.txt >> "%LOG%" 2>&1
 set "DP_ESP_RC=!ERRORLEVEL!"
 if not "!DP_ESP_RC!"=="0" (
     echo [WARN] Primary ESP format returned rc=!DP_ESP_RC!; re-verifying ESP identity before FAT16 fallback... >> "%LOG%"
-    ping -n 16 127.0.0.1 >nul
+    call :pe_sleep 10000
     X:\\Windows\\System32\\WinShengGptFix.exe --verify-part %UFS_DISK%:{esp_part}:{mode}-esp >> "%LOG%" 2>&1
     if not "!ERRORLEVEL!"=="0" goto :esp_fail
     (
@@ -414,7 +453,7 @@ if not "!DP_ESP_RC!"=="0" (
     diskpart /s X:\\dp_esp_fat16.txt >> "%LOG%" 2>&1
     if not "!ERRORLEVEL!"=="0" goto :esp_fail
 )
-ping -n 16 127.0.0.1 >nul
+call :pe_sleep 10000
 X:\\Windows\\System32\\WinShengGptFix.exe --verify-part %UFS_DISK%:{esp_part}:{mode}-esp >> "%LOG%" 2>&1
 if not "!ERRORLEVEL!"=="0" goto :esp_fail
 {_pe_find_volume(esp_part, "ESP_MOUNT")}
@@ -428,7 +467,7 @@ if defined ESP_MOUNT (
     ) > X:\\dp_esp_assign.txt
     diskpart /s X:\\dp_esp_assign.txt >> "%LOG%" 2>&1
     if not "!ERRORLEVEL!"=="0" goto :esp_fail
-    ping -n 2 127.0.0.1 >nul
+    call :pe_sleep 2000
 )
 X:\\Windows\\System32\\WinShengGptFix.exe --verify-vol !ESP_LTR!:%UFS_DISK%:{esp_part} >> "%LOG%" 2>&1
 if not "!ERRORLEVEL!"=="0" goto :esp_fail
@@ -575,7 +614,7 @@ if not "!ERRORLEVEL!"=="0" goto :stage_fail
 echo ========================================================================
 echo [OK] Windows 11 26H2 ARM64 installation COMPLETE! Rebooting in 5s...
 echo ========================================================================
-ping -n 6 127.0.0.1 >nul
+call :pe_sleep 5000
 wpeutil reboot
 exit 0
 
@@ -588,14 +627,14 @@ reg unload HKLM\\OFF_SYS >> "%LOG%" 2>&1
 goto :stage_fail
 
 :preflight_abort
-echo [ERROR] Partition identity/drive-letter preflight FAILED on Disk %UFS_DISK%. Stopping.
-ping -n 11 127.0.0.1 >nul
+echo [ERROR] Partition identity/drive-letter preflight FAILED on Disk %UFS_DISK% (step=!FAIL_STEP!, rc=!FAIL_RC!, vol_rc=!VOL_RC!, bytes=!VOL_BYTES!). Stopping.
+call :pe_sleep 15000
 wpeutil reboot
 goto :eof
 
 :no_src
-echo [ERROR] Could not locate verified staging partition Disk %UFS_DISK% Part {stage_part}. Stopping.
-ping -n 11 127.0.0.1 >nul
+echo [ERROR] Could not locate verified staging partition Disk %UFS_DISK% Part {stage_part} (step=!FAIL_STEP!, rc=!FAIL_RC!). Stopping.
+call :pe_sleep 15000
 wpeutil reboot
 goto :eof
 
@@ -603,7 +642,7 @@ goto :eof
 echo [ERROR] Failed to prepare verified WIN11 NTFS partition Disk %UFS_DISK% Part {win_part}!
 if defined LOG if exist "%LOG%" type "%LOG%"
 X:\\Windows\\System32\\WinShengGptFix.exe --fix-disk %UFS_DISK% >> "%LOG%" 2>&1
-ping -n 11 127.0.0.1 >nul
+call :pe_sleep 15000
 wpeutil reboot
 goto :eof
 
@@ -612,7 +651,7 @@ echo [ERROR] DISM Apply-Image or Driver Injection failed!
 if defined LOG if exist "%LOG%" type "%LOG%"
 if defined WIN_DRV if exist "!WIN_DRV!\\WinSheng" if defined LOG if exist "%LOG%" copy /Y "%LOG%" "!WIN_DRV!\\WinSheng\\pe_install.log" >nul 2>&1
 X:\\Windows\\System32\\WinShengGptFix.exe --fix-disk %UFS_DISK% >> "%LOG%" 2>&1
-ping -n 11 127.0.0.1 >nul
+call :pe_sleep 15000
 wpeutil reboot
 goto :eof
 
@@ -621,7 +660,7 @@ echo [ERROR] Offline firmware/UMD/registry staging failed!
 if defined LOG if exist "%LOG%" type "%LOG%"
 if defined WIN_DRV if exist "!WIN_DRV!\\WinSheng" if defined LOG if exist "%LOG%" copy /Y "%LOG%" "!WIN_DRV!\\WinSheng\\pe_install.log" >nul 2>&1
 X:\\Windows\\System32\\WinShengGptFix.exe --fix-disk %UFS_DISK% >> "%LOG%" 2>&1
-ping -n 11 127.0.0.1 >nul
+call :pe_sleep 15000
 wpeutil reboot
 goto :eof
 
@@ -630,7 +669,7 @@ echo [ERROR] Failed configuring verified WINESP Partition {esp_part} or UEFI BCD
 if defined LOG if exist "%LOG%" type "%LOG%"
 if defined WIN_DRV if exist "!WIN_DRV!\\WinSheng" if defined LOG if exist "%LOG%" copy /Y "%LOG%" "!WIN_DRV!\\WinSheng\\pe_install.log" >nul 2>&1
 X:\\Windows\\System32\\WinShengGptFix.exe --fix-disk %UFS_DISK% >> "%LOG%" 2>&1
-ping -n 11 127.0.0.1 >nul
+call :pe_sleep 15000
 wpeutil reboot
 goto :eof
 
@@ -639,10 +678,9 @@ echo [ERROR] Failed flashing Single-Slot Multi-OS UEFI boot slot!
 if defined LOG if exist "%LOG%" type "%LOG%"
 if defined WIN_DRV if exist "!WIN_DRV!\\WinSheng" if defined LOG if exist "%LOG%" copy /Y "%LOG%" "!WIN_DRV!\\WinSheng\\pe_install.log" >nul 2>&1
 X:\\Windows\\System32\\WinShengGptFix.exe --fix-disk %UFS_DISK% >> "%LOG%" 2>&1
-ping -n 11 127.0.0.1 >nul
+call :pe_sleep 15000
 wpeutil reboot
-goto :eof
-"""
+goto :eof{_PE_SLEEP_SUB}"""
     return script.replace("\r\n", "\n").replace("\n", "\r\n")
 
 
@@ -860,7 +898,7 @@ if not defined WIN_DRV (
     ) > X:\\dp_win.txt
     diskpart /s X:\\dp_win.txt >> "%LOG%" 2>&1
     if not "!ERRORLEVEL!"=="0" goto :no_win
-    ping -n 16 127.0.0.1 >nul
+    call :pe_sleep 10000
     X:\\Windows\\System32\\WinShengGptFix.exe --verify-vol !WIN_LTR!:%UFS_DISK%:{win_part} >> "%LOG%" 2>&1
     if not "!ERRORLEVEL!"=="0" goto :no_win
     set "WIN_DRV=!WIN_LTR!:"
@@ -1008,7 +1046,7 @@ if not defined ESP_LTR goto :update_fail
 ) > X:\\dp_esp_id.txt
 diskpart /s X:\\dp_esp_id.txt >> "%LOG%" 2>&1
 if not "!ERRORLEVEL!"=="0" goto :update_fail
-ping -n 16 127.0.0.1 >nul
+call :pe_sleep 10000
 X:\\Windows\\System32\\WinShengGptFix.exe --verify-part %UFS_DISK%:{esp_part}:{mode}-esp >> "%LOG%" 2>&1
 if not "!ERRORLEVEL!"=="0" goto :update_fail
 (
@@ -1019,7 +1057,7 @@ diskpart /s X:\\dp_esp.txt >> "%LOG%" 2>&1
 set "DP_ESP_RC=!ERRORLEVEL!"
 if not "!DP_ESP_RC!"=="0" (
     echo [WARN] Primary ESP format returned rc=!DP_ESP_RC!; re-verifying ESP identity before FAT16 fallback... >> "%LOG%"
-    ping -n 16 127.0.0.1 >nul
+    call :pe_sleep 10000
     X:\\Windows\\System32\\WinShengGptFix.exe --verify-part %UFS_DISK%:{esp_part}:{mode}-esp >> "%LOG%" 2>&1
     if not "!ERRORLEVEL!"=="0" goto :update_fail
     (
@@ -1030,7 +1068,7 @@ if not "!DP_ESP_RC!"=="0" (
     diskpart /s X:\\dp_esp_fat16.txt >> "%LOG%" 2>&1
     if not "!ERRORLEVEL!"=="0" goto :update_fail
 )
-ping -n 16 127.0.0.1 >nul
+call :pe_sleep 10000
 X:\\Windows\\System32\\WinShengGptFix.exe --verify-part %UFS_DISK%:{esp_part}:{mode}-esp >> "%LOG%" 2>&1
 if not "!ERRORLEVEL!"=="0" goto :update_fail
 {_pe_find_volume(esp_part, "ESP_MOUNT")}
@@ -1044,7 +1082,7 @@ if defined ESP_MOUNT (
     ) > X:\\dp_esp_assign.txt
     diskpart /s X:\\dp_esp_assign.txt >> "%LOG%" 2>&1
     if not "!ERRORLEVEL!"=="0" goto :update_fail
-    ping -n 2 127.0.0.1 >nul
+    call :pe_sleep 2000
 )
 X:\\Windows\\System32\\WinShengGptFix.exe --verify-vol !ESP_LTR!:%UFS_DISK%:{esp_part} >> "%LOG%" 2>&1
 if not "!ERRORLEVEL!"=="0" goto :update_fail
@@ -1111,7 +1149,7 @@ copy /Y "%LOG%" "%WIN_DRV%\\WinSheng\\logs\\pe_update_drivers.log" >nul 2>&1
 if not "!ERRORLEVEL!"=="0" goto :update_fail
 echo [7/7] All drivers updated cleanly ^(UEFI: !UEFI_OUTCOME!^)! Rebooting into Windows 11 in 4s...
 echo === WinSheng Update All Drivers COMPLETE (UEFI=!UEFI_OUTCOME!) === >> "%LOG%"
-ping -n 5 127.0.0.1 >nul
+call :pe_sleep 4000
 wpeutil reboot
 exit 0
 
@@ -1124,20 +1162,20 @@ reg unload HKLM\\OFF_SYS >> "%LOG%" 2>&1
 goto :update_fail
 
 :preflight_abort
-echo [ERROR] Partition layout / identity preflight FAILED on Disk %UFS_DISK%. Stopping.
-ping -n 11 127.0.0.1 >nul
+echo [ERROR] Partition layout / identity preflight FAILED on Disk %UFS_DISK% (step=!FAIL_STEP!, rc=!FAIL_RC!, vol_rc=!VOL_RC!, bytes=!VOL_BYTES!). Stopping.
+call :pe_sleep 15000
 wpeutil reboot
 goto :eof
 
 :no_src
-echo [ERROR] Could not locate verified staging partition Disk %UFS_DISK% Part {stage_part}. Stopping.
-ping -n 11 127.0.0.1 >nul
+echo [ERROR] Could not locate verified staging partition Disk %UFS_DISK% Part {stage_part} (step=!FAIL_STEP!, rc=!FAIL_RC!). Stopping.
+call :pe_sleep 15000
 wpeutil reboot
 goto :eof
 
 :no_win
-echo [ERROR] Could not locate verified Windows installation on Disk %UFS_DISK% Part {win_part}. Stopping.
-ping -n 11 127.0.0.1 >nul
+echo [ERROR] Could not locate verified Windows installation on Disk %UFS_DISK% Part {win_part} (step=!FAIL_STEP!, rc=!FAIL_RC!). Stopping.
+call :pe_sleep 15000
 wpeutil reboot
 goto :eof
 
@@ -1149,10 +1187,9 @@ if defined WIN_DRV (
     if defined LOG if exist "%LOG%" copy /Y "%LOG%" "%WIN_DRV%\\WinSheng\\logs\\pe_update_drivers.log" >nul 2>&1
 )
 X:\\Windows\\System32\\WinShengGptFix.exe --fix-disk %UFS_DISK% >> "%LOG%" 2>&1
-ping -n 15 127.0.0.1 >nul
+call :pe_sleep 15000
 wpeutil reboot
-goto :eof{single_layout_helper_cmd}
-"""
+goto :eof{_PE_SLEEP_SUB}{single_layout_helper_cmd}"""
     return script.replace("\r\n", "\n").replace("\n", "\r\n")
 
 
@@ -1527,7 +1564,7 @@ def _verify_gptfix_binary(gptfix_path: Path) -> None:
     raw = gptfix_path.read_bytes()
     missing_toks = [
         tok.decode("ascii")
-        for tok in (b"--verify-part", b"--verify-vol", b"--verify-single-boot", b"SINGLE_BOOT_OK=", b"VERIFY_VOL_OK=", b"--find-vol", b"--fix-disk")
+        for tok in (b"--verify-part", b"--verify-vol", b"--verify-single-boot", b"SINGLE_BOOT_OK=", b"VERIFY_VOL_OK=", b"--find-vol", b"--fix-disk", b"--sleep-ms")
         if tok not in raw
     ]
     if missing_toks:

@@ -143,6 +143,11 @@ class WinPE(unittest.TestCase):
                         self.assertIn('if "!VOL_RC!"=="2" (', check)
                         self.assertIn('if not "!VOL_BYTES!"=="0" goto :preflight_abort', check)
                         self.assertIn('if not "!VOL_BYTES!"=="4" goto :preflight_abort', check)
+                        self.assertNotIn("findstr", check.split(")")[0])
+                    self.assertIn(r"X:\Windows\System32\wpeinit.exe", early)
+                    self.assertIn("call :pe_sleep ", early)
+                    self.assertIn("\n:pe_sleep\n", cmd)
+                    self.assertIn("--sleep-ms %~1", cmd)
                     for label in ("preflight_abort", "no_src", "no_win"):
                         if label == "no_win" and "\n:no_win\n" not in cmd:
                             continue
@@ -153,7 +158,7 @@ class WinPE(unittest.TestCase):
 
     def test_binary_contract_and_batch_encoding(self):
         tokens = (b"--verify-part", b"--verify-vol", b"--verify-single-boot",
-                  b"SINGLE_BOOT_OK=", b"VERIFY_VOL_OK=", b"--find-vol", b"--fix-disk")
+                  b"SINGLE_BOOT_OK=", b"VERIFY_VOL_OK=", b"--find-vol", b"--fix-disk", b"--sleep-ms")
         bat = (ROOT / "installer/install.bat").read_bytes()
         self.assertNotRegex(bat, rb"(?<!\r)\n|\r(?!\n)")
         host = bat.decode("ascii").split("#===WINSHENG_HOST_HELPER_PY===\r\n")[1]

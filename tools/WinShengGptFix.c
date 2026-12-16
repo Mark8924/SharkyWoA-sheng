@@ -62,12 +62,25 @@ typedef struct _STORAGE_DEVICE_NUMBER_MIN {
 #define REG_EXPAND_SZ           2U
 #define REG_DWORD               4U
 #define REG_MULTI_SZ            7U
-#define ERROR_SUCCESS           0L
-#define ERROR_FILE_NOT_FOUND    2L
-#define ERROR_PATH_NOT_FOUND    3L
+#define ERROR_SUCCESS              0L
+#define ERROR_INVALID_FUNCTION     1L
+#define ERROR_FILE_NOT_FOUND       2L
+#define ERROR_PATH_NOT_FOUND       3L
+#define ERROR_NOT_READY            21L
+#define ERROR_NOT_SUPPORTED        50L
+#define ERROR_DEVICE_NOT_CONNECTED 1167L
 
 static int is_missing_device(DWORD err) {
     return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
+}
+
+static int is_absent_or_unready_device(DWORD err) {
+    return is_missing_device(err) || err == ERROR_NOT_READY || err == ERROR_DEVICE_NOT_CONNECTED;
+}
+
+static int is_non_disk_volume_error(DWORD err) {
+    return err == ERROR_INVALID_FUNCTION || err == ERROR_NOT_SUPPORTED ||
+           err == ERROR_NOT_READY || err == ERROR_DEVICE_NOT_CONNECTED;
 }
 
 __declspec(dllimport) HANDLE __stdcall CreateFileW(
@@ -93,6 +106,7 @@ __declspec(dllimport) BOOL __stdcall CloseHandle(HANDLE hObject);
 __declspec(dllimport) HANDLE __stdcall GetStdHandle(DWORD nStdHandle);
 __declspec(dllimport) DWORD __stdcall GetLastError(void);
 __declspec(dllimport) const WCHAR * __stdcall GetCommandLineW(void);
+__declspec(dllimport) void __stdcall Sleep(DWORD dwMilliseconds);
 __declspec(dllimport) void __stdcall ExitProcess(DWORD uExitCode);
 
 __declspec(dllimport) LONG __stdcall RegOpenKeyExW(
@@ -625,15 +639,19 @@ static int query_volume_disk_part(WCHAR letter, uint32_t *out_disk, uint32_t *ou
     vpath[0] = L'\\'; vpath[1] = L'\\'; vpath[2] = L'.'; vpath[3] = L'\\';
     vpath[4] = letter; vpath[5] = L':'; vpath[6] = 0;
     HANDLE h = CreateFileW(vpath, 0U, FILE_SHARE_READ | FILE_SHARE_WRITE, (void *)0, OPEN_EXISTING, 0U, (void *)0);
-    if (h == INVALID_HANDLE_VALUE) return is_missing_device(GetLastError()) ? 0 : -1;
+    if (h == INVALID_HANDLE_VALUE) return is_absent_or_unready_device(GetLastError()) ? 0 : -1;
     STORAGE_DEVICE_NUMBER_MIN sdn;
     sdn.DeviceType = 0U;
     sdn.DeviceNumber = 0xFFFFFFFFU;
     sdn.PartitionNumber = 0U;
     DWORD ret = 0;
     BOOL ok = DeviceIoControl(h, IOCTL_STORAGE_GET_DEVICE_NUMBER, (void *)0, 0U, &sdn, sizeof(sdn), &ret, (void *)0);
+    DWORD ioctl_err = ok ? 0U : GetLastError();
     CloseHandle(h);
-    if (!ok || ret < sizeof(sdn) || sdn.DeviceNumber == 0xFFFFFFFFU) return -1;
+    if (!ok) {
+        return is_non_disk_volume_error(ioctl_err) ? 0 : -1;
+    }
+    if (ret < sizeof(sdn) || sdn.DeviceNumber == 0xFFFFFFFFU) return -1;
     *out_disk = sdn.DeviceNumber;
     *out_part = sdn.PartitionNumber;
     return 1;
@@ -679,7 +697,7 @@ static int find_lun0_disk_index(void) {
             path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
             (void *)0, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, (void *)0);
         if (h == INVALID_HANDLE_VALUE) {
-            if (is_missing_device(GetLastError())) continue;
+            if (is_absent_or_unready_device(GetLastError())) continue;
             return -1;
         }
         int bus = query_ufs_bus(h);
@@ -1177,6 +1195,12 @@ void mainCRTStartup(void) {
     }
 
     WCHAR arg[256];
+    if (cmdline_find_flag_arg(cmd, "--sleep-ms", arg, 256)) {
+        uint32_t ms = 0;
+        if (!parse_u32_wstr(arg, &ms) || ms > 300000U) ExitProcess(1U);
+        if (ms > 0U) Sleep(ms);
+        ExitProcess(0U);
+    }
     if (cmdline_find_flag_arg(cmd, "--fix-disk", arg, 256)) {
         uint32_t d = 0;
         if (!parse_u32_wstr(arg, &d) || d >= 16U) ExitProcess(1U);
