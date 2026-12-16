@@ -132,7 +132,7 @@ class Packaging(Scratch):
         notes = assembly.release_notes("更新", "Changes", "abc  file.zip")
         self.assertTrue(notes.startswith("> [!CAUTION]"))
         self.assertEqual([line for line in notes.splitlines() if line.startswith("#")],
-                         ["### 中文", "### English", "### SHA-256"])
+                         ["### English", "### 中文", "### SHA-256"])
         self.assertIn("abc  file.zip", notes)
 
     def test_pinned_platform_download(self):
