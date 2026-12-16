@@ -220,13 +220,13 @@ def release_notes(zh, en, checksum):
     return f"""> [!CAUTION]
 > **分发声明：请勿将本项目及其发布文件发布或转载至酷安，严禁使用任何中国的网盘进行分发。**
 
-### 中文
-
-{zh.strip() or "小米平板 6S Pro 12.4（sheng）Windows 11 ARM64 安装包。平板端升级请运行 Update-OnTablet.bat。"}
-
 ### English
 
 {en.strip() or "Windows 11 ARM64 installer for Xiaomi Pad 6S Pro 12.4 (sheng). Run Update-OnTablet.bat to update on the tablet."}
+
+### 中文
+
+{zh.strip() or "小米平板 6S Pro 12.4（sheng）Windows 11 ARM64 安装包。平板端升级请运行 Update-OnTablet.bat。"}
 
 ### SHA-256
 
