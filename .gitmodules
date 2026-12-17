@@ -10,6 +10,9 @@
 [submodule "drivers/adreno740/umd/d3d12"]
 	path = drivers/adreno740/umd/d3d12
 	url = ../Adreno740-D3D12-VKD3D.git
+[submodule "drivers/adreno740/umd/opencl"]
+	path = drivers/adreno740/umd/opencl
+	url = ../Adreno740-OpenCL.git
 [submodule "drivers/SM8550Perf"]
 	path = drivers/SM8550Perf
 	url = ../SM8550Perf.git

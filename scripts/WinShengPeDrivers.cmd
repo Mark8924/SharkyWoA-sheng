@@ -39,6 +39,8 @@ if exist "%payload%Drivers\Adreno740\adreno740_ogl_zink.dll" copy /y "%payload%D
 if exist "%payload%Drivers\Adreno740\adreno740_ogl_freedreno.dll" copy /y "%payload%Drivers\Adreno740\adreno740_ogl_freedreno.dll" "%target%\Windows\System32\" >>"%log%" 2>&1
 copy /y "%payload%Drivers\Adreno740\vulkan_freedreno.dll" "%target%\Windows\System32\" >>"%log%" 2>&1
 copy /y "%payload%Drivers\Adreno740\freedreno_icd.aarch64.json" "%target%\Windows\System32\" >>"%log%" 2>&1
+if exist "%payload%Drivers\Adreno740\adreno740_opencl.dll" copy /y "%payload%Drivers\Adreno740\adreno740_opencl.dll" "%target%\Windows\System32\" >>"%log%" 2>&1
+if exist "%payload%Drivers\Adreno740\OpenCL.dll" copy /y "%payload%Drivers\Adreno740\OpenCL.dll" "%target%\Windows\System32\" >>"%log%" 2>&1
 del /f /q "%target%\Windows\System32\d3d10umd.dll" "%target%\Windows\System32\libglapi.dll" >>"%log%" 2>&1
 if not exist "%target%\WinSheng\logs\" mkdir "%target%\WinSheng\logs"
 copy /y "%payload%WinShengInit.ps1" "%target%\WinSheng\WinShengInit.ps1" >>"%log%" 2>&1
@@ -62,6 +64,7 @@ echo [3/5] Configuring offline SOFTWARE Vulkan ICD and Telemetry RunOnce...
 reg load HKLM\OFF_SOFT "%target%\Windows\System32\config\SOFTWARE" >>"%log%" 2>&1
 if not errorlevel 1 (
     reg add "HKLM\OFF_SOFT\Khronos\Vulkan\Drivers" /v "C:\Windows\System32\freedreno_icd.aarch64.json" /t REG_DWORD /d 0 /f >>"%log%" 2>&1
+    reg add "HKLM\OFF_SOFT\Khronos\OpenCL\Vendors" /v "C:\Windows\System32\adreno740_opencl.dll" /t REG_DWORD /d 0 /f >>"%log%" 2>&1
     reg add "HKLM\OFF_SOFT\Microsoft\Windows\CurrentVersion\Policies\System" /v EnableLUA /t REG_DWORD /d 0 /f >>"%log%" 2>&1
     reg add "HKLM\OFF_SOFT\Microsoft\Windows\CurrentVersion\Policies\System" /v ConsentPromptBehaviorAdmin /t REG_DWORD /d 0 /f >>"%log%" 2>&1
     reg add "HKLM\OFF_SOFT\Microsoft\Windows\CurrentVersion\RunOnce" /v "!WinShengTelemetry" /t REG_SZ /d "C:\Windows\System32\cmd.exe /c C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\WinSheng\WinShengInit.ps1 > C:\WinSheng\logs\telemetry.txt 2>&1" /f >>"%log%" 2>&1

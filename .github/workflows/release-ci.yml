@@ -209,6 +209,14 @@ jobs:
           path: inputs/adreno
       - uses: actions/download-artifact@v4
         with:
+          name: adreno740-opencl-arm64x
+          path: inputs/adreno
+      - uses: actions/download-artifact@v4
+        with:
+          name: adreno740-opencl-x86-wow64
+          path: inputs/adreno
+      - uses: actions/download-artifact@v4
+        with:
           name: modular-arm64
           path: inputs/modular
       - uses: actions/download-artifact@v4

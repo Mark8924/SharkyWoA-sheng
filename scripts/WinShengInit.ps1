@@ -1193,6 +1193,10 @@ if (Test-Path 'C:\WinSheng\umd') {
     if (Test-Path $icd) {
         reg add "HKLM\SOFTWARE\Khronos\Vulkan\Drivers" /v $icd /t REG_DWORD /d 0 /f | Out-Null
     }
+    $oclIcd = 'C:\Windows\System32\adreno740_opencl.dll'
+    if (Test-Path $oclIcd) {
+        reg add "HKLM\SOFTWARE\Khronos\OpenCL\Vendors" /v $oclIcd /t REG_DWORD /d 0 /f | Out-Null
+    }
     $mft = 'C:\Windows\System32\WinQcomIrisMft.dll'
     if (Test-Path $mft) {
         $pMft = Start-Process -FilePath 'C:\Windows\System32\regsvr32.exe' -ArgumentList '/s', $mft -Wait -NoNewWindow -PassThru
@@ -1208,7 +1212,8 @@ if (Test-Path 'C:\WinSheng\umd') {
 if (Test-Path 'C:\WinSheng\umd_x86') {
     $u32Copied = 0; $u32Replaced = 0; $u32Scheduled = 0; $u32Skipped = 0; $u32Failed = 0
     Get-ChildItem 'C:\WinSheng\umd_x86' -File | ForEach-Object {
-        $dst = Join-Path 'C:\Windows\SysWOW64' $_.Name
+        $dstName = if ($_.Name -ieq 'OpenCL_x86.dll') { 'OpenCL.dll' } else { $_.Name }
+        $dst = Join-Path 'C:\Windows\SysWOW64' $dstName
         $res = Install-ProtectedFile -Source $_.FullName -Destination $dst
         switch ($res.Status) {
             'UpToDate'          { $u32Skipped++ }
@@ -1225,6 +1230,10 @@ if (Test-Path 'C:\WinSheng\umd_x86') {
     $icd32 = 'C:\Windows\SysWOW64\freedreno_icd.x86.json'
     if (Test-Path $icd32) {
         reg add "HKLM\SOFTWARE\WOW6432Node\Khronos\Vulkan\Drivers" /v $icd32 /t REG_DWORD /d 0 /f | Out-Null
+    }
+    $oclIcd32 = 'C:\Windows\SysWOW64\adreno740_opencl_x86.dll'
+    if (Test-Path $oclIcd32) {
+        reg add "HKLM\SOFTWARE\WOW6432Node\Khronos\OpenCL\Vendors" /v $oclIcd32 /t REG_DWORD /d 0 /f | Out-Null
     }
     $mft32 = 'C:\Windows\SysWOW64\WinQcomIrisMft_x86.dll'
     if (Test-Path $mft32) {

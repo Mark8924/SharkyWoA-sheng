@@ -172,7 +172,7 @@ class Workflows(unittest.TestCase):
                     if s.get("uses", "").startswith("actions/upload-artifact@")]
         downloaded = [s["with"]["name"] for s in self.steps
                       if s.get("uses", "").startswith("actions/download-artifact@")]
-        self.assertEqual(len([name for name in downloaded if "adreno740" in name]), 7)
+        self.assertEqual(len([name for name in downloaded if "adreno740" in name]), 9)
         self.assertCountEqual(uploaded, downloaded + ["verified-installer"])
         self.assertEqual(set(self.release["jobs"]["assemble-and-release"]["needs"]),
                          set(self.release["jobs"]) - {"assemble-and-release"})

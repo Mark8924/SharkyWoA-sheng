@@ -77,6 +77,10 @@ REQUIRED_DRIVER_BINARIES: dict[str, tuple[str, ...]] = {
         "vulkan_freedreno_x86.dll",
         "freedreno_icd.aarch64.json",
         "freedreno_icd.x86.json",
+        "adreno740_opencl.dll",
+        "adreno740_opencl_x86.dll",
+        "OpenCL.dll",
+        "OpenCL_x86.dll",
     ),
     "FpcFingerprint": ("WinShengFpc.sys", "WinShengFpcEngine.dll", "fpcsheng.elf", "create_root_dev.ps1"),
     "M80pKeys": ("M80pKeys.sys",),
@@ -107,6 +111,8 @@ REQUIRED_UMD_ARM64: dict[str, str] = {
     "adreno740_ogl_zink.dll": "Adreno740",
     "freedreno_icd.aarch64.json": "Adreno740",
     "vulkan_freedreno.dll": "Adreno740",
+    "adreno740_opencl.dll": "Adreno740",
+    "OpenCL.dll": "Adreno740",
 }
 
 REQUIRED_UMD_X86: dict[str, str] = {
@@ -118,6 +124,8 @@ REQUIRED_UMD_X86: dict[str, str] = {
     "adreno740_ogl_zink_x86.dll": "Adreno740",
     "freedreno_icd.x86.json": "Adreno740",
     "vulkan_freedreno_x86.dll": "Adreno740",
+    "adreno740_opencl_x86.dll": "Adreno740",
+    "OpenCL_x86.dll": "Adreno740",
 }
 
 REQUIRED_PEN_TOOLS = (

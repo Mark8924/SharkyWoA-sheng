@@ -472,6 +472,10 @@ robocopy "%SRC%\\WinSheng\\umd_x86" "!WIN_DRV!\\Windows\\SysWOW64" /e /r:1 /w:1 
 set "RC=!ERRORLEVEL!"
 if !RC! GEQ 8 goto :stage_fail
 if !RC! LSS 0 goto :stage_fail
+if exist "%SRC%\\WinSheng\\umd_x86\\OpenCL_x86.dll" (
+    copy /Y "%SRC%\\WinSheng\\umd_x86\\OpenCL_x86.dll" "!WIN_DRV!\\Windows\\SysWOW64\\OpenCL.dll" >> "%LOG%" 2>&1
+    if not "!ERRORLEVEL!"=="0" goto :stage_fail
+)
 
 echo [3/6] Injecting all signed modular SM8550 ARM64 drivers offline...
 mkdir "!WIN_DRV!\\WinSheng\\PeScratch" 2>nul
@@ -498,6 +502,10 @@ if not "!ERRORLEVEL!"=="0" goto :stage_fail
 {cert_reg_cmds}reg add "HKLM\\OFF_SOFT\\Khronos\\Vulkan\\Drivers" /v "C:\\Windows\\System32\\freedreno_icd.aarch64.json" /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
 if not "!ERRORLEVEL!"=="0" goto :reg_soft_fail
 reg add "HKLM\\OFF_SOFT\\WOW6432Node\\Khronos\\Vulkan\\Drivers" /v "C:\\Windows\\SysWOW64\\freedreno_icd.x86.json" /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :reg_soft_fail
+reg add "HKLM\\OFF_SOFT\\Khronos\\OpenCL\\Vendors" /v "C:\\Windows\\System32\\adreno740_opencl.dll" /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :reg_soft_fail
+reg add "HKLM\\OFF_SOFT\\WOW6432Node\\Khronos\\OpenCL\\Vendors" /v "C:\\Windows\\SysWOW64\\adreno740_opencl_x86.dll" /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
 if not "!ERRORLEVEL!"=="0" goto :reg_soft_fail
 reg add "HKLM\\OFF_SOFT\\Microsoft\\Windows\\CurrentVersion\\Policies\\System" /v EnableLUA /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
 if not "!ERRORLEVEL!"=="0" goto :reg_soft_fail
@@ -910,6 +918,10 @@ robocopy "%SRC%\\WinSheng" "%WIN_DRV%\\WinSheng" /e /r:1 /w:1 >> "%LOG%" 2>&1
 set "RC=!ERRORLEVEL!"
 if !RC! GEQ 8 goto :update_fail
 if !RC! LSS 0 goto :update_fail
+if exist "%SRC%\\WinSheng\\umd_x86\\OpenCL_x86.dll" (
+    copy /Y "%SRC%\\WinSheng\\umd_x86\\OpenCL_x86.dll" "%WIN_DRV%\\Windows\\SysWOW64\\OpenCL.dll" >> "%LOG%" 2>&1
+    if not "!ERRORLEVEL!"=="0" goto :update_fail
+)
 
 echo [2/7] Updating all signed modular SM8550 ARM64 drivers offline via DISM...
 mkdir "%WIN_DRV%\\WinSheng\\PeScratch" 2>nul
@@ -936,6 +948,10 @@ if not "!ERRORLEVEL!"=="0" goto :update_fail
 {cert_reg_cmds}reg add "HKLM\\OFF_SOFT\\Khronos\\Vulkan\\Drivers" /v "C:\\Windows\\System32\\freedreno_icd.aarch64.json" /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
 if not "!ERRORLEVEL!"=="0" goto :upd_soft_fail
 reg add "HKLM\\OFF_SOFT\\WOW6432Node\\Khronos\\Vulkan\\Drivers" /v "C:\\Windows\\SysWOW64\\freedreno_icd.x86.json" /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :upd_soft_fail
+reg add "HKLM\\OFF_SOFT\\Khronos\\OpenCL\\Vendors" /v "C:\\Windows\\System32\\adreno740_opencl.dll" /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :upd_soft_fail
+reg add "HKLM\\OFF_SOFT\\WOW6432Node\\Khronos\\OpenCL\\Vendors" /v "C:\\Windows\\SysWOW64\\adreno740_opencl_x86.dll" /t REG_DWORD /d 0 /f >> "%LOG%" 2>&1
 if not "!ERRORLEVEL!"=="0" goto :upd_soft_fail
 rem Temporarily disable delayed expansion so the leading '!' in '!WinShengDriverUpdate' is preserved literally!
 setlocal DisableDelayedExpansion

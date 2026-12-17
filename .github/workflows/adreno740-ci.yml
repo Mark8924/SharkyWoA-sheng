@@ -33,6 +33,7 @@ jobs:
       - run: clang-18 -fsanitize=address,undefined -O1 -g -Wall -Wextra -Werror drivers/adreno740/umd/d3d11/tests/test_d3d11_dxvk_host.c -o /tmp/test_d3d11_dxvk_new && /tmp/test_d3d11_dxvk_new
       - run: clang-18 -fsanitize=address,undefined -O1 -g -Wall -Wextra -Werror tests/test_uefi_flash_host.c -o /tmp/test_uefi_flash_host && /tmp/test_uefi_flash_host
       - run: clang-18 -fsanitize=address,undefined -O1 -g -Wall -Wextra -Werror drivers/GptGuard/tests/test_gpt_guard_host.c -o /tmp/test_gpt_guard_host && /tmp/test_gpt_guard_host
+      - run: make -C drivers/adreno740/umd/opencl host-test CC=clang-18
       - run: python3 installer/patch_dualboot.py --self-test && python3 -m py_compile installer/patch_dualboot.py installer/generate_payload.py && bash -n installer/install.sh
 
   build-wddm-kmd-arm64:
@@ -1293,3 +1294,132 @@ jobs:
           name: adreno740-d3d12-x86-wow64
           path: |
             out/d3d12-x86-wow64/adreno740_d3d12umd_x86.dll
+
+  build-opencl-arm64x:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
+      - name: Install llvm-mingw (ARM64X) & cmake/ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends make cmake ninja-build curl xz-utils git python3
+          curl -fsSL "$LLVM_MINGW_URL" | tar -xJ -C /tmp
+          echo "/tmp/$LLVM_MINGW_DIR/bin" >> "$GITHUB_PATH"
+      - name: Cross-compile adreno740_opencl.dll (ARM64X Native OpenCL ICD, zero Vulkan)
+        run: |
+          mkdir -p out/opencl-arm64x
+          make -C drivers/adreno740/umd/opencl arm64x OUT_DIR="$GITHUB_WORKSPACE/out/opencl-arm64x"
+          ls -lh out/opencl-arm64x/adreno740_opencl.dll
+      - name: Cross-compile Khronos OpenCL.dll ICD Loader (ARM64X)
+        run: |
+          git clone --depth 1 https://github.com/KhronosGroup/OpenCL-Headers.git /tmp/OpenCL-Headers
+          git clone --depth 1 https://github.com/KhronosGroup/OpenCL-ICD-Loader.git /tmp/OpenCL-ICD-Loader
+          cat > /tmp/arm64x-opencl-tc.cmake << 'EOF'
+          set(CMAKE_SYSTEM_NAME Windows)
+          set(CMAKE_SYSTEM_PROCESSOR ARM64)
+          set(CMAKE_C_COMPILER aarch64-w64-mingw32-clang)
+          set(CMAKE_C_FLAGS_INIT "-marm64x")
+          set(CMAKE_SHARED_LINKER_FLAGS_INIT "-marm64x")
+          set(CMAKE_RC_COMPILER aarch64-w64-mingw32-windres)
+          EOF
+          cmake -S /tmp/OpenCL-ICD-Loader -B /tmp/build-icd-arm64x -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=/tmp/arm64x-opencl-tc.cmake \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DOPENCL_ICD_LOADER_HEADERS_DIR=/tmp/OpenCL-Headers \
+            -DBUILD_TESTING=OFF
+          cmake --build /tmp/build-icd-arm64x --target OpenCL
+          cp -v /tmp/build-icd-arm64x/OpenCL.dll out/opencl-arm64x/OpenCL.dll
+          ls -lh out/opencl-arm64x/
+      - name: Verify ARM64X OpenCL PE Gates (CHPE, Exports, Zero-Vulkan Imports, EL0)
+        run: |
+          python3 - out/opencl-arm64x/adreno740_opencl.dll out/opencl-arm64x/OpenCL.dll << 'VERIFY_OCL64'
+          import re, subprocess, sys
+          icd_path, loader_path = sys.argv[1], sys.argv[2]
+          for p in (icd_path, loader_path):
+              lc = subprocess.check_output(["llvm-readobj", "--coff-load-config", p], text=True, errors="ignore")
+              assert "CHPEMetadataPointer" in lc or "DynamicValueRelocTable" in lc, f"{p} missing ARM64X hybrid metadata!"
+              asm = subprocess.check_output(["llvm-objdump", "-d", p], text=True, errors="ignore")
+              bad_el0 = [l for l in asm.splitlines() if re.search(r"CTR_EL0|ctr_el0|\bdc\s+(civac|cvac|ivac)", l)]
+              assert not bad_el0, f"{p} contains illegal EL0 instructions: {bad_el0[:10]}"
+          exp = subprocess.check_output(["llvm-readobj", "--coff-exports", icd_path], text=True, errors="ignore")
+          for sym in ("clIcdGetPlatformIDsKHR", "clGetPlatformInfo", "clGetExtensionFunctionAddress", "clEnqueueNDRangeKernel"):
+              assert re.search(rf"Name:\s*{sym}\b", exp), f"Missing export {sym} in {icd_path}"
+          imp = subprocess.check_output(["llvm-readobj", "--coff-imports", icd_path], text=True, errors="ignore")
+          dlls = sorted(set(m.lower() for m in re.findall(r"Name:\s*([^\s]+\.dll)", imp, re.I)))
+          print("Imported DLLs (adreno740_opencl.dll):", dlls)
+          for forbidden in ("vulkan-1.dll", "vulkan_freedreno.dll", "libwinpthread-1.dll", "libc++.dll", "libstdc++-6.dll"):
+              assert forbidden not in dlls, f"FORBIDDEN IMPORT {forbidden} in {icd_path}!"
+          print("[OK] ARM64X native OpenCL ICD + Loader gates passed!")
+          VERIFY_OCL64
+      - name: Upload Adreno 740 OpenCL ARM64X artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: adreno740-opencl-arm64x
+          path: |
+            out/opencl-arm64x/adreno740_opencl.dll
+            out/opencl-arm64x/OpenCL.dll
+
+  build-opencl-x86-wow64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
+      - name: Install llvm-mingw (i686) & cmake/ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends make cmake ninja-build curl xz-utils git python3
+          curl -fsSL "$LLVM_MINGW_URL" | tar -xJ -C /tmp
+          echo "/tmp/$LLVM_MINGW_DIR/bin" >> "$GITHUB_PATH"
+      - name: Cross-compile adreno740_opencl_x86.dll (x86 WOW64 Native OpenCL ICD)
+        run: |
+          mkdir -p out/opencl-x86-wow64
+          make -C drivers/adreno740/umd/opencl x86 OUT_DIR="$GITHUB_WORKSPACE/out/opencl-x86-wow64"
+          ls -lh out/opencl-x86-wow64/adreno740_opencl_x86.dll
+      - name: Cross-compile Khronos OpenCL_x86.dll ICD Loader (x86 WOW64)
+        run: |
+          git clone --depth 1 https://github.com/KhronosGroup/OpenCL-Headers.git /tmp/OpenCL-Headers
+          git clone --depth 1 https://github.com/KhronosGroup/OpenCL-ICD-Loader.git /tmp/OpenCL-ICD-Loader
+          cat > /tmp/x86-opencl-tc.cmake << 'EOF'
+          set(CMAKE_SYSTEM_NAME Windows)
+          set(CMAKE_SYSTEM_PROCESSOR i686)
+          set(CMAKE_C_COMPILER i686-w64-mingw32-clang)
+          set(CMAKE_RC_COMPILER i686-w64-mingw32-windres)
+          EOF
+          cmake -S /tmp/OpenCL-ICD-Loader -B /tmp/build-icd-x86 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=/tmp/x86-opencl-tc.cmake \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DOPENCL_ICD_LOADER_HEADERS_DIR=/tmp/OpenCL-Headers \
+            -DBUILD_TESTING=OFF
+          cmake --build /tmp/build-icd-x86 --target OpenCL
+          cp -v /tmp/build-icd-x86/OpenCL.dll out/opencl-x86-wow64/OpenCL_x86.dll
+          ls -lh out/opencl-x86-wow64/
+      - name: Verify x86 WOW64 OpenCL PE Gates
+        run: |
+          python3 - out/opencl-x86-wow64/adreno740_opencl_x86.dll out/opencl-x86-wow64/OpenCL_x86.dll << 'VERIFY_OCL32'
+          import re, subprocess, sys
+          icd_path, loader_path = sys.argv[1], sys.argv[2]
+          for p in (icd_path, loader_path):
+              hdr = subprocess.check_output(["llvm-readobj", "--file-headers", p], text=True, errors="ignore")
+              assert "IMAGE_FILE_MACHINE_I386" in hdr, f"{p} is not PE32 i386!"
+          exp = subprocess.check_output(["llvm-readobj", "--coff-exports", icd_path], text=True, errors="ignore")
+          for sym in ("clIcdGetPlatformIDsKHR", "clGetPlatformInfo", "clGetExtensionFunctionAddress"):
+              assert re.search(rf"Name:\s*{sym}\b", exp), f"Missing export {sym} in {icd_path}"
+          imp = subprocess.check_output(["llvm-readobj", "--coff-imports", icd_path], text=True, errors="ignore")
+          dlls = sorted(set(m.lower() for m in re.findall(r"Name:\s*([^\s]+\.dll)", imp, re.I)))
+          print("Imported DLLs (adreno740_opencl_x86.dll):", dlls)
+          for forbidden in ("vulkan-1.dll", "vulkan_freedreno.dll", "vulkan_freedreno_x86.dll", "libwinpthread-1.dll"):
+              assert forbidden not in dlls, f"FORBIDDEN IMPORT {forbidden} in {icd_path}!"
+          print("[OK] x86 WOW64 native OpenCL ICD + Loader gates passed!")
+          VERIFY_OCL32
+      - name: Upload Adreno 740 OpenCL x86 WOW64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: adreno740-opencl-x86-wow64
+          path: |
+            out/opencl-x86-wow64/adreno740_opencl_x86.dll
+            out/opencl-x86-wow64/OpenCL_x86.dll
