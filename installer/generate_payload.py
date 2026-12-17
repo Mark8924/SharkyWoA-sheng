@@ -171,9 +171,11 @@ if "!VOL_RC!"=="2" (
 ) else (
     rem Exactly one uppercase drive plus colon and CRLF. Never accept the WinPE RAM disk.
     if not "!VOL_BYTES!"=="4" goto :preflight_abort
-    findstr /r /x "[A-WY-Z]:" X:\find_vol.txt >nul 2>&1
-    if not "!ERRORLEVEL!"=="0" goto :preflight_abort
-    set /p "{variable}="<X:\find_vol.txt
+    set "_FV="
+    set /p "_FV="<X:\find_vol.txt
+    for %%M in (A B C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
+        if "!_FV!"=="%%M:" set "{variable}=%%M:"
+    )
     if not defined {variable} goto :preflight_abort
 )"""
 
@@ -207,6 +209,8 @@ def _pe_preflight(mode: str, stage_part: int, win_part: int, esp_part: int) -> s
     diskpart /s X:\\dp_stage_id.txt
     if not "!ERRORLEVEL!"=="0" goto :no_src
     ping -n 16 127.0.0.1 >nul
+    X:\\Windows\\System32\\WinShengGptFix.exe --fix-disk %UFS_DISK% >nul 2>&1
+    if not "!ERRORLEVEL!"=="0" goto :no_src
     X:\\Windows\\System32\\WinShengGptFix.exe --verify-part %UFS_DISK%:{stage_part}:{mode}-stage >nul 2>&1
     if not "!ERRORLEVEL!"=="0" goto :no_src
     rem A rescan can mount the partition automatically. Only assign if still absent.
@@ -351,6 +355,8 @@ echo MODE={mode} UFS_DISK=%UFS_DISK% SRC=%SRC% ESP_PART={esp_part} STAGE_PART={s
 diskpart /s X:\\dp_win_id.txt >> "%LOG%" 2>&1
 if not "!ERRORLEVEL!"=="0" goto :no_w
 ping -n 16 127.0.0.1 >nul
+X:\\Windows\\System32\\WinShengGptFix.exe --fix-disk %UFS_DISK% >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :no_w
 X:\\Windows\\System32\\WinShengGptFix.exe --verify-part %UFS_DISK%:{win_part}:{mode}-win >> "%LOG%" 2>&1
 if not "!ERRORLEVEL!"=="0" goto :no_w
 (
@@ -393,6 +399,8 @@ if not "!ERRORLEVEL!"=="0" goto :esp_fail
 diskpart /s X:\\dp_esp_id.txt >> "%LOG%" 2>&1
 if not "!ERRORLEVEL!"=="0" goto :esp_fail
 ping -n 16 127.0.0.1 >nul
+X:\\Windows\\System32\\WinShengGptFix.exe --fix-disk %UFS_DISK% >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :esp_fail
 X:\\Windows\\System32\\WinShengGptFix.exe --verify-part %UFS_DISK%:{esp_part}:{mode}-esp >> "%LOG%" 2>&1
 if not "!ERRORLEVEL!"=="0" goto :esp_fail
 (
@@ -439,10 +447,11 @@ if not "!ERRORLEVEL!"=="0" goto :no_w
 echo [OK] Verified !WIN_DRV! (Disk %UFS_DISK% Part {win_part}) and !ESP! (Disk %UFS_DISK% Part {esp_part}) ready. >> "%LOG%"
 
 echo [1/6] Applying Windows 11 26H2 ARM64 (Index {image_index}) to !WIN_DRV!\\...
+mkdir "!WIN_DRV!\\WinSheng\\PeScratch" 2>nul
 if exist "%SRC%\\sources\\install.swm" (
-    dism /English /Apply-Image /ImageFile:"%SRC%\\sources\\install.swm" /SWMFile:"%SRC%\\sources\\install*.swm" /Index:{image_index} /ApplyDir:!WIN_DRV!\\ /LogPath:"%SRC%\\dism_apply.log"
+    dism /English /Apply-Image /ImageFile:"%SRC%\\sources\\install.swm" /SWMFile:"%SRC%\\sources\\install*.swm" /Index:{image_index} /ApplyDir:!WIN_DRV!\\ /ScratchDir:"!WIN_DRV!\\WinSheng\\PeScratch" /LogPath:"%SRC%\\dism_apply.log"
 ) else (
-    dism /English /Apply-Image /ImageFile:"%SRC%\\sources\\install.wim" /Index:{image_index} /ApplyDir:!WIN_DRV!\\ /LogPath:"%SRC%\\dism_apply.log"
+    dism /English /Apply-Image /ImageFile:"%SRC%\\sources\\install.wim" /Index:{image_index} /ApplyDir:!WIN_DRV!\\ /ScratchDir:"!WIN_DRV!\\WinSheng\\PeScratch" /LogPath:"%SRC%\\dism_apply.log"
 )
 if not "!ERRORLEVEL!"=="0" goto :dism_fail
 echo [OK] DISM Apply-Image succeeded. >> "%LOG%"
@@ -466,7 +475,7 @@ if !RC! LSS 0 goto :stage_fail
 
 echo [3/6] Injecting all signed modular SM8550 ARM64 drivers offline...
 mkdir "!WIN_DRV!\\WinSheng\\PeScratch" 2>nul
-dism /English /Image:!WIN_DRV!\\ /ScratchDir:"!WIN_DRV!\\WinSheng\\PeScratch" /Add-Driver /Driver:"%SRC%\\WinSheng\\drivers" /Recurse /ForceUnsigned >> "%LOG%" 2>&1
+dism /English /Image:!WIN_DRV!\\ /ScratchDir:"!WIN_DRV!\\WinSheng\\PeScratch" /LogPath:"%SRC%\\dism_drivers.log" /Add-Driver /Driver:"%SRC%\\WinSheng\\drivers" /Recurse /ForceUnsigned >> "%LOG%" 2>&1
 if not "!ERRORLEVEL!"=="0" (
     echo [ERROR] DISM offline driver injection failed! >> "%LOG%"
     goto :dism_fail
@@ -904,7 +913,7 @@ if !RC! LSS 0 goto :update_fail
 
 echo [2/7] Updating all signed modular SM8550 ARM64 drivers offline via DISM...
 mkdir "%WIN_DRV%\\WinSheng\\PeScratch" 2>nul
-dism /English /Image:%WIN_DRV%\\ /ScratchDir:"%WIN_DRV%\\WinSheng\\PeScratch" /Add-Driver /Driver:"%SRC%\\WinSheng\\drivers" /Recurse /ForceUnsigned >> "%LOG%" 2>&1
+dism /English /Image:%WIN_DRV%\\ /ScratchDir:"%WIN_DRV%\\WinSheng\\PeScratch" /LogPath:"%SRC%\\dism_update_drivers.log" /Add-Driver /Driver:"%SRC%\\WinSheng\\drivers" /Recurse /ForceUnsigned >> "%LOG%" 2>&1
 if not "!ERRORLEVEL!"=="0" (
     echo [ERROR] DISM offline /Add-Driver failed! >> "%LOG%"
     goto :update_fail
@@ -1009,6 +1018,8 @@ if not defined ESP_LTR goto :update_fail
 diskpart /s X:\\dp_esp_id.txt >> "%LOG%" 2>&1
 if not "!ERRORLEVEL!"=="0" goto :update_fail
 ping -n 16 127.0.0.1 >nul
+X:\\Windows\\System32\\WinShengGptFix.exe --fix-disk %UFS_DISK% >> "%LOG%" 2>&1
+if not "!ERRORLEVEL!"=="0" goto :update_fail
 X:\\Windows\\System32\\WinShengGptFix.exe --verify-part %UFS_DISK%:{esp_part}:{mode}-esp >> "%LOG%" 2>&1
 if not "!ERRORLEVEL!"=="0" goto :update_fail
 (
