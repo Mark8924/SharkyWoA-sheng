@@ -483,10 +483,25 @@ def verify_mode_partitions(
             super_bytes=anchors["super"],
         )
         if expected_total_userdata is not None and computed_total != expected_total_userdata:
-            raise RuntimeError(
-                f"Post-repartition total LUN 0 capacity mismatch: sum(userdata+winesp+winstage+win11)={computed_total:#x} B "
-                f"!= pre-repartition stock userdata={expected_total_userdata:#x} B! Refusing userdata erase."
+            tail_delta = expected_total_userdata - computed_total
+            # Xiaomi ABL on 256 GB sheng places the backup GPT entry array at N-7 (2 extra 4 KiB
+            # sectors = 8192 B beyond standard N-5), trimming only the trailing win11 partition.
+            abl_n7_ok = (
+                tail_delta == 8192
+                and sizes["winesp"] == 300 * 1024 * 1024
+                and (expected_win_gb is None or (sizes["win11"] // (1024 ** 3)) == expected_win_gb)
             )
+            if abl_n7_ok:
+                print(
+                    f"[INFO] Accepted exact 8192 B (2x 4 KiB) ABL N-7 backup GPT tail reservation "
+                    f"on LUN 0 (sum={computed_total:#x} B, stock={expected_total_userdata:#x} B).",
+                    flush=True,
+                )
+            else:
+                raise RuntimeError(
+                    f"Post-repartition total LUN 0 capacity mismatch: sum(userdata+winesp+winstage+win11)={computed_total:#x} B "
+                    f"!= pre-repartition stock userdata={expected_total_userdata:#x} B! Refusing userdata erase."
+                )
         if expected_win_gb is not None:
             if sizes["winesp"] != 300 * 1024 * 1024:
                 raise RuntimeError(f"Post-repartition winesp size mismatch: {sizes['winesp']:#x} != 300 MiB")

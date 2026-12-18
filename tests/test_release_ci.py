@@ -154,7 +154,7 @@ class Packaging(Scratch):
         names.update(build.WDK_DRIVERS)
         self.assertEqual(names, set(verify.REQUIRED_DRIVERS) - {"Adreno740", verify.WIFI})
         self.assertEqual(len(names), 15)
-        self.assertEqual(len(verify.NATIVE_TOOLS), 4)
+        self.assertEqual(len(verify.NATIVE_TOOLS), 5)
 
 
 @unittest.skipUnless(yaml, "Install PyYAML for workflow tests")

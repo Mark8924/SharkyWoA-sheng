@@ -153,7 +153,7 @@ REQUIRED_UEFI_FDS = (
 
 REQUIRED_UEFI_SHIM = "BootShim.Dualboot.bin"
 
-NATIVE_TOOLS = ("WinShengGptFix.exe", "WinShengGpuVerify.exe", "WinShengUefiFlash.exe", "WinShengRebootFastboot.exe")
+NATIVE_TOOLS = ("WinShengGptFix.exe", "WinShengPeAudit.exe", "WinShengGpuVerify.exe", "WinShengUefiFlash.exe", "WinShengRebootFastboot.exe")
 
 REQUIRED_ARM64_PE_TOOLS = (
     *(f"tools/{name}" for name in NATIVE_TOOLS),

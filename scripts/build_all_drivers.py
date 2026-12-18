@@ -126,7 +126,7 @@ def user_pe(src, out, engine=False):
     subprocess.run([os.environ["WIN_CC"], *CFLAGS, "-fno-builtin", f"-I{KIT / 'include'}",
                     "-c", src, "-o", obj], check=True)
     imports = {
-        "kernel32": "CreateFileW ReadFile WriteFile DeviceIoControl SetFilePointerEx FlushFileBuffers "
+        "kernel32": "CreateFileA CreateFileW ReadFile WriteFile DeviceIoControl SetFilePointerEx FlushFileBuffers "
                     "CloseHandle GetStdHandle GetLastError GetCommandLineW ExitProcess GetFileSizeEx "
                     "VirtualAlloc VirtualFree GetModuleHandleW GetProcAddress Sleep LoadLibraryW "
                     "GetSystemPowerStatus GetProcessHeap HeapAlloc HeapFree",

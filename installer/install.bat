@@ -1008,6 +1008,11 @@ if /i not "%REPARTITION%"=="yes" goto :verify_layout_after_repart
 goto :after_layout_verify
 :verify_layout_after_repart
 echo [5a/5] Skipping GPT repartition ^(action=%ACTION%, mode=%MODE%, repartition=%REPARTITION%^).
+if "%MODE%"=="dual" if exist "%REPO_ROOT%\out_installer\repartition.pending" (
+    echo [ERROR] Unfinished GPT repartition detected ^(%REPO_ROOT%\out_installer\repartition.pending^).
+    echo         Refusing No Partition resume without completing userdata/metadata erase.
+    goto :fail
+)
 call :verify_mode_layout "%MODE%"
 if not "%ERRORLEVEL%"=="0" goto :fail
 :after_layout_verify
@@ -1248,6 +1253,8 @@ call :preflight_fresh_repart
 if not "%ERRORLEVEL%"=="0" exit /b 1
 call :run_dual_gpt
 if not "%ERRORLEVEL%"=="0" exit /b 1
+if not exist "%REPO_ROOT%\out_installer" mkdir "%REPO_ROOT%\out_installer" >nul 2>&1
+copy /Y "%WORK_DIR%\gpt_both0_dual.bin" "%REPO_ROOT%\out_installer\repartition.pending" >nul
 "%FASTBOOT_EXE%" -s "%SERIAL%" flash partition:0 "%WORK_DIR%\gpt_both0_dual.bin"
 if not "%ERRORLEVEL%"=="0" (
     echo [ERROR] Failed to flash Dual-Boot GPT!
@@ -1266,6 +1273,7 @@ if not "%ERRORLEVEL%"=="0" exit /b 1
 if not "%WIPE_USERDATA%"=="yes" exit /b 0
 call :wipe_shrunk_userdata
 if not "%ERRORLEVEL%"=="0" exit /b 1
+if exist "%REPO_ROOT%\out_installer\repartition.pending" del /f /q "%REPO_ROOT%\out_installer\repartition.pending" >nul 2>&1
 exit /b 0
 
 :find_python
@@ -2378,9 +2386,11 @@ def cmd_inject_pe() -> int:
         print(f"[ERROR] Mandatory WinShengUefiFlash.exe missing for flash_uefi={flash_uefi}: {uefiflash}", file=sys.stderr)
         return 1
 
+    sys.path.insert(0, str(repo_root / "installer"))
+    from pe_guard import boot_index, inject_mounted, inject_wimlib, prepare_pe_boot
+    boot_idx = boot_index(boot_wim)
+    prepare_pe_boot(payload_dir)
     if use_wimlib:
-        info = subprocess.check_output([wl_exe, "info", str(boot_wim)], text=True, errors="replace")
-        boot_idx = 2 if ("Image Count:            2" in info or re.search(r"Index:\s*2\b", info)) else 1
         cmds = (
             f'add "{pe_cmd}" /WinShengPeInstall.cmd\n'
             f'add "{peshl}" /Windows/System32/winpeshl.ini\n'
@@ -2393,12 +2403,11 @@ def cmd_inject_pe() -> int:
                 return 1
             cmds += f'add "{uefiflash}" /Windows/System32/WinShengUefiFlash.exe\n'
             injected.append("WinShengUefiFlash.exe")
-        subprocess.run([wl_exe, "update", str(boot_wim), str(boot_idx), "--no-acls"], input=cmds, text=True, check=True)
+        inject_wimlib(repo_root, wl_exe, boot_wim, boot_idx, cmds)
+        injected.extend(["WinShengGptGuard.sys", "WinShengPeAudit.exe"])
         print(f"[OK] Injected {' + '.join(injected)} into boot.wim index {boot_idx}", flush=True)
         return 0
 
-    info = subprocess.check_output(["dism", "/English", "/Get-WimInfo", f"/WimFile:{boot_wim}"], text=True, errors="replace")
-    boot_idx = 2 if re.search(r"Index\s*:\s*2\b", info) else 1
     if mnt_dir.exists():
         _rmtree_force(mnt_dir)
     mnt_dir.mkdir(parents=True, exist_ok=True)
@@ -2414,6 +2423,7 @@ def cmd_inject_pe() -> int:
         shutil.copy2(gptfix, sys32 / "WinShengGptFix.exe")
         if require_uefi_flash or uefiflash.is_file():
             shutil.copy2(uefiflash, sys32 / "WinShengUefiFlash.exe")
+        inject_mounted(repo_root, mnt_dir)
         subprocess.run(["dism", "/English", "/Unmount-Wim", f"/MountDir:{mnt_dir}", "/Commit"], check=True)
         committed = True
         return 0

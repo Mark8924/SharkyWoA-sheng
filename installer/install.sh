@@ -837,6 +837,8 @@ if [[ "$ACTION" == "install" && "$MODE" == "dual" && "$REPARTITION" == "yes" ]];
   echo "  Protected partitions 1..28 (xbl/abl/persist/modemst/super) will NEVER be touched."
   UDATA_SZ="$(python3 "$INSTALLER_DIR/restore_android.py" --helper preflight-fresh-repart --serial "$SERIAL")"
   python3 "$INSTALLER_DIR/gen_dual_gpt.py" --fastboot-hex --userdata-size "$UDATA_SZ" --win-gb "$WIN_GB" --out "$WORK_DIR/gpt_both0_dual.bin"
+  mkdir -p "$REPO_ROOT/out_installer"
+  cp "$WORK_DIR/gpt_both0_dual.bin" "$REPO_ROOT/out_installer/repartition.pending"
   "$FASTBOOT_EXE" -s "$SERIAL" flash partition:0 "$WORK_DIR/gpt_both0_dual.bin"
   "$FASTBOOT_EXE" -s "$SERIAL" reboot bootloader
   python3 "$INSTALLER_DIR/restore_android.py" --helper wait-reboot --serial "$SERIAL"
@@ -846,9 +848,15 @@ if [[ "$ACTION" == "install" && "$MODE" == "dual" && "$REPARTITION" == "yes" ]];
     echo "[STEP 2b/4] Erasing shrunk Android userdata & metadata (--wipe-userdata=yes)..."
     "$FASTBOOT_EXE" -s "$SERIAL" erase userdata
     "$FASTBOOT_EXE" -s "$SERIAL" erase metadata
+    rm -f "$REPO_ROOT/out_installer/repartition.pending"
   fi
 else
   echo "[STEP 2/4] Skipping GPT repartition (action=$ACTION, mode=$MODE, repartition=$REPARTITION)."
+  if [[ "$MODE" == "dual" && -e "$REPO_ROOT/out_installer/repartition.pending" ]]; then
+    echo "[ERROR] Unfinished GPT repartition detected ($REPO_ROOT/out_installer/repartition.pending)."
+    echo "        Refusing 'No Partition' resume without completing userdata/metadata erase."
+    exit 1
+  fi
   python3 "$INSTALLER_DIR/restore_android.py" --helper verify-mode --serial "$SERIAL" --mode "$MODE"
 fi
 
