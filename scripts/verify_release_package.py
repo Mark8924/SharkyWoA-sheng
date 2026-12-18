@@ -102,6 +102,9 @@ REQUIRED_DRIVER_BINARIES: dict[str, tuple[str, ...]] = {
 
 REQUIRED_DRIVERS = tuple(REQUIRED_DRIVER_BINARIES.keys())
 
+OPENCL_ICDS = {"adreno740_opencl.dll", "adreno740_opencl_x86.dll"}
+OPENCL_DRIVER_VERSION = b"1.0.8-a740-native\0"
+
 REQUIRED_UMD_ARM64: dict[str, str] = {
     "WinQcomIrisMft.dll": "QcomIris",
     "adreno740_d3d11umd.dll": "Adreno740",
@@ -1787,6 +1790,8 @@ def verify_package(root: Path, write_sums: bool = False, expected_cert_sha256: s
             if loose_file is None:
                 errors.append(f"Missing required UMD/MFT copy: dist/{loose_name}/{fname}")
                 continue
+            if fname in OPENCL_ICDS and OPENCL_DRIVER_VERSION not in loose_file.read_bytes():
+                errors.append(f"Unexpected OpenCL driver version in dist/{loose_name}/{fname}")
             if loose_file.suffix.lower() == ".dll":
                 pe, perr = parse_pe_image(loose_file)
                 if perr or pe is None or pe["machine"] != expected_machine:

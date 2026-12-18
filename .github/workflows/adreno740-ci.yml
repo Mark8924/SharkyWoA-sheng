@@ -33,6 +33,12 @@ jobs:
       - run: clang-18 -fsanitize=address,undefined -O1 -g -Wall -Wextra -Werror drivers/adreno740/umd/d3d11/tests/test_d3d11_dxvk_host.c -o /tmp/test_d3d11_dxvk_new && /tmp/test_d3d11_dxvk_new
       - run: clang-18 -fsanitize=address,undefined -O1 -g -Wall -Wextra -Werror tests/test_uefi_flash_host.c -o /tmp/test_uefi_flash_host && /tmp/test_uefi_flash_host
       - run: clang-18 -fsanitize=address,undefined -O1 -g -Wall -Wextra -Werror drivers/GptGuard/tests/test_gpt_guard_host.c -o /tmp/test_gpt_guard_host && /tmp/test_gpt_guard_host
+      - name: Exercise OpenCL and graphics queue scheduling
+        run: |
+          clang-18 -fsanitize=address,undefined -O1 -g -Wall -Wextra -Werror -DADRN_HOST_TEST=1 \
+            -Idrivers/adreno740/kmd/src tests/test_opencl_priority.c drivers/adreno740/kmd/src/a740_sched.c \
+            -o /tmp/test_opencl_priority
+          /tmp/test_opencl_priority
       - run: make -C drivers/adreno740/umd/opencl host-test CC=clang-18
       - run: python3 installer/patch_dualboot.py --self-test && python3 -m py_compile installer/patch_dualboot.py installer/generate_payload.py && bash -n installer/install.sh
 

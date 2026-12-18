@@ -608,6 +608,7 @@ if (-not $isSystem -and -not $RunAsSystemInternal -and $isAdmin) {
         if (-not $scriptPath) { $scriptPath = 'C:\WinSheng\WinShengInit.ps1' }
         # Always pass -NoReboot to the SYSTEM child so parent owns task disarm & reboot gating.
         $argList = "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$scriptPath`" -RunAsSystemInternal -NoReboot -RunId `"$RunId`""
+        if ($CallerHoldsUpdateMutex) { $argList += ' -CallerHoldsUpdateMutex' }
         $action    = New-ScheduledTaskAction -Execute 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -Argument $argList
         $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
         $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 15)
@@ -1030,6 +1031,53 @@ function Install-ProtectedFile {
     }
 }
 
+function Set-ShengOpenClVendor($Key, [string]$Source, [string]$Destination, [bool]$Updating) {
+    $dll = [IO.Path]::GetFileName($Destination)
+    $known = foreach ($n in 1..8) { "C:\Program Files\Sheng-OpenCL\1.0.$n-test\$dll" }
+    $active = @()
+    foreach ($name in $Key.GetValueNames()) {
+        if ($name -notlike "C:\Program Files\Sheng-OpenCL\*-test\$dll") { continue }
+        if ($Key.GetValueKind($name) -ne [Microsoft.Win32.RegistryValueKind]::DWord -or $Key.GetValue($name) -ne 0) { continue }
+        if (-not $Updating -or $name -notin $known) {
+            Write-Host "[OpenCL] Preserving selected test ICD $name"
+            return
+        }
+        $active += $name
+    }
+    if ($active.Count) {
+        # A reboot may still be needed to replace the file. Keep tests enabled
+        # until the staged and installed binaries agree in this registry view.
+        $expected = (Get-FileHash -LiteralPath $Source -Algorithm SHA256 -ErrorAction Stop).Hash
+        $actual = (Get-FileHash -LiteralPath $Destination -Algorithm SHA256 -ErrorAction Stop).Hash
+        if (-not $expected -or $expected -ne $actual) {
+            Write-Warning "[OpenCL] Keeping test ICD enabled. Retry the tablet update after reboot to switch to $Destination."
+            return
+        }
+    }
+    $Key.SetValue($Destination, 0, [Microsoft.Win32.RegistryValueKind]::DWord)
+    foreach ($name in $active) {
+        $Key.SetValue($name, 1, [Microsoft.Win32.RegistryValueKind]::DWord)
+        Write-Host "[OpenCL] Switched $name to $Destination (test files retained)"
+    }
+}
+
+function Register-ShengOpenCl([Microsoft.Win32.RegistryView]$View, [string]$Source, [string]$Destination) {
+    if (-not (Test-Path -LiteralPath $Destination -PathType Leaf)) { return }
+    $base = $null
+    $key = $null
+    try {
+        $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', $View)
+        $key = $base.CreateSubKey('SOFTWARE\Khronos\OpenCL\Vendors')
+        Set-ShengOpenClVendor $key $Source $Destination $CallerHoldsUpdateMutex.IsPresent
+    } catch {
+        $script:CriticalErrors++
+        Write-Warning "[OpenCL] Unable to register $Destination ($View): $($_.Exception.Message)"
+    } finally {
+        if ($key) { $key.Dispose() }
+        if ($base) { $base.Dispose() }
+    }
+}
+
 Write-Ckpt "STEP0_START user=$($curIdentity.Name) sid=$curSid runId=$RunId"
 # Immediately disarm the one-shot LocalSystem boot service & RunOnce so init can never reboot-loop.
 # Keep $PendingFlag until STEP9_DONE succeeds cleanly so interrupted/failed runs remain diagnosable.
@@ -1193,10 +1241,7 @@ if (Test-Path 'C:\WinSheng\umd') {
     if (Test-Path $icd) {
         reg add "HKLM\SOFTWARE\Khronos\Vulkan\Drivers" /v $icd /t REG_DWORD /d 0 /f | Out-Null
     }
-    $oclIcd = 'C:\Windows\System32\adreno740_opencl.dll'
-    if (Test-Path $oclIcd) {
-        reg add "HKLM\SOFTWARE\Khronos\OpenCL\Vendors" /v $oclIcd /t REG_DWORD /d 0 /f | Out-Null
-    }
+    Register-ShengOpenCl Registry64 'C:\WinSheng\umd\adreno740_opencl.dll' 'C:\Windows\System32\adreno740_opencl.dll'
     $mft = 'C:\Windows\System32\WinQcomIrisMft.dll'
     if (Test-Path $mft) {
         $pMft = Start-Process -FilePath 'C:\Windows\System32\regsvr32.exe' -ArgumentList '/s', $mft -Wait -NoNewWindow -PassThru
@@ -1231,10 +1276,7 @@ if (Test-Path 'C:\WinSheng\umd_x86') {
     if (Test-Path $icd32) {
         reg add "HKLM\SOFTWARE\WOW6432Node\Khronos\Vulkan\Drivers" /v $icd32 /t REG_DWORD /d 0 /f | Out-Null
     }
-    $oclIcd32 = 'C:\Windows\SysWOW64\adreno740_opencl_x86.dll'
-    if (Test-Path $oclIcd32) {
-        reg add "HKLM\SOFTWARE\WOW6432Node\Khronos\OpenCL\Vendors" /v $oclIcd32 /t REG_DWORD /d 0 /f | Out-Null
-    }
+    Register-ShengOpenCl Registry32 'C:\WinSheng\umd_x86\adreno740_opencl_x86.dll' 'C:\Windows\SysWOW64\adreno740_opencl_x86.dll'
     $mft32 = 'C:\Windows\SysWOW64\WinQcomIrisMft_x86.dll'
     if (Test-Path $mft32) {
         $pMft32 = Start-Process -FilePath 'C:\Windows\SysWOW64\regsvr32.exe' -ArgumentList '/s', $mft32 -Wait -NoNewWindow -PassThru
