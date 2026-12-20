@@ -756,10 +756,12 @@ enum {
     KMD_ALLOC_SYSMEM        = TOPAZGPU_ALLOC_SYSMEM,
     KMD_ALLOC_F_PRIMARY     = TOPAZGPU_ALLOC_F_PRIMARY,
     KMD_ALLOC_F_D3D12       = TOPAZGPU_ALLOC_F_D3D12,
+    KMD_ALLOC_F_UBWC        = TOPAZGPU_ALLOC_F_UBWC,
     KMD_NR_SCANOUT_HINT     = TOPAZGPU_NR_SCANOUT_HINT,
     KMD_NR_WAIT_SCANOUT_IDLE = TOPAZGPU_NR_WAIT_SCANOUT_IDLE,
     KMD_NR_GET_MEM_STATS    = TOPAZGPU_NR_GET_MEM_STATS,
     KMD_NR_WAIT_SCANOUT_IDLE_V2 = TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2,
+    KMD_NR_DPU_UBWC_INFO    = TOPAZGPU_NR_DPU_UBWC_INFO,
     KMD_SCANOUT_RETIRED     = TOPAZGPU_SCANOUT_RETIRED,
     KMD_SCANOUT_BUSY        = TOPAZGPU_SCANOUT_BUSY,
     KMD_SCANOUT_TIMEOUT     = TOPAZGPU_SCANOUT_TIMEOUT,
@@ -793,6 +795,7 @@ enum {
 #undef TOPAZGPU_NR_WAIT_SCANOUT_IDLE
 #undef TOPAZGPU_NR_GET_MEM_STATS
 #undef TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2
+#undef TOPAZGPU_NR_DPU_UBWC_INFO
 #undef TOPAZGPU_SCANOUT_RETIRED
 #undef TOPAZGPU_SCANOUT_BUSY
 #undef TOPAZGPU_SCANOUT_TIMEOUT
@@ -808,12 +811,14 @@ enum {
 #undef TOPAZGPU_ALLOC_SYSMEM
 #undef TOPAZGPU_ALLOC_F_PRIMARY
 #undef TOPAZGPU_ALLOC_F_D3D12
+#undef TOPAZGPU_ALLOC_F_UBWC
 
 #define topazgpu_version     umd_topazgpu_version
 #define topazgpu_mmap        umd_topazgpu_mmap
 #define topazgpu_gem_by_iova umd_topazgpu_gem_by_iova
 #define topazgpu_mem_stats   umd_topazgpu_mem_stats
 #define topazgpu_wait_scanout_idle_v2 umd_topazgpu_wait_scanout_idle_v2
+#define topazgpu_dpu_ubwc_info umd_topazgpu_dpu_ubwc_info
 #define topazgpu_escape      umd_topazgpu_escape
 #define topazgpu_alloc       umd_topazgpu_alloc
 #include "../umd/mesa_overlay/overlay/src/freedreno/drm/wddm/topazgpu_escape.h"
@@ -822,6 +827,7 @@ enum {
 #undef topazgpu_gem_by_iova
 #undef topazgpu_mem_stats
 #undef topazgpu_wait_scanout_idle_v2
+#undef topazgpu_dpu_ubwc_info
 #undef topazgpu_escape
 #undef topazgpu_alloc
 
@@ -844,6 +850,13 @@ void test_topazgpu_escape_abi_parity(void)
     assert(KMD_ALLOC_F_PRIMARY     == TOPAZGPU_ALLOC_F_PRIMARY);
     assert(KMD_ALLOC_F_D3D12       == TOPAZGPU_ALLOC_F_D3D12);
     assert(TOPAZGPU_ALLOC_F_D3D12  == 0x2u);
+    assert(KMD_ALLOC_F_UBWC        == TOPAZGPU_ALLOC_F_UBWC);
+    assert(TOPAZGPU_ALLOC_F_UBWC   == 0x10u);
+    assert(KMD_NR_DPU_UBWC_INFO    == TOPAZGPU_NR_DPU_UBWC_INFO);
+    assert(sizeof(struct topazgpu_dpu_ubwc_info) == 64u);
+    assert(sizeof(struct topazgpu_dpu_ubwc_info) == sizeof(struct umd_topazgpu_dpu_ubwc_info));
+    assert(offsetof(struct topazgpu_dpu_ubwc_info, ubwc_locked_out) ==
+           offsetof(struct umd_topazgpu_dpu_ubwc_info, ubwc_locked_out));
 
     assert(sizeof(struct topazgpu_alloc) == 64u);
     assert(sizeof(struct topazgpu_alloc) == sizeof(struct umd_topazgpu_alloc));
