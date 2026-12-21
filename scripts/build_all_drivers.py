@@ -36,7 +36,7 @@ DRIVERS = [
     ("ShengKeys", ["src/ShengKeys.c"], ["hidclass.sys:HidRegisterMinidriver"]),
     ("QcomBt7850", ["src/QcomBt7850.c"], ["ntoskrnl.exe:KeGetCurrentThread,KeSetPriorityThread"]),
     ("WinShengFpc", ["src/WinShengFpc.c", "src/QteeFpc.c", "src/QcomRpmh.c"],
-     ["ntoskrnl.exe:ZwSetInformationFile,RtlFreeUnicodeString,IoRegisterDeviceInterface,IoSetDeviceInterfaceState"]),
+     ["ntoskrnl.exe:ZwSetInformationFile,RtlFreeUnicodeString,IoRegisterDeviceInterface,IoSetDeviceInterfaceState,ZwWaitForSingleObject"]),
     ("QcomSensors", ["src/QcomSensors.c", "src/sns_adsp_hw.c", "src/qcom_adsp/*.c"],
      ["hidclass.sys:HidRegisterMinidriver"]),
     ("QcomIris", ["kmd/QcomIris.c", "src/*.c", "kits/sm8550/*.c", "kits/ArmSmmu4K/*.c"], [
