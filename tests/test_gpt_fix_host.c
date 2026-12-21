@@ -139,7 +139,21 @@ static void make_disk(uint64_t pelba) {
     gpt_wr32(hdr + 16, gpt_crc32_ieee(hdr, 92));
 }
 
+static void test_stage_names(void) {
+    uint8_t entries[28 * 128] = {0};
+    const char *names[] = {"super", "single_winstage", "winstage", "userdata", ""};
+    for (unsigned n = 0; n < 5; ++n) {
+        uint8_t *stage = entries + 27 * 128;
+        memset(stage, 0, 128);
+        for (unsigned j = 0; names[n][j]; ++j) stage[56 + j * 2] = names[n][j];
+        memcpy(entries, stage, 128);
+        assert(is_single_stage(entries, stage) == (n < 3));
+        assert(!is_single_stage(entries, entries));
+    }
+}
+
 int main(void) {
+    test_stage_names();
     const WCHAR *find = L"tool --find-vol 15:29", *fix = L"tool --fix-disk 15";
     run(find, 2, "");
     volume_count = 1;

@@ -727,6 +727,14 @@ static int wstr_eq_ascii_ci(const WCHAR *w, const char *a) {
     return (w[i] == 0 && a[i] == 0) ? 1 : 0;
 }
 
+/* Legacy single-boot staging labels are valid only in raw GPT slot 28. */
+static int is_single_stage(const uint8_t *entries, const uint8_t *ent) {
+    return ent == entries + 27U * 128U &&
+           (gpt_entry_name_eq_ascii_ci(ent, "super") ||
+            gpt_entry_name_eq_ascii_ci(ent, "single_winstage") ||
+            gpt_entry_name_eq_ascii_ci(ent, "winstage"));
+}
+
 /*
  * Verify that Windows DiskPart partition `target_part` on UFS `target_disk`
  * resolves uniquely via IOCTL_DISK_GET_DRIVE_LAYOUT_EX to an exact (StartingOffset, PartitionLength)
@@ -737,7 +745,7 @@ static int wstr_eq_ascii_ci(const WCHAR *w, const char *a) {
  *   dual-stage   : winstage (128 MiB .. 16 GiB)
  *   single-win   : userdata (>= 16 GiB)
  *   single-esp   : rescue (32 MiB .. 2 GiB)
- *   single-stage : super (128 MiB .. 16 GiB)
+ *   single-stage : super / single_winstage / winstage in slot 28 (128 MiB .. 16 GiB)
  */
 static int verify_ufs_partition_role(uint32_t target_disk, uint32_t target_part, const WCHAR *role) {
     if (target_disk >= 16U || target_part == 0U || !role) return 0;
@@ -850,7 +858,7 @@ static int verify_ufs_partition_role(uint32_t target_disk, uint32_t target_part,
         return (name_ok && bytes >= (32ULL * 1024ULL * 1024ULL) && bytes <= (2ULL * 1024ULL * 1024ULL * 1024ULL)) ? 1 : 0;
     }
     if (wstr_eq_ascii_ci(role, "single-stage")) {
-        int name_ok = gpt_entry_name_eq_ascii_ci(matched_ent, "super");
+        int name_ok = target_part == 28U && is_single_stage(entries, matched_ent);
         return (name_ok && bytes >= (128ULL * 1024ULL * 1024ULL) && bytes <= (16ULL * 1024ULL * 1024ULL * 1024ULL)) ? 1 : 0;
     }
     return 0;
@@ -861,9 +869,9 @@ static int verify_ufs_partition_role(uint32_t target_disk, uint32_t target_part,
  * snapshot that `target_disk` has a confirmed SharkyWoA Single-Boot Windows layout:
  *   - UFS bus + valid 4K GPT header & strictly valid non-overlapping GPT entries
  *   - Windows PartitionNumber 27 == GPT 'rescue'   (32 MiB .. 2 GiB)
- *   - Windows PartitionNumber 28 == GPT 'super'    (128 MiB .. 16 GiB)
+ *   - Windows PartitionNumber 28 == GPT staging slot 28    (128 MiB .. 16 GiB)
  *   - Windows PartitionNumber 29 == GPT 'userdata' (>= 16 GiB)
- *   - ZERO allocated GPT entries named win11/win/windows/winesp/esp/winstage,
+ *   - ZERO allocated GPT entries named win11/win/windows/winesp/esp or winstage outside slot 28,
  *     and ZERO Windows partitions > 29 (conclusively proving Dual-Boot is absent).
  */
 static int verify_ufs_single_boot_layout(uint32_t target_disk) {
@@ -948,7 +956,7 @@ static int verify_ufs_single_boot_layout(uint32_t target_disk) {
             gpt_entry_name_eq_ascii_ci(ent, "windows") ||
             gpt_entry_name_eq_ascii_ci(ent, "winesp") ||
             gpt_entry_name_eq_ascii_ci(ent, "esp") ||
-            gpt_entry_name_eq_ascii_ci(ent, "winstage")) {
+            (gpt_entry_name_eq_ascii_ci(ent, "winstage") && !is_single_stage(entries, ent))) {
             return 0;
         }
         for (int k = 0; k < 3; k++) {
@@ -959,7 +967,7 @@ static int verify_ufs_single_boot_layout(uint32_t target_disk) {
                 if (k == 0 && gpt_entry_name_eq_ascii_ci(ent, "rescue") &&
                     bytes >= (32ULL * 1024ULL * 1024ULL) && bytes <= (2ULL * 1024ULL * 1024ULL * 1024ULL)) {
                     gpt_matched[0]++;
-                } else if (k == 1 && gpt_entry_name_eq_ascii_ci(ent, "super") &&
+                } else if (k == 1 && is_single_stage(entries, ent) &&
                     bytes >= (128ULL * 1024ULL * 1024ULL) && bytes <= (16ULL * 1024ULL * 1024ULL * 1024ULL)) {
                     gpt_matched[1]++;
                 } else if (k == 2 && gpt_entry_name_eq_ascii_ci(ent, "userdata") &&
