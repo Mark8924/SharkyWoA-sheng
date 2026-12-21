@@ -1903,7 +1903,7 @@ def verify_package(root: Path, write_sums: bool = False, expected_cert_sha256: s
                     raw_tool = fpath.read_bytes()
                     missing_toks = [
                         t.decode("ascii")
-                        for t in (b"--verify-part", b"--verify-vol", b"--verify-single-boot", b"SINGLE_BOOT_OK=", b"VERIFY_VOL_OK=", b"--find-vol", b"--fix-disk")
+                        for t in (b"--verify-part", b"--verify-vol", b"--verify-single-boot", b"SINGLE_BOOT_OK=", b"VERIFY_VOL_OK=", b"--find-vol", b"--fix-disk", b"--install-filter")
                         if t not in raw_tool
                     ]
                     if missing_toks:
