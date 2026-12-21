@@ -184,6 +184,7 @@ call :check_ufs || goto :stop_unsafe
 def _pe_find_volume(part: int, variable: str) -> str:
     """Only confirmed absence leaves the drive variable unset. Keep probes on the RAM disk."""
     return rf"""set "{variable}="
+set "PREFLIGHT_REASON=find-vol-part{part}"
 X:\Windows\System32\WinShengGptFix.exe --find-vol %UFS_DISK%:{part} > X:\find_vol.txt 2>nul
 set "VOL_RC=!ERRORLEVEL!"
 if not "!VOL_RC!"=="0" if not "!VOL_RC!"=="2" goto :preflight_abort
@@ -209,6 +210,7 @@ def _pe_preflight(mode: str, stage_part: int, win_part: int, esp_part: int) -> s
     checks = []
     for role, part in (("stage", stage_part), ("win", win_part), ("esp", esp_part)):
         checks.append(
+            f'set "PREFLIGHT_REASON=verify-part-{mode}-{role}-p{part}"\n'
             rf"X:\Windows\System32\WinShengGptFix.exe --verify-part %UFS_DISK%:{part}:{mode}-{role} >nul 2>&1"
             '\nif not "!ERRORLEVEL!"=="0" goto :preflight_abort'
         )
@@ -707,9 +709,15 @@ def generate_pe_update_drivers_cmd(
     mode_label = "DUAL-BOOT" if mode == "dual" else "SINGLE-BOOT"
     single_uefi_flag = " --single" if mode == "single" else ""
     single_layout_check_cmd = (
+        'set "PREFLIGHT_REASON=verify-single-boot"\n'
         'del /f /q X:\\sb_verify.txt X:\\sb_numbered.txt 2>nul\n'
         'X:\\Windows\\System32\\WinShengGptFix.exe --verify-single-boot %UFS_DISK% > X:\\sb_verify.txt 2>nul\n'
-        'if not "!ERRORLEVEL!"=="0" goto :preflight_abort\n'
+        'set "SB_RC=!ERRORLEVEL!"\n'
+        'if not "!SB_RC!"=="0" (\n'
+        '    set "PREFLIGHT_REASON=verify-single-boot-rc!SB_RC!"\n'
+        '    goto :preflight_abort\n'
+        ')\n'
+        'set "PREFLIGHT_REASON=verify-single-boot-output"\n'
         'call :verify_single_boot_out "X:\\sb_verify.txt" "%UFS_DISK%"\n'
         'if not "!ERRORLEVEL!"=="0" goto :preflight_abort\n'
         if mode == "single"
@@ -1180,7 +1188,13 @@ reg unload HKLM\\OFF_SYS >> "%LOG%" 2>&1
 goto :update_fail
 
 :preflight_abort
-echo [ERROR] Partition layout / identity preflight FAILED on Disk %UFS_DISK%. Stopping.
+echo [ERROR] Partition layout / identity preflight FAILED on Disk %UFS_DISK% ^(step=!PREFLIGHT_REASON!^). Stopping.
+if defined VOL_RC echo [DIAG] VOL_RC=!VOL_RC! VOL_BYTES=!VOL_BYTES! FV=!_FV!
+if exist X:\\sb_verify.txt (
+    echo [DIAG] X:\\sb_verify.txt:
+    type X:\\sb_verify.txt
+    echo.
+)
 ping -n 11 127.0.0.1 >nul
 wpeutil reboot
 goto :eof
