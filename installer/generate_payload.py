@@ -710,7 +710,7 @@ def generate_pe_update_drivers_cmd(
     single_uefi_flag = " --single" if mode == "single" else ""
     single_layout_check_cmd = (
         'set "PREFLIGHT_REASON=verify-single-boot"\n'
-        'del /f /q X:\\sb_verify.txt X:\\sb_numbered.txt 2>nul\n'
+        'del /f /q X:\\sb_verify.txt 2>nul\n'
         'X:\\Windows\\System32\\WinShengGptFix.exe --verify-single-boot %UFS_DISK% > X:\\sb_verify.txt 2>nul\n'
         'set "SB_RC=!ERRORLEVEL!"\n'
         'if not "!SB_RC!"=="0" (\n'
@@ -723,39 +723,21 @@ def generate_pe_update_drivers_cmd(
         if mode == "single"
         else ""
     )
-    single_layout_helper_cmd = (
-        '\n:verify_single_boot_out\n'
-        'setlocal DisableDelayedExpansion\n'
-        'set "SB_FILE=%~1"\n'
-        'set "SB_EXPECT=1:SINGLE_BOOT_OK=%~2"\n'
-        'del /f /q X:\\sb_numbered.txt 2>nul\n'
-        'findstr /n "^" "%SB_FILE%" > X:\\sb_numbered.txt 2>nul\n'
-        'if not "%ERRORLEVEL%"=="0" (\n'
-        '    endlocal\n'
-        '    exit /b 1\n'
-        ')\n'
-        'set "SB_LINES=0"\n'
-        'set "SB_LINE="\n'
-        'for /f "usebackq delims=" %%S in ("X:\\sb_numbered.txt") do (\n'
-        '    set /a SB_LINES+=1\n'
-        '    if not defined SB_LINE set "SB_LINE=%%S"\n'
-        ')\n'
-        'if not "%SB_LINES%"=="1" (\n'
-        '    endlocal\n'
-        '    exit /b 1\n'
-        ')\n'
-        'setlocal EnableDelayedExpansion\n'
-        'if not "!SB_LINE!"=="!SB_EXPECT!" (\n'
-        '    endlocal\n'
-        '    endlocal\n'
-        '    exit /b 1\n'
-        ')\n'
-        'endlocal\n'
-        'endlocal\n'
-        'exit /b 0\n'
-        if mode == "single"
-        else ""
-    )
+    # WinPE may omit findstr. GptFix emits one ASCII line with a CRLF terminator.
+    single_layout_helper_cmd = r"""
+:verify_single_boot_out
+setlocal EnableDelayedExpansion
+set "SB_EXPECT=SINGLE_BOOT_OK=%~2"
+set "SB_SIZE="
+set "SB_LINE="
+for %%F in ("%~1") do set "SB_SIZE=%%~zF"
+set "SB_WANT=18"
+if not "!SB_EXPECT:~16,1!"=="" set "SB_WANT=19"
+if not "!SB_SIZE!"=="!SB_WANT!" exit /b 1
+set /p "SB_LINE=" < "%~1"
+if not "!SB_LINE!"=="!SB_EXPECT!" exit /b 1
+exit /b 0
+""" if mode == "single" else ""
     uefi_find_cmd = (
         'set "UEFI_FLASH="\n'
         'if exist X:\\Windows\\System32\\WinShengUefiFlash.exe set "UEFI_FLASH=X:\\Windows\\System32\\WinShengUefiFlash.exe"\n'

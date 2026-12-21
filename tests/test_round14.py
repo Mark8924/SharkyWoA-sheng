@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import os
 import re
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -149,7 +150,25 @@ class WinPE(unittest.TestCase):
                         body = cmd.split("\n:" + label + "\n")[1].split("goto :eof")[0]
                         self.assertNotRegex(body, r"%LOG%|%SRC%|diskpart|GptFix|>>")
                     if ":verify_single_boot_out\n" in cmd:
-                        self.assertRegex(cmd, r'findstr /n "\^" .*\nif not "%ERRORLEVEL%"=="0"')
+                        self.assertNotIn("findstr", cmd.lower())
+                        self.assertIn('if not "!SB_SIZE!"=="!SB_WANT!" exit /b 1', cmd)
+                        self.assertIn('if not "!SB_LINE!"=="!SB_EXPECT!" exit /b 1', cmd)
+
+    @unittest.skipUnless(os.name == "nt", "requires cmd.exe")
+    def test_single_boot_cmd_output(self):
+        script = payload.generate_pe_update_drivers_cmd("single", 27, 28, 29)
+        helper = script.split("\r\n:verify_single_boot_out\r\n")[1].split("exit /b 0\r\n")[0]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "check.cmd").write_bytes((
+                '@echo off\r\ncall :check "input file.txt" %1\r\nexit /b %errorlevel%\r\n'
+                ':check\r\n' + helper + 'exit /b 0\r\n').encode('ascii'))
+            for disk in (0, 15):
+                ok = f"SINGLE_BOOT_OK={disk}\r\n".encode('ascii')
+                for data in (ok, b'', ok[:-2], ok + b'\r\n', ok.lower(), ok.replace(b'=', b':')):
+                    (root / 'input file.txt').write_bytes(data)
+                    result = subprocess.run(['cmd.exe', '/d', '/c', 'check.cmd', str(disk)], cwd=root)
+                    self.assertEqual(result.returncode, int(data != ok), data)
 
     def test_binary_contract_and_batch_encoding(self):
         tokens = (b"--verify-part", b"--verify-vol", b"--verify-single-boot",
