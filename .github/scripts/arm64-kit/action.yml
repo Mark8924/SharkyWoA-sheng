@@ -1,0 +1,33 @@
+name: Prepare modular ARM64 builds
+description: Install LLVM and cache Windows headers, libraries and Clang objects
+runs:
+  using: composite
+  steps:
+    - id: kit
+      uses: ./.github/scripts/cache
+      with:
+        kind: ubuntu-24.04-wdk-arm64-10.0.26100.2454
+        path: ${{ runner.temp }}/wdk/c
+    - id: tools
+      shell: bash
+      env:
+        KIT_HIT: ${{ steps.kit.outputs.hit }}
+      run: |
+        bash .github/scripts/install_arm64_kit.sh
+        version=$(dpkg-query -W clang-18 ccache | sha256sum | cut -d' ' -f1)
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+    - uses: ./.github/scripts/cache
+      with:
+        kind: ubuntu-24.04-clang-18-arm64
+        path: ${{ runner.temp }}/ccache
+        version: ${{ steps.tools.outputs.version }}
+    - shell: bash
+      run: |
+        export CCACHE_DIR="$RUNNER_TEMP/ccache"
+        {
+          echo "CCACHE_DIR=$CCACHE_DIR"
+          echo "CCACHE_MAXSIZE=256M"
+          echo "CCACHE_COMPILERCHECK=content"
+          echo "WIN_CC=$GITHUB_WORKSPACE/.github/scripts/ccache-clang.sh"
+        } >> "$GITHUB_ENV"
+        ccache --zero-stats
