@@ -619,18 +619,30 @@ if (-not $isSystem -and -not $RunAsSystemInternal -and $isAdmin) {
         $startAttempted = $true
         Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
 
-        # Wait up to 900s (matching the 15-minute ExecutionTimeLimit) until BOTH task AND child process are conclusively idle/gone
+        # Wait up to 900s once started, but fail fast (45s) if stuck in Queued without ever running
         $deadline = (Get-Date).AddSeconds(900)
-        $startDeadline = (Get-Date).AddSeconds(30)
+        $startDeadline = (Get-Date).AddSeconds(45)
+        $delegatedRunning = $false
         while ((Get-Date) -lt $deadline) {
             Start-Sleep -Seconds 2
             $ts = Get-SystemTaskState $taskName
             $ps = Get-SystemChildProcesses $RunId
-            $taskActive = (-not $ts.Ok) -or ($ts.State -eq 'Running') -or ($ts.State -eq 'Queued')
-            $procActive = (-not $ps.Ok) -or ($ps.Procs.Count -gt 0)
-            if ($taskActive -or $procActive) {
-                if (($ts.Exists -and ($ts.State -eq 'Running' -or $ts.State -eq 'Queued')) -or ($ps.Ok -and $ps.Procs.Count -gt 0)) {
-                    $delegatedStarted = $true
+            $isRunning = ($ts.Exists -and $ts.State -eq 'Running') -or ($ps.Ok -and $ps.Procs.Count -gt 0)
+            $isQueued = $ts.Exists -and $ts.State -eq 'Queued'
+            if ($isRunning) {
+                $delegatedStarted = $true
+                $delegatedRunning = $true
+                continue
+            }
+            if (-not $ts.Ok -or -not $ps.Ok) {
+                continue
+            }
+            if ($isQueued) {
+                $delegatedStarted = $true
+                if (-not $delegatedRunning -and (Get-Date) -ge $startDeadline) {
+                    Write-Ckpt "STEP0_SYSTEM_TASK_STUCK_QUEUED runId=$RunId"
+                    Write-Warning "[WARN] Scheduled task '$taskName' remained Queued for 45s; falling back inline."
+                    break
                 }
                 continue
             }
@@ -1164,41 +1176,75 @@ if ((Test-Path $gptGuardPs1) -and (Test-Path 'C:\WinSheng\drivers\WinShengGptGua
     }
 }
 
-# 2. Trust all unique WinSheng test-signing certificates (.cer + non-Microsoft .cat signers)
+# 2. Trust ONLY the pinned canonical WinSheng signing certificate and verify ShengKeys catalog before pnputil
 Write-Ckpt 'STEP2_CERT'
+$CanonicalCertSha256 = '993b12a0dda81fa6da064d64409584b06b8b68f1af5a3d2a8f2fdc6a3541f497'
 $trustedThumbs = @{}
+$script:CertTrustFailed = $false
+
+function Get-FileSha256Lower([string]$Path) {
+    return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path -ErrorAction Stop).Hash.ToLowerInvariant()
+}
+
+function Add-CanonicalWinShengCertificate([string]$Path) {
+    $fileHash = Get-FileSha256Lower $Path
+    if ($fileHash -ne $CanonicalCertSha256) {
+        throw "Rejected untrusted certificate $Path (sha256=$fileHash != canonical $CanonicalCertSha256)"
+    }
+    $x509 = [Security.Cryptography.X509Certificates.X509Certificate2]::new($Path)
+    $tp = $x509.Thumbprint
+    if ($trustedThumbs.ContainsKey($tp)) { return $tp }
+    foreach ($store in 'Root', 'TrustedPublisher') {
+        $entry = "Cert:\LocalMachine\$store\$tp"
+        if (-not (Test-Path -LiteralPath $entry)) {
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                & certutil -addstore -f $store $Path | Out-Null
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $entry)) {
+                throw "Cannot verify $tp in LocalMachine\$store"
+            }
+        }
+    }
+    $trustedThumbs[$tp] = $true
+    Write-Host "[CERT] Verified & trusted canonical $Path ($tp)"
+    return $tp
+}
+
 $cerList = @(Get-ChildItem 'C:\WinSheng\drivers' -Recurse -Filter '*.cer' -ErrorAction SilentlyContinue)
 foreach ($cf in $cerList) {
     try {
-        $x509 = New-Object Security.Cryptography.X509Certificates.X509Certificate2($cf.FullName)
-        if ($trustedThumbs.ContainsKey($x509.Thumbprint)) { continue }
-        certutil -addstore -f ROOT $cf.FullName | Out-Null
-        certutil -addstore -f TrustedPublisher $cf.FullName | Out-Null
-        $trustedThumbs[$x509.Thumbprint] = $true
-        Write-Host "[CERT] Trusted $($cf.Name) ($($x509.Subject), $($x509.Thumbprint))"
+        [void](Add-CanonicalWinShengCertificate $cf.FullName)
     } catch {
-        certutil -addstore -f ROOT $cf.FullName | Out-Null
-        certutil -addstore -f TrustedPublisher $cf.FullName | Out-Null
-        Write-Host "[CERT] Trusted $($cf.FullName)"
+        $script:CriticalErrors++
+        $script:CertTrustFailed = $true
+        Write-Warning "[ERROR][CERT] $($_.Exception.Message)"
     }
 }
-$catList = @(Get-ChildItem 'C:\WinSheng\drivers' -Recurse -Filter '*.cat' -ErrorAction SilentlyContinue)
-foreach ($catf in $catList) {
+if ($trustedThumbs.Count -eq 0 -and (Test-Path 'C:\WinSheng\drivers')) {
+    $script:CriticalErrors++
+    $script:CertTrustFailed = $true
+    Write-Warning "[ERROR][CERT] No canonical winsheng_test.cer found under C:\WinSheng\drivers"
+}
+$keysDir = 'C:\WinSheng\drivers\ShengKeys'
+if (Test-Path -LiteralPath (Join-Path $keysDir 'ShengKeys.inf')) {
     try {
-        $sig = Get-AuthenticodeSignature -LiteralPath $catf.FullName -ErrorAction SilentlyContinue
-        if ($sig -and $sig.SignerCertificate -and ($sig.SignerCertificate.Subject -notmatch 'Microsoft Corporation')) {
-            $tp = $sig.SignerCertificate.Thumbprint
-            if (-not $trustedThumbs.ContainsKey($tp)) {
-                $tmpCer = Join-Path $env:TEMP ("winsheng_init_signer_{0}.cer" -f $tp)
-                [IO.File]::WriteAllBytes($tmpCer, $sig.SignerCertificate.Export([Security.Cryptography.X509Certificates.X509ContentType]::Cert))
-                certutil -addstore -f ROOT $tmpCer | Out-Null
-                certutil -addstore -f TrustedPublisher $tmpCer | Out-Null
-                Remove-Item -LiteralPath $tmpCer -Force -ErrorAction SilentlyContinue
-                $trustedThumbs[$tp] = $true
-                Write-Host "[CERT] Trusted catalog signer $($sig.SignerCertificate.Subject) ($tp)"
-            }
+        $keysCert = Join-Path $keysDir 'winsheng_test.cer'
+        $keysCat  = Join-Path $keysDir 'ShengKeys.cat'
+        $keysTp = Add-CanonicalWinShengCertificate $keysCert
+        if (-not (Test-Path -LiteralPath $keysCat)) { throw "Missing ShengKeys.cat" }
+        $catSig = Get-AuthenticodeSignature -LiteralPath $keysCat -ErrorAction Stop
+        if (-not $catSig.SignerCertificate -or $catSig.SignerCertificate.Thumbprint -ne $keysTp) {
+            throw "ShengKeys.cat signer does not match canonical certificate ($keysTp)"
         }
-    } catch {}
+    } catch {
+        $script:CriticalErrors++
+        $script:CertTrustFailed = $true
+        Write-Warning "[ERROR][ShengKeys] Certificate/catalog check failed: $($_.Exception.Message)"
+    }
 }
 
 # 3. Ensure authentic sheng firmware & GPU/Video UMDs are in place (SHA256-checked, TrustedInstaller & in-use safe)
@@ -1299,7 +1345,10 @@ Write-Ckpt "STEP5_PNPCHECK"
 $probDevs = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object {
     ($_.Status -eq 'Error') -or ($null -ne $_.Problem -and ([string]$_.Problem -ne 'CM_PROB_NONE') -and ([string]$_.Problem -ne '0'))
 })
-if (($probDevs.Count -gt 0) -and (Test-Path 'C:\WinSheng\drivers')) {
+if ($script:CertTrustFailed) {
+    Write-Ckpt "STEP5B_PNPUTIL_BLOCKED_CERT"
+    Write-Warning "[ERROR][DRV] Skipping pnputil driver install because canonical certificate verification failed."
+} elseif (($probDevs.Count -gt 0) -and (Test-Path 'C:\WinSheng\drivers')) {
     Write-Ckpt "STEP5B_PNPUTIL_RUN prob=$($probDevs.Count)"
     Write-Host "[DRV] Found $($probDevs.Count) problem device(s); running pnputil /add-driver C:\WinSheng\drivers\*.inf /subdirs /install..."
     pnputil /add-driver "C:\WinSheng\drivers\*.inf" /subdirs /install
@@ -1440,8 +1489,49 @@ foreach ($usbNode in @(
 $vHcIdle  = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\usbflags' -Name DisableHCS0Idle -ErrorAction SilentlyContinue).DisableHCS0Idle
 $vUsbLpm  = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\USB\Parameters' -Name DisableLPM -ErrorAction SilentlyContinue).DisableLPM
 $vHub3Lpm = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\USBHUB3\Parameters' -Name DisableLPM -ErrorAction SilentlyContinue).DisableLPM
-Write-Ckpt "STEP5D_USB3_VERIFY hcIdle=$vHcIdle usbLpm=$vUsbLpm hub3Lpm=$vHub3Lpm wdf=$usbWdfOk/$usbWdfTotal d3=$usbD3Ok/$usbD3Total"
-Write-Host "[USB3] Verified USB3 PM hardening: DisableHCS0Idle=$vHcIdle USB\DisableLPM=$vUsbLpm USBHUB3\DisableLPM=$vHub3Lpm WDF=$usbWdfOk/$usbWdfTotal D3Cold=$usbD3Ok/$usbD3Total"
+
+# Disable USB selective suspend / D3 idle on USB Root Hub & USB HID/composite peripherals (mice/receivers/keyboards)
+$usbHidPmUpdated = 0
+try {
+    $usbEnum = 'HKLM:\SYSTEM\CurrentControlSet\Enum\USB'
+    if (Test-Path -LiteralPath $usbEnum) {
+        Get-ChildItem -LiteralPath $usbEnum -ErrorAction SilentlyContinue |
+            Where-Object { $_.PSChildName -like 'VID_*' -or $_.PSChildName -eq 'ROOT_HUB30' } |
+            ForEach-Object {
+                $isHub = ($_.PSChildName -eq 'ROOT_HUB30')
+                Get-ChildItem -LiteralPath $_.PSPath -ErrorAction SilentlyContinue | ForEach-Object {
+                    $svc = (Get-ItemProperty -LiteralPath $_.PSPath -Name Service -ErrorAction SilentlyContinue).Service
+                    $cls = (Get-ItemProperty -LiteralPath $_.PSPath -Name Class -ErrorAction SilentlyContinue).Class
+                    if ($isHub -or $svc -in @('HidUsb', 'usbccgp') -or $cls -in @('HIDClass', 'Mouse', 'Keyboard')) {
+                        $dp = Join-Path $_.PSPath 'Device Parameters'
+                        try {
+                            if (-not (Test-Path -LiteralPath $dp)) { New-Item -Path $dp -Force | Out-Null }
+                            New-ItemProperty -LiteralPath $dp -Name EnhancedPowerManagementEnabled -PropertyType DWord -Value 0 -Force | Out-Null
+                            New-ItemProperty -LiteralPath $dp -Name AllowIdleIrpInD3 -PropertyType DWord -Value 0 -Force | Out-Null
+                            New-ItemProperty -LiteralPath $dp -Name DeviceSelectiveSuspended -PropertyType DWord -Value 0 -Force | Out-Null
+                            $usbHidPmUpdated++
+                        } catch {}
+                    }
+                }
+            }
+    }
+    $usbWmiPm = @(Get-CimInstance -Namespace root\wmi -ClassName MSPower_DeviceEnable -ErrorAction SilentlyContinue |
+        Where-Object { $_.InstanceName -like 'USB\ROOT_HUB30*' -or $_.InstanceName -like 'USB\VID_*' })
+    foreach ($p in $usbWmiPm) {
+        try {
+            if ($p.Enable) {
+                $p.Enable = $false
+                Set-CimInstance -InputObject $p -ErrorAction Stop | Out-Null
+                $usbHidPmUpdated++
+            }
+        } catch {}
+    }
+} catch {
+    Write-Warning "[WARN][USB3] USB HID selective-suspend hardening skipped: $($_.Exception.Message)"
+}
+
+Write-Ckpt "STEP5D_USB3_VERIFY hcIdle=$vHcIdle usbLpm=$vUsbLpm hub3Lpm=$vHub3Lpm wdf=$usbWdfOk/$usbWdfTotal d3=$usbD3Ok/$usbD3Total hidPm=$usbHidPmUpdated"
+Write-Host "[USB3] Verified USB3 PM hardening: DisableHCS0Idle=$vHcIdle USB\DisableLPM=$vUsbLpm USBHUB3\DisableLPM=$vHub3Lpm WDF=$usbWdfOk/$usbWdfTotal D3Cold=$usbD3Ok/$usbD3Total HidPm=$usbHidPmUpdated"
 if (($vHcIdle -ne 1) -or ($vHub3Lpm -ne 1) -or ($usbWdfTotal -gt 0 -and $usbWdfOk -lt $usbWdfTotal)) {
     Write-Warning "[WARN][USB3] One or more USB3 PM registry keys failed verification; check permissions."
 }
@@ -2172,21 +2262,11 @@ try {
             Write-Warning "[ERROR][FPC] No signing certificate (.cer) found in $fpcDir"
         }
         foreach ($fpcCer in $fpcCers) {
-            $prevEap = $ErrorActionPreference
-            $ErrorActionPreference = 'Continue'
             try {
-                & certutil -addstore -f ROOT $fpcCer.FullName *>> $fpcLog
-                if ($LASTEXITCODE -ne 0) {
-                    $fpcErrors++
-                    Write-Warning "[ERROR][FPC] certutil -addstore ROOT failed for $($fpcCer.Name) (rc=$LASTEXITCODE)"
-                }
-                & certutil -addstore -f TrustedPublisher $fpcCer.FullName *>> $fpcLog
-                if ($LASTEXITCODE -ne 0) {
-                    $fpcErrors++
-                    Write-Warning "[ERROR][FPC] certutil -addstore TrustedPublisher failed for $($fpcCer.Name) (rc=$LASTEXITCODE)"
-                }
-            } finally {
-                $ErrorActionPreference = $prevEap
+                [void](Add-CanonicalWinShengCertificate $fpcCer.FullName)
+            } catch {
+                $fpcErrors++
+                Write-Warning "[ERROR][FPC] $($_.Exception.Message)"
             }
         }
         # Parse staged package DriverVer (e.g. 12/12/2026,1.0.49.0 -> [version]'1.0.49.0')

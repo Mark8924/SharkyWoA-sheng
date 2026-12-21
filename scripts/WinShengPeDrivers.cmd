@@ -31,7 +31,7 @@ robocopy "%payload%Firmware" "%systemDrivers%" /e /r:1 /w:1 >>"%log%" 2>&1
 if errorlevel 8 goto :finish
 
 set "phase=copy umds"
-echo [2/5] Copying Native Pure-DXVK D3D11 + D3D12 + Mesa 27.0 Turnip Vulkan 1.4 & Zink OpenGL 4.6 UMDs to System32...
+echo [2/5] Copying ARM64 (System32) and x86 WOW64 (SysWOW64) GPU/Video UMDs...
 copy /y "%payload%Drivers\Adreno740\adreno740_d3d11umd.dll" "%target%\Windows\System32\" >>"%log%" 2>&1
 copy /y "%payload%Drivers\Adreno740\adreno740_d3d12umd.dll" "%target%\Windows\System32\" >>"%log%" 2>&1
 copy /y "%payload%Drivers\Adreno740\adreno740_ogl.dll" "%target%\Windows\System32\" >>"%log%" 2>&1
@@ -41,6 +41,17 @@ copy /y "%payload%Drivers\Adreno740\vulkan_freedreno.dll" "%target%\Windows\Syst
 copy /y "%payload%Drivers\Adreno740\freedreno_icd.aarch64.json" "%target%\Windows\System32\" >>"%log%" 2>&1
 if exist "%payload%Drivers\Adreno740\adreno740_opencl.dll" copy /y "%payload%Drivers\Adreno740\adreno740_opencl.dll" "%target%\Windows\System32\" >>"%log%" 2>&1
 if exist "%payload%Drivers\Adreno740\OpenCL.dll" copy /y "%payload%Drivers\Adreno740\OpenCL.dll" "%target%\Windows\System32\" >>"%log%" 2>&1
+if exist "%payload%Drivers\QcomIris\WinQcomIrisMft.dll" copy /y "%payload%Drivers\QcomIris\WinQcomIrisMft.dll" "%target%\Windows\System32\" >>"%log%" 2>&1
+if exist "%payload%Drivers\Adreno740\adreno740_d3d11umd_x86.dll" copy /y "%payload%Drivers\Adreno740\adreno740_d3d11umd_x86.dll" "%target%\Windows\SysWOW64\" >>"%log%" 2>&1
+if exist "%payload%Drivers\Adreno740\adreno740_d3d12umd_x86.dll" copy /y "%payload%Drivers\Adreno740\adreno740_d3d12umd_x86.dll" "%target%\Windows\SysWOW64\" >>"%log%" 2>&1
+if exist "%payload%Drivers\Adreno740\adreno740_ogl_x86.dll" copy /y "%payload%Drivers\Adreno740\adreno740_ogl_x86.dll" "%target%\Windows\SysWOW64\" >>"%log%" 2>&1
+if exist "%payload%Drivers\Adreno740\adreno740_ogl_zink_x86.dll" copy /y "%payload%Drivers\Adreno740\adreno740_ogl_zink_x86.dll" "%target%\Windows\SysWOW64\" >>"%log%" 2>&1
+if exist "%payload%Drivers\Adreno740\adreno740_ogl_freedreno_x86.dll" copy /y "%payload%Drivers\Adreno740\adreno740_ogl_freedreno_x86.dll" "%target%\Windows\SysWOW64\" >>"%log%" 2>&1
+if exist "%payload%Drivers\Adreno740\vulkan_freedreno_x86.dll" copy /y "%payload%Drivers\Adreno740\vulkan_freedreno_x86.dll" "%target%\Windows\SysWOW64\" >>"%log%" 2>&1
+if exist "%payload%Drivers\Adreno740\freedreno_icd.x86.json" copy /y "%payload%Drivers\Adreno740\freedreno_icd.x86.json" "%target%\Windows\SysWOW64\" >>"%log%" 2>&1
+if exist "%payload%Drivers\Adreno740\adreno740_opencl_x86.dll" copy /y "%payload%Drivers\Adreno740\adreno740_opencl_x86.dll" "%target%\Windows\SysWOW64\" >>"%log%" 2>&1
+if exist "%payload%Drivers\Adreno740\OpenCL_x86.dll" copy /y "%payload%Drivers\Adreno740\OpenCL_x86.dll" "%target%\Windows\SysWOW64\" >>"%log%" 2>&1
+if exist "%payload%Drivers\QcomIris\WinQcomIrisMft_x86.dll" copy /y "%payload%Drivers\QcomIris\WinQcomIrisMft_x86.dll" "%target%\Windows\SysWOW64\" >>"%log%" 2>&1
 del /f /q "%target%\Windows\System32\d3d10umd.dll" "%target%\Windows\System32\libglapi.dll" >>"%log%" 2>&1
 if not exist "%target%\WinSheng\logs\" mkdir "%target%\WinSheng\logs"
 copy /y "%payload%WinShengInit.ps1" "%target%\WinSheng\WinShengInit.ps1" >>"%log%" 2>&1
@@ -65,6 +76,8 @@ reg load HKLM\OFF_SOFT "%target%\Windows\System32\config\SOFTWARE" >>"%log%" 2>&
 if not errorlevel 1 (
     reg add "HKLM\OFF_SOFT\Khronos\Vulkan\Drivers" /v "C:\Windows\System32\freedreno_icd.aarch64.json" /t REG_DWORD /d 0 /f >>"%log%" 2>&1
     reg add "HKLM\OFF_SOFT\Khronos\OpenCL\Vendors" /v "C:\Windows\System32\adreno740_opencl.dll" /t REG_DWORD /d 0 /f >>"%log%" 2>&1
+    if exist "%payload%Drivers\Adreno740\freedreno_icd.x86.json" reg add "HKLM\OFF_SOFT\WOW6432Node\Khronos\Vulkan\Drivers" /v "C:\Windows\SysWOW64\freedreno_icd.x86.json" /t REG_DWORD /d 0 /f >>"%log%" 2>&1
+    if exist "%payload%Drivers\Adreno740\adreno740_opencl_x86.dll" reg add "HKLM\OFF_SOFT\WOW6432Node\Khronos\OpenCL\Vendors" /v "C:\Windows\SysWOW64\adreno740_opencl_x86.dll" /t REG_DWORD /d 0 /f >>"%log%" 2>&1
     reg add "HKLM\OFF_SOFT\Microsoft\Windows\CurrentVersion\Policies\System" /v EnableLUA /t REG_DWORD /d 0 /f >>"%log%" 2>&1
     reg add "HKLM\OFF_SOFT\Microsoft\Windows\CurrentVersion\Policies\System" /v ConsentPromptBehaviorAdmin /t REG_DWORD /d 0 /f >>"%log%" 2>&1
     reg add "HKLM\OFF_SOFT\Microsoft\Windows\CurrentVersion\RunOnce" /v "!WinShengTelemetry" /t REG_SZ /d "C:\Windows\System32\cmd.exe /c C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\WinSheng\WinShengInit.ps1 > C:\WinSheng\logs\telemetry.txt 2>&1" /f >>"%log%" 2>&1
@@ -72,22 +85,38 @@ if not errorlevel 1 (
 )
 
 set "phase=stage drivers"
-echo [4/5] Injecting all 10 signed modular ARM64 drivers via DISM offline...
+echo [4/5] Injecting all signed modular ARM64 drivers via DISM offline...
 set "scratch=%target%\WinSheng\PeScratch"
 if not exist "%scratch%\" mkdir "%scratch%"
 dism /English /Image:%target%\ /ScratchDir:"%scratch%" /LogPath:"%media%\WinShengPeDism.log" /Add-Driver /Driver:"%payload%Drivers" /Recurse /ForceUnsigned >>"%log%" 2>&1
 if errorlevel 1 goto :finish
 
 set "phase=verify staging"
-echo [5/5] Verifying all 10 INFs in DriverStore...
+echo [5/5] Verifying driver INFs in DriverStore...
 set "listing=%media%\WinShengPeDriverInventory.log"
 dism /English /Image:%target%\ /ScratchDir:"%scratch%" /LogPath:"%media%\WinShengPeDism.log" /Get-Drivers /Format:Table >"%listing%" 2>&1
 if errorlevel 1 goto :finish
 type "%listing%" >>"%log%"
-for %%N in (WinSM8550Perf WinNovatekTouch WinNanosicKeyboard WinQcomPower WinQcomWcn7850 WinQcomAudio WinQcomSensors WinQcomCamera WinQcomUsb WinAdreno740) do (
-    findstr /i /l /c:"%%N.inf" "%listing%" >nul
+for %%N in (SM8550Perf NovatekTouch NanosicKeyboard QcomPower ShengKeys QcomWcn7850 QcomBt7850 QcomAudio QcomSensors QcomCamera QcomUsb Adreno740 QcomIris M80pKeys) do (
+    if exist "%payload%Drivers\%%N\%%N.inf" (
+        findstr /i /l /c:"%%N.inf" "%listing%" >nul
+        if errorlevel 1 (
+            echo [ERROR] Missing %%N.inf in DriverStore! >>"%log%"
+            goto :finish
+        )
+    )
+)
+if exist "%payload%Drivers\FpcFingerprint\WinShengFpc.inf" (
+    findstr /i /l /c:"WinShengFpc.inf" "%listing%" >nul
     if errorlevel 1 (
-        echo [ERROR] Missing %%N.inf in DriverStore! >>"%log%"
+        echo [ERROR] Missing WinShengFpc.inf in DriverStore! >>"%log%"
+        goto :finish
+    )
+)
+if exist "%payload%Drivers\WinShengGptGuard\WinShengGptGuard.inf" (
+    findstr /i /l /c:"WinShengGptGuard.inf" "%listing%" >nul
+    if errorlevel 1 (
+        echo [ERROR] Missing WinShengGptGuard.inf in DriverStore! >>"%log%"
         goto :finish
     )
 )

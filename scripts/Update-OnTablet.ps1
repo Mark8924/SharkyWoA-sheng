@@ -215,85 +215,60 @@ try {
             Write-Warning "[WARN] bcdedit /set testsigning on returned rc=$LASTEXITCODE"
         }
     } finally { $ErrorActionPreference = $prevEap }
+    $CanonicalCertSha256 = '993b12a0dda81fa6da064d64409584b06b8b68f1af5a3d2a8f2fdc6a3541f497'
     $certsTrusted = 0
     $trustedThumbs = @{}
-    function Add-TrustedCert([Security.Cryptography.X509Certificates.X509Certificate2]$CertObj, [string]$CerPath, [string]$Label) {
-        if ($CertObj -and $trustedThumbs.ContainsKey($CertObj.Thumbprint)) { return $false }
-        $okRoot = $false
-        $okPub  = $false
-        if ($CerPath -and (Test-Path -LiteralPath $CerPath)) {
-            $pEap = $ErrorActionPreference
-            $ErrorActionPreference = 'Continue'
-            try {
-                & certutil -addstore -f ROOT $CerPath 2>&1 | Out-Null
-                if ($LASTEXITCODE -eq 0) { $okRoot = $true }
-                & certutil -addstore -f TrustedPublisher $CerPath 2>&1 | Out-Null
-                if ($LASTEXITCODE -eq 0) { $okPub = $true }
-            } finally {
-                $ErrorActionPreference = $pEap
-            }
+    function Add-TrustedCert([string]$CerPath, [string]$Label) {
+        $fileHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $CerPath -ErrorAction Stop).Hash.ToLowerInvariant()
+        if ($fileHash -ne $CanonicalCertSha256) {
+            throw "Rejected untrusted certificate ${Label} (sha256=$fileHash != canonical $CanonicalCertSha256)"
         }
-        if ($CertObj -and (-not $okRoot -or -not $okPub)) {
-            foreach ($stName in @([Security.Cryptography.X509Certificates.StoreName]::Root, [Security.Cryptography.X509Certificates.StoreName]::TrustedPublisher)) {
-                try {
-                    $st = New-Object Security.Cryptography.X509Certificates.X509Store($stName, [Security.Cryptography.X509Certificates.StoreLocation]::LocalMachine)
-                    $st.Open([Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
-                    $st.Add($CertObj)
-                    $st.Close()
-                    if ($stName -eq [Security.Cryptography.X509Certificates.StoreName]::Root) { $okRoot = $true }
-                    if ($stName -eq [Security.Cryptography.X509Certificates.StoreName]::TrustedPublisher) { $okPub = $true }
-                } catch {}
-            }
+        $CertObj = [Security.Cryptography.X509Certificates.X509Certificate2]::new($CerPath)
+        $tp = $CertObj.Thumbprint
+        if ($trustedThumbs.ContainsKey($tp)) { return $false }
+        $pEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & certutil -addstore -f ROOT $CerPath 2>&1 | Out-Null
+            & certutil -addstore -f TrustedPublisher $CerPath 2>&1 | Out-Null
+        } finally {
+            $ErrorActionPreference = $pEap
         }
+        $okRoot = Test-Path -LiteralPath "Cert:\LocalMachine\Root\$tp"
+        $okPub  = Test-Path -LiteralPath "Cert:\LocalMachine\TrustedPublisher\$tp"
         if (-not ($okRoot -and $okPub)) {
-            Write-Warning "[WARN] Failed trusting ${Label} (ROOT=$okRoot, TrustedPublisher=$okPub)"
-            return $false
+            throw "Failed verifying ${Label} in machine stores (ROOT=$okRoot, TrustedPublisher=$okPub)"
         }
-        if ($CertObj) {
-            $trustedThumbs[$CertObj.Thumbprint] = $true
-            Write-Host "[OK] Trusted ${Label}: $($CertObj.Subject) ($($CertObj.Thumbprint))"
-        } else {
-            Write-Host "[OK] Trusted ${Label}"
-        }
+        $trustedThumbs[$tp] = $true
+        Write-Host "[OK] Verified & trusted canonical ${Label}: $($CertObj.Subject) ($tp)"
         return $true
     }
     $cerFiles = @(Get-ChildItem -LiteralPath $srcDrivers -Recurse -Filter '*.cer' -ErrorAction SilentlyContinue)
     foreach ($cf in $cerFiles) {
-        try {
-            $x509 = New-Object Security.Cryptography.X509Certificates.X509Certificate2($cf.FullName)
-            if (Add-TrustedCert -CertObj $x509 -CerPath $cf.FullName -Label "certificate file $($cf.Name)") { $certsTrusted++ }
-        } catch {
-            $pEap = $ErrorActionPreference
-            $ErrorActionPreference = 'Continue'
-            try {
-                & certutil -addstore -f ROOT $cf.FullName 2>&1 | Out-Null
-                & certutil -addstore -f TrustedPublisher $cf.FullName 2>&1 | Out-Null
-            } finally {
-                $ErrorActionPreference = $pEap
-            }
-            Write-Host "[OK] Trusted certificate file: $($cf.Name)"
-            $certsTrusted++
-        }
+        if (Add-TrustedCert -CerPath $cf.FullName -Label "certificate file $($cf.Name)") { $certsTrusted++ }
     }
-    $catFiles = @(Get-ChildItem -LiteralPath $srcDrivers -Recurse -Filter '*.cat' -ErrorAction SilentlyContinue)
-    foreach ($catf in $catFiles) {
+    if ($certsTrusted -eq 0 -and $trustedThumbs.Count -eq 0) {
+        throw "No canonical winsheng_test.cer found under $srcDrivers"
+    }
+    $keysDir = Join-Path $srcDrivers 'ShengKeys'
+    if (Test-Path -LiteralPath (Join-Path $keysDir 'ShengKeys.inf')) {
+        $keysCert = Join-Path $keysDir 'winsheng_test.cer'
+        $keysCat  = Join-Path $keysDir 'ShengKeys.cat'
         try {
-            $sig = Get-AuthenticodeSignature -LiteralPath $catf.FullName
-            if ($sig -and $sig.SignerCertificate -and ($sig.SignerCertificate.Subject -notmatch 'Microsoft Corporation')) {
-                $tp = $sig.SignerCertificate.Thumbprint
-                if (-not $trustedThumbs.ContainsKey($tp)) {
-                    $tmpCer = Join-Path $env:TEMP ("winsheng_cat_signer_{0}.cer" -f $tp)
-                    [IO.File]::WriteAllBytes($tmpCer, $sig.SignerCertificate.Export([Security.Cryptography.X509Certificates.X509ContentType]::Cert))
-                    if (Add-TrustedCert -CertObj $sig.SignerCertificate -CerPath $tmpCer -Label "catalog signer ($($catf.Name))") { $certsTrusted++ }
-                    Remove-Item -LiteralPath $tmpCer -Force -ErrorAction SilentlyContinue
-                }
+            $keysHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $keysCert -ErrorAction Stop).Hash.ToLowerInvariant()
+            if ($keysHash -ne $CanonicalCertSha256) { throw "ShengKeys cert SHA-256 mismatch ($keysHash)" }
+            $keysSigner = [Security.Cryptography.X509Certificates.X509Certificate2]::new($keysCert)
+            if (-not $trustedThumbs.ContainsKey($keysSigner.Thumbprint)) {
+                throw "Missing trust in LocalMachine Root or TrustedPublisher ($($keysSigner.Thumbprint))"
+            }
+            if (-not (Test-Path -LiteralPath $keysCat)) { throw "Missing ShengKeys.cat" }
+            $catSig = Get-AuthenticodeSignature -LiteralPath $keysCat -ErrorAction Stop
+            if (-not $catSig.SignerCertificate -or $catSig.SignerCertificate.Thumbprint -ne $keysSigner.Thumbprint) {
+                throw "ShengKeys.cat signer does not match canonical certificate ($($keysSigner.Thumbprint))"
             }
         } catch {
-            Write-Warning "[WARN] Could not inspect catalog signer ($($catf.Name)): $($_.Exception.Message)"
+            throw "ShengKeys certificate/catalog check failed before driver staging: $($_.Exception.Message)"
         }
-    }
-    if ($certsTrusted -eq 0) {
-        Write-Warning "[WARN] No certificate trusted from $srcDrivers"
     }
 
     # 3. Stop running WinSheng helper apps so tool binaries can be replaced cleanly
