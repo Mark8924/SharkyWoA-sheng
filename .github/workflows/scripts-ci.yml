@@ -58,6 +58,11 @@ jobs:
           python -m pip install PyYAML
           python -m py_compile scripts/{assemble_release,build_all_drivers,release_signing,verify_release_package}.py .github/scripts/*.py
           python -m unittest discover -s tests -v
+      - name: Test the ShengKeys flashlight with a simulated PM8550
+        run: |
+          clang-18 -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+            drivers/QcomPower/tests/test_sheng_torch_host.c -o "$RUNNER_TEMP/test_sheng_torch"
+          "$RUNNER_TEMP/test_sheng_torch"
       - name: Build and verify signed modular packages on Linux
         run: |
           cert=$(mktemp -d)
