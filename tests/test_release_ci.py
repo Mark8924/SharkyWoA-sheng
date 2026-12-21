@@ -104,6 +104,9 @@ class Packaging(Scratch):
             self.assertFalse((dst / "drivers/Adreno740").exists())
             self.assertFalse((dst / "tools/WinShengGptFix.exe").exists())
             self.assertEqual([p.name for p in (dst / "firmware").iterdir()], ["c"])
+        dst_adreno = self.work / "with_adreno"
+        assembly.seed(self.base(), dst_adreno, False, include_adreno=True)
+        self.assertEqual((dst_adreno / "drivers/Adreno740/Adreno740.sys").read_bytes(), b"old")
 
     def test_bad_zip_paths(self):
         for name in ("compat/../evil", "esp_files/x\\y", "firmware/C", "firmware/c:alt"):

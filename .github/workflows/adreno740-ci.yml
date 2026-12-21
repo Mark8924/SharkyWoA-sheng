@@ -3,8 +3,26 @@ name: Build & Test Adreno740
 on:
   push:
     branches: [main]
+    paths:
+      - 'drivers/adreno740/**'
+      - 'drivers/GptGuard'
+      - 'tests/test_opencl_priority.c'
+      - 'tests/test_uefi_flash_host.c'
+      - 'tools/WinShengPeAudit.c'
+      - '.github/workflows/adreno740-ci.yml'
+      - '.github/scripts/umd-cache/**'
+      - '.github/scripts/cache/**'
   pull_request:
     branches: [main]
+    paths:
+      - 'drivers/adreno740/**'
+      - 'drivers/GptGuard'
+      - 'tests/test_opencl_priority.c'
+      - 'tests/test_uefi_flash_host.c'
+      - 'tools/WinShengPeAudit.c'
+      - '.github/workflows/adreno740-ci.yml'
+      - '.github/scripts/umd-cache/**'
+      - '.github/scripts/cache/**'
   workflow_dispatch:
   workflow_call:
 

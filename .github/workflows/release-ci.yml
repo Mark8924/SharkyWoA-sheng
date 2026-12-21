@@ -24,6 +24,10 @@ on:
         description: Rebuild all three memory variants
         type: boolean
         default: true
+      rebuild_adreno:
+        description: Rebuild Adreno 740 KMD and UMDs (false reuses base_blobs_tag)
+        type: boolean
+        default: true
       notes_zh:
         description: 中文更新说明
         type: string
@@ -38,6 +42,7 @@ permissions:
 
 jobs:
   adreno740:
+    if: github.event_name == 'push' || inputs.rebuild_adreno
     uses: ./.github/workflows/adreno740-ci.yml
     secrets: inherit
 
@@ -160,7 +165,8 @@ jobs:
     needs: [adreno740, build-modular-drivers-and-tools, build-qcomiris-mft, build-winui3-and-pentools, build-uefi]
     if: >-
       !cancelled() &&
-      needs.adreno740.result == 'success' &&
+      (needs.adreno740.result == 'success' ||
+       (github.event_name == 'workflow_dispatch' && !inputs.rebuild_adreno && needs.adreno740.result == 'skipped')) &&
       needs.build-modular-drivers-and-tools.result == 'success' &&
       needs.build-qcomiris-mft.result == 'success' &&
       needs.build-winui3-and-pentools.result == 'success' &&
@@ -199,38 +205,47 @@ jobs:
           sudo apt-get install -y osslsigncode
           gh release download "$BASE_TAG" --pattern "SharkyWoA-sheng-installer-$BASE_TAG.zip" --output "$RUNNER_TEMP/base.zip"
       - uses: actions/download-artifact@v4
+        if: needs.adreno740.result == 'success'
         with:
           name: adreno740-arm64
           path: inputs/adreno
       - uses: actions/download-artifact@v4
+        if: needs.adreno740.result == 'success'
         with:
           name: adreno740-d3d11-dxvk-arm64x
           path: inputs/adreno
       - uses: actions/download-artifact@v4
+        if: needs.adreno740.result == 'success'
         with:
           name: adreno740-d3d11-dxvk-x86-wow64
           path: inputs/adreno
       - uses: actions/download-artifact@v4
+        if: needs.adreno740.result == 'success'
         with:
           name: winadreno740-mesa-arm64x
           path: inputs/adreno
       - uses: actions/download-artifact@v4
+        if: needs.adreno740.result == 'success'
         with:
           name: winadreno740-mesa-x86-wow64
           path: inputs/adreno
       - uses: actions/download-artifact@v4
+        if: needs.adreno740.result == 'success'
         with:
           name: adreno740-d3d12-arm64x
           path: inputs/adreno
       - uses: actions/download-artifact@v4
+        if: needs.adreno740.result == 'success'
         with:
           name: adreno740-d3d12-x86-wow64
           path: inputs/adreno
       - uses: actions/download-artifact@v4
+        if: needs.adreno740.result == 'success'
         with:
           name: adreno740-opencl-arm64x
           path: inputs/adreno
       - uses: actions/download-artifact@v4
+        if: needs.adreno740.result == 'success'
         with:
           name: adreno740-opencl-x86-wow64
           path: inputs/adreno
@@ -262,6 +277,7 @@ jobs:
           NOTES_ZH: ${{ inputs.notes_zh }}
           NOTES_EN: ${{ inputs.notes_en }}
           REBUILT: ${{ needs.build-uefi.result }}
+          REBUILT_ADRENO: ${{ needs.adreno740.result }}
         shell: bash
         run: |
           umask 077
@@ -284,10 +300,11 @@ jobs:
           unset CERT_B64 KEY_B64
           extra=()
           if [[ "$REBUILT" == success ]]; then extra+=(--uefi-dir inputs/uefi); fi
+          if [[ "$REBUILT_ADRENO" == success ]]; then extra+=(--adreno-dir inputs/adreno); fi
           python3 scripts/assemble_release.py --tag "$TAG" --base-zip "$RUNNER_TEMP/base.zip" \
             --cert-dir "$cert" --expected-cert-sha256 "$expected" --output-dir release \
             --modular-drivers-dir inputs/modular/drivers --tools-dir inputs/modular/tools \
-            --adreno-dir inputs/adreno --iris-mft-dir inputs/iris --winui3-dir inputs/ui \
+            --iris-mft-dir inputs/iris --winui3-dir inputs/ui \
             --pen-dir inputs/pen --notes-zh="$NOTES_ZH" --notes-en="$NOTES_EN" "${extra[@]}"
           (cd release && sha256sum --check ./*.zip.sha256)
       - uses: actions/upload-artifact@v4
