@@ -37,7 +37,7 @@ class RangeTests(unittest.TestCase):
     def test_range_ignored_falls_back_to_stream(self):
         path = self.root / 'artifact.zip'
         def ignored(request, timeout=60):
-            if request.get_method() == 'HEAD':
+            if not isinstance(request, str) and request.get_method() == 'HEAD':
                 return self.serve(request, timeout)
             response = io.BytesIO(self.data)
             response.headers = {'Content-Length': str(len(self.data))}
