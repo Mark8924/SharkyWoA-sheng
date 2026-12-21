@@ -34,10 +34,11 @@ def junk(name):
     return name in (".DS_Store", "__pycache__") or name.startswith("._") or name.endswith(".pyc")
 
 
-def seed(base, dist, include_uefi):
+def seed(base, dist, include_uefi, include_adreno=False):
     required = {PRESENT, *(FPC + name for name in FPC_STATIC)}
     if include_uefi:
         required.update(UEFI)
+    static_dirs = STATIC_DIRS + (("drivers/Adreno740/",) if include_adreno else ())
     with zipfile.ZipFile(base) as archive:
         prefix = PREFIX + "/dist/"
         manifest = archive.read(prefix + "SHA256SUMS.txt").decode("utf-8")
@@ -52,7 +53,7 @@ def seed(base, dist, include_uefi):
             if info.is_dir() or not info.filename.startswith(prefix):
                 continue
             rel = info.filename[len(prefix):]
-            if rel not in required and not rel.startswith(STATIC_DIRS):
+            if rel not in required and not rel.startswith(static_dirs):
                 continue
             parts = rel.split("/")
             if any(junk(p) for p in parts) or rel == "firmware/fpcsheng.elf":
@@ -69,13 +70,13 @@ def seed(base, dist, include_uefi):
             if verify.sha256_file(dst) != sums.get(rel):
                 raise ValueError(f"Base checksum mismatch: {rel}")
         for name in sums:
-            if (name.startswith(STATIC_DIRS) and name != "firmware/fpcsheng.elf"
+            if (name.startswith(static_dirs) and name != "firmware/fpcsheng.elf"
                     and not any(junk(part) for part in name.split("/")) and name.casefold() not in seen):
                 raise ValueError(f"Missing base member {name}")
         for name in required:
             if not (dist / name).is_file():
                 raise FileNotFoundError(name)
-        for name in STATIC_DIRS:
+        for name in static_dirs:
             if not (dist / name).is_dir():
                 raise FileNotFoundError(name)
 
@@ -111,7 +112,7 @@ def platform_tools(source, tools, work):
 def drivers(args, signer, dist):
     # Deliberately ignore all upstream signatures, catalogs and unlisted files.
     for name, files in verify.REQUIRED_DRIVER_BINARIES.items():
-        if name == verify.WIFI:
+        if name == verify.WIFI or (name == "Adreno740" and args.adreno_dir is None):
             continue
         target = dist / "drivers" / name
         target.mkdir(exist_ok=True)
@@ -254,7 +255,7 @@ def assemble(args):
         work = Path(tmp)
         root = work / PREFIX
         dist = root / "dist"
-        seed(args.base_zip, dist, args.uefi_dir is None)
+        seed(args.base_zip, dist, args.uefi_dir is None, args.adreno_dir is None)
         if args.uefi_dir:
             for name in UEFI:
                 shutil.copyfile(args.uefi_dir / name, dist / name)
@@ -284,8 +285,9 @@ def assemble(args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--tag", required=True)
-    for arg in ("base-zip", "modular-drivers-dir", "adreno-dir", "iris-mft-dir", "winui3-dir", "pen-dir", "cert-dir"):
+    for arg in ("base-zip", "modular-drivers-dir", "iris-mft-dir", "winui3-dir", "pen-dir", "cert-dir"):
         ap.add_argument("--" + arg, type=Path, required=True)
+    ap.add_argument("--adreno-dir", type=Path)
     ap.add_argument("--tools-dir", "--native-tools-dir", type=Path)
     ap.add_argument("--platform-tools-dir", type=Path)
     ap.add_argument("--uefi-dir", type=Path)
