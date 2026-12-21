@@ -49,12 +49,12 @@ jobs:
           submodules: recursive
           token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
           persist-credentials: false
-      - name: Install Clang and the same ARM64 WDK and SDK as Adreno
-        run: bash .github/scripts/install_arm64_kit.sh
+      - uses: ./.github/scripts/arm64-kit
       - name: Cross-compile 15 drivers and four native tools for final signing
         run: |
           python3 scripts/build_all_drivers.py --with-tools --unsigned \
             --wdk-root "$RUNNER_TEMP/wdk/c" --dist-dir "$RUNNER_TEMP/modular"
+      - run: ccache --show-stats
       - uses: actions/upload-artifact@v4
         with:
           name: modular-arm64
@@ -69,7 +69,18 @@ jobs:
           submodules: recursive
           token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
           persist-credentials: false
+      - id: iris
+        uses: ./.github/scripts/cache
+        with:
+          kind: ubuntu-24.04-iris-arm64x-x86
+          version: ${{ hashFiles('drivers/QcomIris/.github/workflows/ci.yml') }}
+          files: 'true'
+          path: |-
+            ${{ runner.temp }}/iris/out/iris-mft/WinQcomIrisMft.dll
+            ${{ runner.temp }}/iris/out/iris-mft/WinQcomIrisMft_x86.dll
       - name: Compile and verify WinQcomIrisMft ARM64X and x86 with llvm-mingw
+        env:
+          IRIS_CACHE_HIT: ${{ steps.iris.outputs.hit }}
         run: |
           sudo apt-get update && sudo apt-get install -y python3-yaml
           /usr/bin/python3 .github/scripts/component_build.py iris
@@ -88,9 +99,17 @@ jobs:
           token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
           persist-credentials: false
       - uses: actions/setup-dotnet@v4
+        id: dotnet
         with:
           dotnet-version: '8.0.x'
+      - uses: ./.github/scripts/cache
+        with:
+          kind: winui3-win-arm64-${{ steps.dotnet.outputs.dotnet-version }}
+          version: ${{ hashFiles('drivers/NovatekTouch/**/*.csproj', 'drivers/NovatekTouch/**/*.props', 'drivers/NovatekTouch/**/*.targets', 'drivers/NovatekTouch/**/packages.lock.json') }}
+          path: ${{ runner.temp }}/winui-packages
       - name: Check and publish self-contained ShengControlCenter win-arm64
+        env:
+          NUGET_PACKAGES: ${{ runner.temp }}/winui-packages
         run: |
           python -m pip install PyYAML
           if ($LASTEXITCODE) { throw 'Cannot install PyYAML' }

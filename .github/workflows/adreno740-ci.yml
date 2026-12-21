@@ -22,6 +22,7 @@ jobs:
         with:
           submodules: recursive
           token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
+          persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang-18
       - run: clang-18 -fsanitize=address,undefined -O1 -g -Wall -Wextra -Werror -DADRN_HOST_TEST=1 drivers/adreno740/tests/test_gpu_host.c drivers/adreno740/kmd/src/a740_sched.c drivers/adreno740/kmd/src/dp.c drivers/adreno740/umd/d3d12/fd740_d3d12umd.c -o /tmp/test_gpu && /tmp/test_gpu
       - run: clang-18 -fsanitize=address,undefined -O1 -g -Wall -Wextra -Werror -DADRN_HOST_TEST=1 drivers/adreno740/tests/test_dp_audio_host.c drivers/adreno740/kmd/src/dp.c -o /tmp/test_dp_audio && /tmp/test_dp_audio
@@ -52,6 +53,7 @@ jobs:
         with:
           submodules: recursive
           token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
+          persist-credentials: false
       - name: Locate or install VS ARM64 MSVC tools
         shell: powershell
         run: |
@@ -75,10 +77,11 @@ jobs:
           Write-Host "MSVC ARM64: $msvcDir"
 
       - name: Cache NuGet WDK/SDK packages
-        uses: actions/cache@v4
+        uses: ./.github/scripts/cache
         with:
+          kind: wdk-arm64
           path: C:\wdk_nuget
-          key: wdk-arm64-v1
+          version: ${{ env.MSVC_DIR }}
 
       - name: Install Windows SDK/WDK ARM64 via NuGet
         shell: powershell
@@ -87,11 +90,9 @@ jobs:
           $nugetDir = 'C:\wdk_nuget'
           $kitsDir  = 'C:\winsheng_kits'
           New-Item -ItemType Directory -Force -Path $nugetDir, $kitsDir | Out-Null
-          if (-not (Get-ChildItem $nugetDir -Directory -Filter 'Microsoft.Windows.WDK.ARM64*' -ErrorAction SilentlyContinue)) {
-            foreach ($pkg in @('Microsoft.Windows.SDK.CPP', 'Microsoft.Windows.SDK.CPP.arm64', 'Microsoft.Windows.WDK.ARM64')) {
-              nuget install $pkg -OutputDirectory $nugetDir -NonInteractive
-              if ($LASTEXITCODE -ne 0) { throw "nuget install $pkg failed" }
-            }
+          foreach ($pkg in @('Microsoft.Windows.SDK.CPP', 'Microsoft.Windows.SDK.CPP.arm64', 'Microsoft.Windows.WDK.ARM64')) {
+            nuget install $pkg -OutputDirectory $nugetDir -NonInteractive
+            if ($LASTEXITCODE -ne 0) { throw "nuget install $pkg failed" }
           }
           foreach ($pkgDir in (Get-ChildItem $nugetDir -Directory)) {
             $cDir = Join-Path $pkgDir.FullName 'c'
@@ -255,26 +256,39 @@ jobs:
         with:
           submodules: recursive
           token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
-      - name: Install build tools & llvm-mingw (LLVM 23 ARM64X)
+          persist-credentials: false
+      - name: Install DXVK build tools (LLVM 23 ARM64X)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             make glslang-tools python3 curl xz-utils unzip git
-          curl -fsSL "$LLVM_MINGW_URL" | tar -xJ -C /tmp
-          echo "/tmp/$LLVM_MINGW_DIR/bin" >> "$GITHUB_PATH"
+
+      - name: Resolve upstream commits
+        run: |
+          git clone --depth 1 --branch umd https://github.com/anonymix007/dxvk.git /tmp/dxvk-umd
+      - name: Prepare llvm-mingw and restore unsigned outputs
+        id: umd
+        uses: ./.github/scripts/umd-cache
+        with:
+          repos: |-
+            /tmp/dxvk-umd
+          files: |-
+            out/d3d11-dxvk-arm64x/adreno740_d3d11umd.dll
+            /tmp/build-d3d11-arm64x/adreno740_d3d11umd.dll
 
       - name: Fetch WDK/SDK headers & anonymix007/dxvk@umd
+        if: steps.umd.outputs.hit != 'true'
         run: |
           curl -fsSL https://www.nuget.org/api/v2/package/Microsoft.Windows.WDK.ARM64/10.0.26100.2454 -o /tmp/wdk.zip
           unzip -q -o /tmp/wdk.zip 'c/Include/*' -d /tmp/wdk
           curl -fsSL https://www.nuget.org/api/v2/package/Microsoft.Windows.SDK.CPP/10.0.26100.2454 -o /tmp/sdk.zip
           unzip -q -o /tmp/sdk.zip 'c/Include/*' -d /tmp/wdk
 
-          git clone --depth 1 --branch umd https://github.com/anonymix007/dxvk.git /tmp/dxvk-umd
           git -C /tmp/dxvk-umd submodule update --init --recursive --depth 1 include/vulkan include/spirv subprojects/dxbc-spirv
           python3 "$GITHUB_WORKSPACE/drivers/adreno740/umd/d3d11/apply_dxvk_adreno740.py" /tmp/dxvk-umd
 
       - name: Cross-compile adreno740_d3d11umd.dll (ARM64X Global Pure-DXVK + 7 Iris Video Profiles)
+        if: steps.umd.outputs.hit != 'true'
         run: |
           WDK_INC=$(ls -d /tmp/wdk/c/Include/* | head -n 1)
           make -C "$GITHUB_WORKSPACE/drivers/adreno740/umd/d3d11" -j"$(nproc)" \
@@ -290,6 +304,8 @@ jobs:
             "$GITHUB_WORKSPACE/out/d3d11-dxvk-arm64x/adreno740_d3d11umd.dll"
           ls -lh "$GITHUB_WORKSPACE/out/d3d11-dxvk-arm64x/"
 
+      - name: Verify DXVK DLL
+        run: |
           python3 - "$GITHUB_WORKSPACE/out/d3d11-dxvk-arm64x/adreno740_d3d11umd.dll" \
                     "/tmp/build-d3d11-arm64x/adreno740_d3d11umd.dll" << 'VERIFY_DXVK_ARM64X'
           import re, subprocess, sys
@@ -363,26 +379,38 @@ jobs:
         with:
           submodules: recursive
           token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
-      - name: Install build tools & llvm-mingw (i686 WOW64)
+          persist-credentials: false
+      - name: Install DXVK build tools (i686 WOW64)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             make glslang-tools python3 curl xz-utils unzip git
-          curl -fsSL "$LLVM_MINGW_URL" | tar -xJ -C /tmp
-          echo "/tmp/$LLVM_MINGW_DIR/bin" >> "$GITHUB_PATH"
+
+      - name: Resolve upstream commits
+        run: |
+          git clone --depth 1 --branch umd https://github.com/anonymix007/dxvk.git /tmp/dxvk-umd
+      - name: Prepare llvm-mingw and restore unsigned outputs
+        id: umd
+        uses: ./.github/scripts/umd-cache
+        with:
+          repos: |-
+            /tmp/dxvk-umd
+          files: |-
+            out/d3d11-dxvk-x86-wow64/adreno740_d3d11umd_x86.dll
 
       - name: Fetch WDK/SDK headers & anonymix007/dxvk@umd
+        if: steps.umd.outputs.hit != 'true'
         run: |
           curl -fsSL https://www.nuget.org/api/v2/package/Microsoft.Windows.WDK.ARM64/10.0.26100.2454 -o /tmp/wdk.zip
           unzip -q -o /tmp/wdk.zip 'c/Include/*' -d /tmp/wdk
           curl -fsSL https://www.nuget.org/api/v2/package/Microsoft.Windows.SDK.CPP/10.0.26100.2454 -o /tmp/sdk.zip
           unzip -q -o /tmp/sdk.zip 'c/Include/*' -d /tmp/wdk
 
-          git clone --depth 1 --branch umd https://github.com/anonymix007/dxvk.git /tmp/dxvk-umd
           git -C /tmp/dxvk-umd submodule update --init --recursive --depth 1 include/vulkan include/spirv subprojects/dxbc-spirv
           python3 "$GITHUB_WORKSPACE/drivers/adreno740/umd/d3d11/apply_dxvk_adreno740.py" /tmp/dxvk-umd
 
       - name: Cross-compile adreno740_d3d11umd_x86.dll (32-bit x86 WOW64 Global Pure-DXVK)
+        if: steps.umd.outputs.hit != 'true'
         run: |
           WDK_INC=$(ls -d /tmp/wdk/c/Include/* | head -n 1)
           make -C "$GITHUB_WORKSPACE/drivers/adreno740/umd/d3d11" -j"$(nproc)" \
@@ -398,6 +426,8 @@ jobs:
             "$GITHUB_WORKSPACE/out/d3d11-dxvk-x86-wow64/adreno740_d3d11umd_x86.dll"
           ls -lh "$GITHUB_WORKSPACE/out/d3d11-dxvk-x86-wow64/"
 
+      - name: Verify DXVK DLL
+        run: |
           python3 - "$GITHUB_WORKSPACE/out/d3d11-dxvk-x86-wow64/adreno740_d3d11umd_x86.dll" << 'VERIFY_DXVK_X86'
           import re, subprocess, sys
           path = sys.argv[1]
@@ -446,19 +476,33 @@ jobs:
         with:
           submodules: recursive
           token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
-      - name: Install Meson, Ninja & llvm-mingw (LLVM 23 ARM64X)
+          persist-credentials: false
+      - name: Install Mesa build tools (LLVM 23 ARM64X)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             python3-pip ninja-build python3-mako python3-yaml python3-packaging \
             bison flex pkg-config glslang-tools curl xz-utils unzip git
           pip3 install --break-system-packages 'meson>=1.5.0'
-          curl -fsSL "$LLVM_MINGW_URL" | tar -xJ -C /tmp
-          echo "/tmp/$LLVM_MINGW_DIR/bin" >> "$GITHUB_PATH"
 
-      - name: Clone Mesa 27.0 (3b45ed48) & apply Adreno 740 Turnip Vulkan 1.4 + Zink OpenGL 4.6 overlay
+      - name: Resolve upstream commits
         run: |
           git clone --depth 1 https://github.com/microsoft/DirectX-Headers.git /tmp/DirectX-Headers
+      - name: Prepare llvm-mingw and restore unsigned outputs
+        id: umd
+        uses: ./.github/scripts/umd-cache
+        with:
+          repos: |-
+            /tmp/DirectX-Headers
+          files: |-
+            out/mesa-arm64x/vulkan_freedreno.dll
+            out/mesa-arm64x/adreno740_ogl_zink.dll
+            out/mesa-arm64x/adreno740_ogl_freedreno.dll
+            /tmp/mesa27/build-turnip27-arm64x/src/freedreno/vulkan/freedreno_icd.aarch64.json
+
+      - name: Clone Mesa 27.0 (3b45ed48) & apply Adreno 740 Turnip Vulkan 1.4 + Zink OpenGL 4.6 overlay
+        if: steps.umd.outputs.hit != 'true'
+        run: |
           curl -fsSL https://www.nuget.org/api/v2/package/Microsoft.Windows.WDK.ARM64/10.0.26100.2454 -o /tmp/wdk.zip
           unzip -q -o /tmp/wdk.zip 'c/Include/*' -d /tmp/wdk
           curl -fsSL https://www.nuget.org/api/v2/package/Microsoft.Windows.SDK.CPP/10.0.26100.2454 -o /tmp/sdk.zip
@@ -503,6 +547,7 @@ jobs:
           python3 "$GITHUB_WORKSPACE/drivers/adreno740/umd/mesa_overlay/apply_freedreno_ogl.py" /tmp/mesa27-fd adreno740_ogl_freedreno
 
       - name: Cross-compile Mesa 27.0 Turnip Vulkan 1.4 & Zink OpenGL 4.6 WGL (ARM64X zero-translation fat DLLs)
+        if: steps.umd.outputs.hit != 'true'
         run: |
           cat > /tmp/arm64x-clang << 'EOF'
           #!/bin/sh
@@ -622,6 +667,9 @@ jobs:
           cp -v /tmp/mesa27/build-turnip27-arm64x/src/freedreno/vulkan/vulkan_freedreno.dll "$GITHUB_WORKSPACE/out/mesa-arm64x/vulkan_freedreno.dll"
           cp -v /tmp/mesa27/build-zink27-arm64x/src/gallium/targets/wgl/adreno740_ogl_zink.dll "$GITHUB_WORKSPACE/out/mesa-arm64x/adreno740_ogl_zink.dll"
           cp -v /tmp/mesa27-fd/build-freedreno27-arm64x/src/gallium/targets/wgl/adreno740_ogl_freedreno.dll "$GITHUB_WORKSPACE/out/mesa-arm64x/adreno740_ogl_freedreno.dll"
+
+      - name: Build and verify dispatcher, ICD manifest and Mesa DLLs
+        run: |
           # 4) Zero-reboot OpenGL WGL ICD Dispatcher (ARM64X -> selects Zink or Native Freedreno per process)
           python3 "$GITHUB_WORKSPACE/drivers/adreno740/umd/mesa_overlay/build_ogl_dispatch.py" arm64x "$GITHUB_WORKSPACE/out/mesa-arm64x"
           python3 - /tmp/mesa27/build-turnip27-arm64x/src/freedreno/vulkan/freedreno_icd.aarch64.json "$GITHUB_WORKSPACE/out/mesa-arm64x/freedreno_icd.aarch64.json" << 'FIX_JSON'
@@ -792,19 +840,33 @@ jobs:
         with:
           submodules: recursive
           token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
-      - name: Install Meson, Ninja & llvm-mingw (i686 WOW64)
+          persist-credentials: false
+      - name: Install Mesa build tools (i686 WOW64)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             python3-pip ninja-build python3-mako python3-yaml python3-packaging \
             bison flex pkg-config glslang-tools curl xz-utils unzip git
           pip3 install --break-system-packages 'meson>=1.5.0'
-          curl -fsSL "$LLVM_MINGW_URL" | tar -xJ -C /tmp
-          echo "/tmp/$LLVM_MINGW_DIR/bin" >> "$GITHUB_PATH"
 
-      - name: Clone Mesa 27.0 (3b45ed48) & apply Adreno 740 WOW64 overlay
+      - name: Resolve upstream commits
         run: |
           git clone --depth 1 https://github.com/microsoft/DirectX-Headers.git /tmp/DirectX-Headers
+      - name: Prepare llvm-mingw and restore unsigned outputs
+        id: umd
+        uses: ./.github/scripts/umd-cache
+        with:
+          repos: |-
+            /tmp/DirectX-Headers
+          files: |-
+            out/mesa-x86-wow64/vulkan_freedreno_x86.dll
+            out/mesa-x86-wow64/adreno740_ogl_zink_x86.dll
+            out/mesa-x86-wow64/adreno740_ogl_freedreno_x86.dll
+            /tmp/mesa27/build-turnip27-x86/src/freedreno/vulkan/freedreno_icd.i686.json
+
+      - name: Clone Mesa 27.0 (3b45ed48) & apply Adreno 740 WOW64 overlay
+        if: steps.umd.outputs.hit != 'true'
+        run: |
           curl -fsSL https://www.nuget.org/api/v2/package/Microsoft.Windows.WDK.ARM64/10.0.26100.2454 -o /tmp/wdk.zip
           unzip -q -o /tmp/wdk.zip 'c/Include/*' -d /tmp/wdk
           curl -fsSL https://www.nuget.org/api/v2/package/Microsoft.Windows.SDK.CPP/10.0.26100.2454 -o /tmp/sdk.zip
@@ -849,6 +911,7 @@ jobs:
           python3 "$GITHUB_WORKSPACE/drivers/adreno740/umd/mesa_overlay/apply_freedreno_ogl.py" /tmp/mesa27-fd adreno740_ogl_freedreno_x86
 
       - name: Cross-compile 32-bit x86 WOW64 Mesa 27.0 Turnip Vulkan 1.4 & Zink OpenGL 4.6 WGL
+        if: steps.umd.outputs.hit != 'true'
         run: |
           cat > /tmp/x86-mingw.ini << 'EOF'
           [binaries]
@@ -920,6 +983,9 @@ jobs:
           cp -v /tmp/mesa27/build-turnip27-x86/src/freedreno/vulkan/vulkan_freedreno.dll "$GITHUB_WORKSPACE/out/mesa-x86-wow64/vulkan_freedreno_x86.dll"
           cp -v /tmp/mesa27/build-zink27-x86/src/gallium/targets/wgl/adreno740_ogl_zink_x86.dll "$GITHUB_WORKSPACE/out/mesa-x86-wow64/adreno740_ogl_zink_x86.dll"
           cp -v /tmp/mesa27-fd/build-freedreno27-x86/src/gallium/targets/wgl/adreno740_ogl_freedreno_x86.dll "$GITHUB_WORKSPACE/out/mesa-x86-wow64/adreno740_ogl_freedreno_x86.dll"
+
+      - name: Build and verify dispatcher, ICD manifest and Mesa DLLs
+        run: |
           # 4) Zero-reboot OpenGL WGL ICD Dispatcher (x86 WOW64 -> selects Zink or Native Freedreno per process)
           python3 "$GITHUB_WORKSPACE/drivers/adreno740/umd/mesa_overlay/build_ogl_dispatch.py" x86 "$GITHUB_WORKSPACE/out/mesa-x86-wow64"
           python3 - /tmp/mesa27/build-turnip27-x86/src/freedreno/vulkan/freedreno_icd.i686.json "$GITHUB_WORKSPACE/out/mesa-x86-wow64/freedreno_icd.x86.json" << 'FIX_JSON'
@@ -996,23 +1062,34 @@ jobs:
         with:
           submodules: recursive
           token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
-      - name: Install Meson, Ninja, glslang & llvm-mingw (LLVM 23 ARM64X)
+          persist-credentials: false
+      - name: Install vkd3d build tools (LLVM 23 ARM64X)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             python3-pip ninja-build glslang-tools pkg-config curl xz-utils unzip git
           pip3 install --break-system-packages 'meson>=1.5.0'
-          curl -fsSL "$LLVM_MINGW_URL" | tar -xJ -C /tmp
-          echo "/tmp/$LLVM_MINGW_DIR/bin" >> "$GITHUB_PATH"
+
+      - name: Resolve upstream commits
+        run: |
+          git clone --depth 1 --branch wingpu https://github.com/Droid-VM/vkd3d-proton.git /tmp/vkd3d-proton
+      - name: Prepare llvm-mingw and restore unsigned outputs
+        id: umd
+        uses: ./.github/scripts/umd-cache
+        with:
+          repos: |-
+            /tmp/vkd3d-proton
+          files: |-
+            out/d3d12-arm64x/adreno740_d3d12umd.dll
 
       - name: Fetch WDK/SDK headers & cross-compile static vkd3d-proton (ARM64X)
+        if: steps.umd.outputs.hit != 'true'
         run: |
           curl -fsSL https://www.nuget.org/api/v2/package/Microsoft.Windows.WDK.ARM64/10.0.26100.2454 -o /tmp/wdk.zip
           unzip -q -o /tmp/wdk.zip 'c/Include/*' -d /tmp/wdk
           curl -fsSL https://www.nuget.org/api/v2/package/Microsoft.Windows.SDK.CPP/10.0.26100.2454 -o /tmp/sdk.zip
           unzip -q -o /tmp/sdk.zip 'c/Include/*' -d /tmp/wdk
 
-          git clone --depth 1 --branch wingpu https://github.com/Droid-VM/vkd3d-proton.git /tmp/vkd3d-proton
           git -C /tmp/vkd3d-proton submodule update --init --depth 1 khronos/SPIRV-Headers khronos/Vulkan-Headers
           rm -rf /tmp/vkd3d-proton/subprojects/dxil-spirv
           git init /tmp/vkd3d-proton/subprojects/dxil-spirv
@@ -1105,6 +1182,7 @@ jobs:
           ninja -C build-arm64x -j"$(nproc)"
 
       - name: Compile & link adreno740_d3d12umd.dll (ARM64X Global vkd3d-proton WDDM UMD)
+        if: steps.umd.outputs.hit != 'true'
         run: |
           WDK_INC=$(ls -d /tmp/wdk/c/Include/* | head -n 1)
           mkdir -p "$GITHUB_WORKSPACE/out/d3d12-arm64x" /tmp/d12_obj
@@ -1133,6 +1211,8 @@ jobs:
 
           ls -lh "$GITHUB_WORKSPACE/out/d3d12-arm64x/adreno740_d3d12umd.dll"
 
+      - name: Verify vkd3d DLL
+        run: |
           python3 - "$GITHUB_WORKSPACE/out/d3d12-arm64x/adreno740_d3d12umd.dll" << 'VERIFY_D3D12'
           import re, subprocess, sys
           path = sys.argv[1]
@@ -1189,23 +1269,34 @@ jobs:
         with:
           submodules: recursive
           token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
-      - name: Install Meson, Ninja, glslang & llvm-mingw (i686 WOW64)
+          persist-credentials: false
+      - name: Install vkd3d build tools (i686 WOW64)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             python3-pip ninja-build glslang-tools pkg-config curl xz-utils unzip git
           pip3 install --break-system-packages 'meson>=1.5.0'
-          curl -fsSL "$LLVM_MINGW_URL" | tar -xJ -C /tmp
-          echo "/tmp/$LLVM_MINGW_DIR/bin" >> "$GITHUB_PATH"
+
+      - name: Resolve upstream commits
+        run: |
+          git clone --depth 1 --branch wingpu https://github.com/Droid-VM/vkd3d-proton.git /tmp/vkd3d-proton
+      - name: Prepare llvm-mingw and restore unsigned outputs
+        id: umd
+        uses: ./.github/scripts/umd-cache
+        with:
+          repos: |-
+            /tmp/vkd3d-proton
+          files: |-
+            out/d3d12-x86-wow64/adreno740_d3d12umd_x86.dll
 
       - name: Fetch WDK/SDK headers & cross-compile static vkd3d-proton (32-bit x86 WOW64)
+        if: steps.umd.outputs.hit != 'true'
         run: |
           curl -fsSL https://www.nuget.org/api/v2/package/Microsoft.Windows.WDK.ARM64/10.0.26100.2454 -o /tmp/wdk.zip
           unzip -q -o /tmp/wdk.zip 'c/Include/*' -d /tmp/wdk
           curl -fsSL https://www.nuget.org/api/v2/package/Microsoft.Windows.SDK.CPP/10.0.26100.2454 -o /tmp/sdk.zip
           unzip -q -o /tmp/sdk.zip 'c/Include/*' -d /tmp/wdk
 
-          git clone --depth 1 --branch wingpu https://github.com/Droid-VM/vkd3d-proton.git /tmp/vkd3d-proton
           git -C /tmp/vkd3d-proton submodule update --init --depth 1 khronos/SPIRV-Headers khronos/Vulkan-Headers
           rm -rf /tmp/vkd3d-proton/subprojects/dxil-spirv
           git init /tmp/vkd3d-proton/subprojects/dxil-spirv
@@ -1246,6 +1337,7 @@ jobs:
           ninja -C build-x86 -j"$(nproc)"
 
       - name: Compile & link adreno740_d3d12umd_x86.dll (32-bit x86 WOW64 Global vkd3d-proton)
+        if: steps.umd.outputs.hit != 'true'
         run: |
           WDK_INC=$(ls -d /tmp/wdk/c/Include/* | head -n 1)
           mkdir -p "$GITHUB_WORKSPACE/out/d3d12-x86-wow64" /tmp/d12_obj_x86
@@ -1276,6 +1368,8 @@ jobs:
 
           ls -lh "$GITHUB_WORKSPACE/out/d3d12-x86-wow64/adreno740_d3d12umd_x86.dll"
 
+      - name: Verify vkd3d DLL
+        run: |
           python3 - "$GITHUB_WORKSPACE/out/d3d12-x86-wow64/adreno740_d3d12umd_x86.dll" << 'VERIFY_D3D12_X86'
           import re, subprocess, sys
           path = sys.argv[1]
@@ -1311,21 +1405,35 @@ jobs:
         with:
           submodules: recursive
           token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
-      - name: Install llvm-mingw (ARM64X) & cmake/ninja
+          persist-credentials: false
+      - name: Install OpenCL build tools (ARM64X)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends make cmake ninja-build curl xz-utils git python3
-          curl -fsSL "$LLVM_MINGW_URL" | tar -xJ -C /tmp
-          echo "/tmp/$LLVM_MINGW_DIR/bin" >> "$GITHUB_PATH"
+      - name: Resolve upstream commits
+        run: |
+          git clone --depth 1 https://github.com/KhronosGroup/OpenCL-Headers.git /tmp/OpenCL-Headers
+          git clone --depth 1 https://github.com/KhronosGroup/OpenCL-ICD-Loader.git /tmp/OpenCL-ICD-Loader
+      - name: Prepare llvm-mingw and restore unsigned outputs
+        id: umd
+        uses: ./.github/scripts/umd-cache
+        with:
+          repos: |-
+            /tmp/OpenCL-Headers
+            /tmp/OpenCL-ICD-Loader
+          files: |-
+            out/opencl-arm64x/adreno740_opencl.dll
+            out/opencl-arm64x/OpenCL.dll
+
       - name: Cross-compile adreno740_opencl.dll (ARM64X Native OpenCL ICD, zero Vulkan)
+        if: steps.umd.outputs.hit != 'true'
         run: |
           mkdir -p out/opencl-arm64x
           make -C drivers/adreno740/umd/opencl arm64x OUT_DIR="$GITHUB_WORKSPACE/out/opencl-arm64x"
           ls -lh out/opencl-arm64x/adreno740_opencl.dll
       - name: Cross-compile Khronos OpenCL.dll ICD Loader (ARM64X)
+        if: steps.umd.outputs.hit != 'true'
         run: |
-          git clone --depth 1 https://github.com/KhronosGroup/OpenCL-Headers.git /tmp/OpenCL-Headers
-          git clone --depth 1 https://github.com/KhronosGroup/OpenCL-ICD-Loader.git /tmp/OpenCL-ICD-Loader
           cat > /tmp/arm64x-opencl-tc.cmake << 'EOF'
           set(CMAKE_SYSTEM_NAME Windows)
           set(CMAKE_SYSTEM_PROCESSOR ARM64)
@@ -1378,21 +1486,35 @@ jobs:
         with:
           submodules: recursive
           token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
-      - name: Install llvm-mingw (i686) & cmake/ninja
+          persist-credentials: false
+      - name: Install OpenCL build tools (i686)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends make cmake ninja-build curl xz-utils git python3
-          curl -fsSL "$LLVM_MINGW_URL" | tar -xJ -C /tmp
-          echo "/tmp/$LLVM_MINGW_DIR/bin" >> "$GITHUB_PATH"
+      - name: Resolve upstream commits
+        run: |
+          git clone --depth 1 https://github.com/KhronosGroup/OpenCL-Headers.git /tmp/OpenCL-Headers
+          git clone --depth 1 https://github.com/KhronosGroup/OpenCL-ICD-Loader.git /tmp/OpenCL-ICD-Loader
+      - name: Prepare llvm-mingw and restore unsigned outputs
+        id: umd
+        uses: ./.github/scripts/umd-cache
+        with:
+          repos: |-
+            /tmp/OpenCL-Headers
+            /tmp/OpenCL-ICD-Loader
+          files: |-
+            out/opencl-x86-wow64/adreno740_opencl_x86.dll
+            out/opencl-x86-wow64/OpenCL_x86.dll
+
       - name: Cross-compile adreno740_opencl_x86.dll (x86 WOW64 Native OpenCL ICD)
+        if: steps.umd.outputs.hit != 'true'
         run: |
           mkdir -p out/opencl-x86-wow64
           make -C drivers/adreno740/umd/opencl x86 OUT_DIR="$GITHUB_WORKSPACE/out/opencl-x86-wow64"
           ls -lh out/opencl-x86-wow64/adreno740_opencl_x86.dll
       - name: Cross-compile Khronos OpenCL_x86.dll ICD Loader (x86 WOW64)
+        if: steps.umd.outputs.hit != 'true'
         run: |
-          git clone --depth 1 https://github.com/KhronosGroup/OpenCL-Headers.git /tmp/OpenCL-Headers
-          git clone --depth 1 https://github.com/KhronosGroup/OpenCL-ICD-Loader.git /tmp/OpenCL-ICD-Loader
           cat > /tmp/x86-opencl-tc.cmake << 'EOF'
           set(CMAKE_SYSTEM_NAME Windows)
           set(CMAKE_SYSTEM_PROCESSOR i686)

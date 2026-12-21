@@ -1,0 +1,83 @@
+name: Exact build cache
+description: Scope downloads and unsigned outputs to the checked-out build inputs
+inputs:
+  kind:
+    description: Cache purpose and target
+    required: true
+  path:
+    description: Cache paths, one per line
+    required: true
+  repos:
+    description: Additional upstream checkouts, one per line
+    default: ''
+  version:
+    description: Additional toolchain identity
+    default: ''
+  files:
+    description: Require an exact hit and all listed regular files before reusing outputs
+    default: 'false'
+outputs:
+  hit:
+    description: Complete exact match
+    value: ${{ steps.check.outputs.hit }}
+runs:
+  using: composite
+  steps:
+    - id: key
+      shell: bash
+      env:
+        KIND: ${{ inputs.kind }}
+        VERSION: ${{ inputs.version }}
+        CACHE_PATHS: ${{ inputs.path }}
+        REPOS: ${{ inputs.repos }}
+      run: |
+        # Tree IDs cover workflow flags and scripts. Gitlinks pin entire nested
+        # trees, including their own gitlinks. Ignore unrelated docs-only edits.
+        manifest=$(mktemp)
+        trap 'rm -f "$manifest"' EXIT
+        {
+          git ls-tree HEAD .github .gitmodules scripts drivers kit tools components.toml
+          git ls-tree -r HEAD | awk '$1 == "160000"'
+          printf '%s\n' "$VERSION" "$CACHE_PATHS"
+          while IFS= read -r repo; do
+            if [[ -n "$repo" ]]; then git -C "$repo" rev-parse --verify HEAD; fi
+          done <<< "$REPOS"
+        } > "$manifest"
+        digest=$(sha256sum "$manifest" | cut -d' ' -f1)
+        echo "key=sheng-$RUNNER_OS-$RUNNER_ARCH-$KIND-$digest" >> "$GITHUB_OUTPUT"
+
+    - id: restore
+      if: github.event_name == 'pull_request'
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ steps.key.outputs.key }}
+
+    # Save only in the successful job's post step, after all verification.
+    - id: cache
+      if: github.event_name != 'pull_request'
+      uses: actions/cache@v4
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ steps.key.outputs.key }}
+
+    - id: check
+      shell: bash
+      env:
+        EXACT: ${{ steps.restore.outputs.cache-hit || steps.cache.outputs.cache-hit }}
+        FILES: ${{ inputs.files }}
+        PATHS: ${{ inputs.path }}
+      run: |
+        hit=false
+        if [[ "$EXACT" == true ]]; then hit=true; fi
+        if [[ "$FILES" == true ]]; then
+          while IFS= read -r file; do
+            [[ -z "$file" || ( -f "$file" && -s "$file" && ! -L "$file" ) ]] || hit=false
+          done <<< "$PATHS"
+          if [[ "$hit" != true ]]; then
+            while IFS= read -r file; do
+              if [[ -n "$file" ]]; then rm -f -- "$file"; fi
+            done <<< "$PATHS"
+          fi
+        fi
+        echo "hit=$hit" >> "$GITHUB_OUTPUT"

@@ -1,0 +1,50 @@
+name: Prepare Adreno cross-build
+description: Share the LLVM archive and restore only the unsigned files needed by verification
+inputs:
+  repos:
+    description: Resolved moving upstream checkouts
+    required: true
+  files:
+    description: Explicit list of unsigned build products
+    required: true
+outputs:
+  hit:
+    description: All requested products restored
+    value: ${{ steps.products.outputs.hit }}
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/scripts/cache
+      with:
+        kind: llvm-mingw-${{ env.LLVM_MINGW_TAG }}
+        path: /tmp/llvm-mingw.tar.xz
+        version: ${{ env.LLVM_MINGW_URL }}
+        files: 'true'
+    - id: tools
+      shell: bash
+      run: |
+        archive=/tmp/llvm-mingw.tar.xz
+        if [[ ! -s "$archive" ]] || ! tar -xJf "$archive" -C /tmp; then
+          curl -fsSL --retry 3 "$LLVM_MINGW_URL" -o "$archive"
+          tar -xJf "$archive" -C /tmp
+        fi
+        echo "/tmp/$LLVM_MINGW_DIR/bin" >> "$GITHUB_PATH"
+        manifest=$(mktemp)
+        trap 'rm -f "$manifest"' EXIT
+        {
+          sha256sum "$archive"
+          printf '%s\n' "$LLVM_MINGW_TAG" "$MESA27_COMMIT"
+          dpkg-query -W | grep -E '^(glslang-tools|bison|flex|python3|make|ninja-build|cmake)[[:space:]]'
+          if command -v meson >/dev/null; then meson --version; fi
+          if command -v cmake >/dev/null; then cmake --version; fi
+        } > "$manifest"
+        digest=$(sha256sum "$manifest" | cut -d' ' -f1)
+        echo "digest=$digest" >> "$GITHUB_OUTPUT"
+    - id: products
+      uses: ./.github/scripts/cache
+      with:
+        kind: ubuntu-24.04-${{ github.job }}-${{ env.LLVM_MINGW_TAG }}
+        path: ${{ inputs.files }}
+        files: 'true'
+        repos: ${{ inputs.repos }}
+        version: ${{ steps.tools.outputs.digest }}
