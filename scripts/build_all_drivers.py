@@ -36,7 +36,7 @@ DRIVERS = [
     ("ShengKeys", ["src/ShengKeys.c"], ["hidclass.sys:HidRegisterMinidriver"]),
     ("QcomBt7850", ["src/QcomBt7850.c"], ["ntoskrnl.exe:KeGetCurrentThread,KeSetPriorityThread"]),
     ("WinShengFpc", ["src/WinShengFpc.c", "src/QteeFpc.c", "src/QcomRpmh.c"],
-     ["ntoskrnl.exe:ZwSetInformationFile,RtlFreeUnicodeString,IoRegisterDeviceInterface,IoSetDeviceInterfaceState,ZwWaitForSingleObject"]),
+     ["ntoskrnl.exe:ZwSetInformationFile,RtlFreeUnicodeString,IoRegisterDeviceInterface,IoSetDeviceInterfaceState,ZwWaitForSingleObject,IoCreateSystemThread"]),
     ("QcomSensors", ["src/QcomSensors.c", "src/sns_adsp_hw.c", "src/qcom_adsp/*.c"],
      ["hidclass.sys:HidRegisterMinidriver"]),
     ("QcomIris", ["kmd/QcomIris.c", "src/*.c", "kits/sm8550/*.c", "kits/ArmSmmu4K/*.c"], [
@@ -132,7 +132,7 @@ def user_pe(src, out, engine=False):
         "kernel32": "CreateFileA CreateFileW ReadFile WriteFile DeviceIoControl SetFilePointerEx FlushFileBuffers "
                     "CloseHandle GetStdHandle GetLastError GetCommandLineW ExitProcess GetFileSizeEx "
                     "VirtualAlloc VirtualFree GetModuleHandleW GetProcAddress Sleep LoadLibraryW "
-                    "GetSystemPowerStatus GetProcessHeap HeapAlloc HeapFree",
+                    "GetSystemPowerStatus GetProcessHeap HeapAlloc HeapFree CreateEventW GetOverlappedResult",
         "advapi32": "RegOpenKeyExW RegCreateKeyExW RegQueryValueExW RegSetValueExW RegCloseKey",
     }
     libs = []
