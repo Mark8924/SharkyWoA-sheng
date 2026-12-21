@@ -26,6 +26,15 @@ git clone --recurse-submodules https://github.com/SharkyWoA/SharkyWoA-sheng.git
 - **GPU 与显示**：[Adreno740-KMD](https://github.com/SharkyWoA/Adreno740-KMD)、[Adreno740-UMD-Mesa](https://github.com/SharkyWoA/Adreno740-UMD-Mesa)、[Adreno740-D3D11-DXVK](https://github.com/SharkyWoA/Adreno740-D3D11-DXVK)、[Adreno740-D3D12-VKD3D](https://github.com/SharkyWoA/Adreno740-D3D12-VKD3D)
 - **驱动**：[QcomAudio](https://github.com/SharkyWoA/QcomAudio)、[QcomIris](https://github.com/SharkyWoA/QcomIris)、[QcomCamera](https://github.com/SharkyWoA/QcomCamera)、[QcomPower](https://github.com/SharkyWoA/QcomPower)、[QcomSensors](https://github.com/SharkyWoA/QcomSensors)、[QcomUsb](https://github.com/SharkyWoA/QcomUsb)、[QcomWcn7850](https://github.com/SharkyWoA/QcomWcn7850)、[SM8550Perf](https://github.com/SharkyWoA/SM8550Perf)、[NovatekTouch](https://github.com/SharkyWoA/NovatekTouch)、[NanosicKeyboard](https://github.com/SharkyWoA/NanosicKeyboard)、[FpcFingerprint](https://github.com/SharkyWoA/FpcFingerprint)、[GptGuard](https://github.com/SharkyWoA/GptGuard)
 
+## 指纹触摸唤醒
+
+息屏（Modern Standby）时触摸指纹传感器即可点亮屏幕，并继续完成 Windows Hello 解锁：
+
+- [FpcFingerprint](https://github.com/SharkyWoA/FpcFingerprint) `WinShengFpc` v1.0.50.1+ 运行低功耗 S0ix 监视线程（10 Hz GPIO 轮询、20 ms 去抖、高电平锁存、无 QTEE SMC），检测到触摸后经 `\Callback\ShengFpcWake` 发出通知。
+- [QcomPower](https://github.com/SharkyWoA/QcomPower) `ShengKeys` v2.3.1.0+ 监听该回调，发出与霍尔开盖相同的 HID System Wake Up 脉冲；盖合待定、已生效或物理合盖（非平板模式）时不唤醒。
+
+两个驱动需同时更新。契约见两仓字节一致的 `src/WinShengFpcWakeIpc.h`。
+
 ## 许可证
 
 本项目采用 **GNU Affero General Public License v3.0 或更高版本（`AGPL-3.0-or-later`）** 开源，详见 [LICENSE](LICENSE)。

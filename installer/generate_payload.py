@@ -1640,7 +1640,8 @@ def main() -> int:
         unattend_path.write_text(generate_unattend_xml(args.username, args.password), encoding="utf-8")
         print(f"[OK] Generated {unattend_path} (user='{args.username}', password={'<empty>' if not args.password else '***'})")
 
-    # 2. Discover canonical test-signing cert for offline ROOT + TrustedPublisher trust injection (case-insensitive)
+    # 2. Discover & verify canonical test-signing cert for offline ROOT + TrustedPublisher trust injection
+    canonical_cert_sha256 = "993b12a0dda81fa6da064d64409584b06b8b68f1af5a3d2a8f2fdc6a3541f497"
     cert_sha1, cert_blob_hex = "", ""
     dist_root = repo_root / "dist"
     cert_candidates = (
@@ -1654,8 +1655,19 @@ def main() -> int:
                 f"Inconsistent winsheng_test.cer files under {repo_root / 'dist'}: "
                 f"{len(cert_hashes)} distinct certificates found!"
             )
+        found_sha256 = next(iter(cert_hashes))
+        if found_sha256 != canonical_cert_sha256:
+            raise RuntimeError(
+                f"Untrusted winsheng_test.cer under {repo_root / 'dist'}: "
+                f"sha256={found_sha256} != canonical {canonical_cert_sha256}"
+            )
         cert_sha1, cert_blob_hex = _build_windows_cert_reg_blob(cert_candidates[0])
         print(f"[OK] Offline cert trust prepared: {cert_candidates[0].name} (SHA1={cert_sha1})")
+    elif (dist_root / "drivers").is_dir():
+        raise RuntimeError(
+            f"Missing canonical winsheng_test.cer under {dist_root / 'drivers'}! "
+            "Refusing to generate WinPE payload without offline signing certificate trust."
+        )
 
     flash_uefi = args.flash_uefi
     if flash_uefi == "yes":
