@@ -1208,6 +1208,7 @@ X:\\Windows\\System32\\WinShengGptFix.exe --fix-disk %UFS_DISK% >> "%LOG%" 2>&1
 ping -n 15 127.0.0.1 >nul
 wpeutil reboot
 goto :eof{single_layout_helper_cmd}
+{_PE_GUARD}
 """
     return script.replace("\r\n", "\n").replace("\n", "\r\n")
 
