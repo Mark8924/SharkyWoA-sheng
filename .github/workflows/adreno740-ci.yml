@@ -176,7 +176,7 @@ jobs:
 
           & $link /nologo /DRIVER /SUBSYSTEM:NATIVE,10.00 /ENTRY:DriverEntry /NODEFAULTLIB /INTEGRITYCHECK /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA `
             "/LIBPATH:$kmLib\km\arm64" "/LIBPATH:$msvcLib" `
-            /OUT:"$outDir\Adreno740.sys" $objs ntoskrnl.lib hal.lib displib.lib libcntpr.lib ntstrsafe.lib BufferOverflowFastFailK.lib
+            /OUT:"$outDir\Adreno740.sys" $objs ntoskrnl.lib hal.lib displib.lib libcntpr.lib ntstrsafe.lib aux_klib.lib BufferOverflowFastFailK.lib
           if ($LASTEXITCODE -ne 0) { throw "link Adreno740.sys failed" }
 
           & $cl /nologo /LD /O2 /W3 /I"drivers\adreno740\kmd" /I"$umInc\um" /I"$umInc\shared" /I"$umInc\ucrt" /I"$msvcInc" `
