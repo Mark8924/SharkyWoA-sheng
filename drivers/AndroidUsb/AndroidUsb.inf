@@ -1,0 +1,60 @@
+; WinSheng ARM64 WinUSB driver for Android ADB and Fastboot interfaces.
+;
+; Generic class matches cover ADB (FF/42/01) and Fastboot (FF/42/03) interfaces.
+; Built for Windows 11 ARM64; WinUSB.sys itself is the in-box Microsoft ARM64 driver.
+
+[Version]
+Signature           = "$Windows NT$"
+Class               = AndroidUsbDeviceClass
+ClassGuid           = {3F966BD9-FA04-4EC5-991C-D326973B5128}
+Provider            = %ProviderName%
+CatalogFile.NTarm64 = AndroidUsb.cat
+DriverVer           = 12/16/2026,1.0.0000.00000
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AndroidUsb.inf = 1,,
+
+[ClassInstall32]
+Addreg = AndroidWinUsbClassReg
+
+[AndroidWinUsbClassReg]
+HKR,,,0,%ClassName%
+HKR,,Icon,,-1
+
+[Manufacturer]
+%ProviderName% = WinShengAndroid, NTarm64
+
+[WinShengAndroid.NTarm64]
+; Generic ADB interface class (Android USB class FF, subclass 42, protocol 01)
+%SingleAdbInterface%        = USB_Install, USB\Class_FF&SubClass_42&Prot_01
+%SingleAdbInterface%        = USB_Install, USB\COMPAT_VID_2717&Class_FF&SubClass_42&Prot_01
+%SingleAdbInterface%        = USB_Install, USB\COMPAT_VID_18D1&Class_FF&SubClass_42&Prot_01
+; Generic Fastboot interface class (Android USB class FF, subclass 42, protocol 03)
+%SingleBootLoaderInterface% = USB_Install, USB\Class_FF&SubClass_42&Prot_03
+%SingleBootLoaderInterface% = USB_Install, USB\COMPAT_VID_18D1&Class_FF&SubClass_42&Prot_03
+%SingleBootLoaderInterface% = USB_Install, USB\VID_18D1&PID_D00D
+%SingleBootLoaderInterface% = USB_Install, USB\VID_18D1&PID_D00D&REV_0100
+
+[USB_Install]
+Include = winusb.inf
+Needs   = WINUSB.NT
+
+[USB_Install.Services]
+Include = winusb.inf
+Needs   = WINUSB.NT.Services
+
+[USB_Install.HW]
+AddReg = Dev_AddReg
+
+[Dev_AddReg]
+HKR,,DeviceInterfaceGUIDs,0x10000,"{F72FE0D4-CBCB-407d-8814-9ED673D0DD6B}"
+
+[Strings]
+ProviderName              = "WinSheng Android ADB/Fastboot (ARM64)"
+SingleAdbInterface        = "Android ADB Interface (ARM64)"
+SingleBootLoaderInterface = "Android Bootloader Interface (ARM64)"
+ClassName                 = "Android Device (ARM64 WinUSB)"
+DiskName                  = "WinSheng Android ADB/Fastboot (ARM64)"
