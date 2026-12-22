@@ -1,19 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Unit tests for Issue #70 WinPE GptGuard, 6-LUN audit, and ABL N-7 8192B validation."""
-<<<<<<< HEAD
-=======
 import os
 import re
->>>>>>> 2bc9bea (fix(winpe): keep release verification unchanged)
 import struct
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-<<<<<<< HEAD
-=======
 from unittest.mock import patch
->>>>>>> 2bc9bea (fix(winpe): keep release verification unchanged)
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "installer"))
@@ -51,10 +45,6 @@ class PeGuardTests(unittest.TestCase):
         self.assertIn(":stop_unsafe", cmd)
         self.assertIn("WinShengPeDrivers.cmd", cmd)
 
-<<<<<<< HEAD
-    def test_all_generated_pe_scripts_define_referenced_labels(self):
-        import re
-=======
     def test_all_winpe_labels_and_final_audit(self):
         for mode, esp in (("dual", 30), ("single", 27)):
             args = mode, esp, esp + 1, esp + 2
@@ -87,7 +77,6 @@ class PeGuardTests(unittest.TestCase):
                     self.assertEqual((parent / "winsheng_e2e_stress.flag").exists(), stress == "1")
 
     def test_all_generated_pe_scripts_define_referenced_labels(self):
->>>>>>> 2bc9bea (fix(winpe): keep release verification unchanged)
         scripts = {
             "install-dual": generate_payload.generate_pe_install_cmd("dual", 30, 31, 32, 1),
             "install-single": generate_payload.generate_pe_install_cmd("single", 27, 28, 29, 1),
