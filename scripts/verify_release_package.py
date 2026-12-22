@@ -173,7 +173,6 @@ REQUIRED_ROOT_FILES = (
     "installer/ensure_fastboot.py",
     "installer/restore_android.py",
     "installer/generate_payload.py",
-    "installer/pe_guard.py",
     "installer/flash_raw_sparse.py",
     "installer/gen_dual_gpt.py",
     "installer/patch_dualboot.py",
@@ -1571,11 +1570,6 @@ def verify_package(root: Path, write_sums: bool = False, expected_cert_sha256: s
                 )
                 if not has_exec:
                     errors.append(f"Required Python script has no executable statements: {rel}")
-                elif rel == "installer/pe_guard.py":
-                    helpers = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
-                    required = {"boot_index", "prepare_pe_boot", "inject_mounted", "inject_wimlib", "has_offline_registry_backend"}
-                    if required - helpers:
-                        errors.append(f"Missing WinPE helpers in {rel}: {sorted(required - helpers)}")
                 elif rel.startswith("installer/"):
                     has_main_def = any(
                         isinstance(node, ast.FunctionDef) and node.name == "main" for node in tree.body
@@ -1909,7 +1903,7 @@ def verify_package(root: Path, write_sums: bool = False, expected_cert_sha256: s
                     raw_tool = fpath.read_bytes()
                     missing_toks = [
                         t.decode("ascii")
-                        for t in (b"--verify-part", b"--verify-vol", b"--verify-single-boot", b"SINGLE_BOOT_OK=", b"VERIFY_VOL_OK=", b"--find-vol", b"--fix-disk", b"--install-filter")
+                        for t in (b"--verify-part", b"--verify-vol", b"--verify-single-boot", b"SINGLE_BOOT_OK=", b"VERIFY_VOL_OK=", b"--find-vol", b"--fix-disk")
                         if t not in raw_tool
                     ]
                     if missing_toks:

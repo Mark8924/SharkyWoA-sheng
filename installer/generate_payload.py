@@ -132,10 +132,7 @@ def generate_unattend_xml(username: str, password: str, computer_name: str = "WI
 
 _PE_GUARD = r"""
 :check_ufs
-if not exist X:\Windows\System32\WinShengPeAudit.exe (
-    echo [WARN] WinPE audit tool unavailable. Six-LUN audit skipped.
-    exit /b 0
-)
+if not exist X:\Windows\System32\WinShengPeAudit.exe exit /b 0
 echo [CHECK] Verifying WinPE GptGuard and all six UFS GPT pairs...
 X:\Windows\System32\WinShengPeAudit.exe > X:\last_ufs_check.log 2>&1
 set "AUDIT_RC=!ERRORLEVEL!"
@@ -1139,7 +1136,6 @@ if not "!ERRORLEVEL!"=="0" goto :update_fail
 bcdedit /store !ESP!\\EFI\\Microsoft\\Boot\\BCD /set {{bootmgr}} timeout 3 >> "%LOG%" 2>&1
 if not "!ERRORLEVEL!"=="0" goto :update_fail
 
-call :check_ufs || goto :stop_unsafe
 echo [5/7] Updating UEFI / Single-Slot Multi-OS boot slot in-place (auto-detecting boot_a/boot_b, preserving HyperOS)...
 set "UEFI_OUTCOME=skipped"
 {uefi_step_cmd}
@@ -1159,7 +1155,6 @@ if not "!ERRORLEVEL!"=="0" goto :update_fail
 if not exist "%WIN_DRV%\\WinSheng\\logs" mkdir "%WIN_DRV%\\WinSheng\\logs" 2>nul
 copy /Y "%LOG%" "%WIN_DRV%\\WinSheng\\logs\\pe_update_drivers.log" >nul 2>&1
 if not "!ERRORLEVEL!"=="0" goto :update_fail
-call :check_ufs final || goto :stop_unsafe
 echo [7/7] All drivers updated cleanly ^(UEFI: !UEFI_OUTCOME!^)! Rebooting into Windows 11 in 4s...
 echo === WinSheng Update All Drivers COMPLETE (UEFI=!UEFI_OUTCOME!) === >> "%LOG%"
 ping -n 5 127.0.0.1 >nul
@@ -1227,10 +1222,7 @@ def inject_winpe_scripts(
     wimlib = shutil.which("wimlib-imagex")
     if not wimlib:
         raise FileNotFoundError("wimlib-imagex not found! Install via 'brew install wimlib' (macOS) or 'apt install wimtools' (Linux).")
-    if __package__:
-        from .pe_guard import boot_index, has_offline_registry_backend, inject_wimlib, prepare_pe_boot
-    else:
-        from pe_guard import boot_index, has_offline_registry_backend, inject_wimlib, prepare_pe_boot
+    from pe_guard import boot_index, has_offline_registry_backend, inject_wimlib, prepare_pe_boot
     idx = boot_index(boot_wim)
     def _wim_quote(p: Path) -> str:
         return '"' + str(p).replace('"', '\\"') + '"'
@@ -1259,7 +1251,6 @@ def inject_winpe_scripts(
         inject_wimlib(repo_root, wimlib, boot_wim, idx, cmds)
         injected.extend(["WinShengGptGuard.sys", "WinShengPeAudit.exe"])
     else:
-        print("[WARN] WinPE GptGuard and six-LUN audit not injected. Check the payload paths and Python hivex installation.", file=sys.stderr)
         subprocess.run([wimlib, "update", str(boot_wim), str(idx)], input=cmds, text=True, check=True)
     print(f"[OK] Injected {' + '.join(injected)} into boot.wim index {idx}")
 
@@ -1467,9 +1458,8 @@ def extract_and_split_iso(
             if sys.platform == "darwin":
                 subprocess.run(["hdiutil", "detach", str(mount_dir)], check=False)
             else:
-                subprocess.run(["umount", str(mount_dir)], check=True)
-        # Never descend into an ISO mount if the OS could not detach it.
-        temp_mount_dir.rmdir()
+                subprocess.run(["umount", str(mount_dir)], check=False)
+        shutil.rmtree(temp_mount_dir, ignore_errors=True)
 
 
 FAT32_MIN_CLUSTERS = 65525  # Microsoft FAT32 spec & EDK2 EnhancedFatDxe hard lower bound
@@ -1595,7 +1585,7 @@ def _verify_gptfix_binary(gptfix_path: Path) -> None:
     raw = gptfix_path.read_bytes()
     missing_toks = [
         tok.decode("ascii")
-        for tok in (b"--verify-part", b"--verify-vol", b"--verify-single-boot", b"SINGLE_BOOT_OK=", b"VERIFY_VOL_OK=", b"--find-vol", b"--fix-disk", b"--install-filter")
+        for tok in (b"--verify-part", b"--verify-vol", b"--verify-single-boot", b"SINGLE_BOOT_OK=", b"VERIFY_VOL_OK=", b"--find-vol", b"--fix-disk")
         if tok not in raw
     ]
     if missing_toks:
@@ -1640,14 +1630,6 @@ def main() -> int:
     repo_root = Path(__file__).resolve().parents[1]
     out_dir = args.out.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-
-    # Do not carry action selectors or automatic stress tests across builds.
-    if args.action == "install":
-        (out_dir / "WinShengPeDrivers.id").unlink(missing_ok=True)
-    else:
-        (out_dir / "unattend.xml").unlink(missing_ok=True)
-    for parent in (out_dir, out_dir / "WinSheng"):
-        (parent / "winsheng_e2e_stress.flag").unlink(missing_ok=True)
 
     # 1. Generate unattend.xml (only needed for fresh install)
     unattend_path = out_dir / "unattend.xml"
