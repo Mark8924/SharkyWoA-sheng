@@ -517,8 +517,10 @@ try {
     #    The deferred /install runs in a detached Win32_Process right after all steps & logs finish.
     Write-Step "[3/6] Installing/upgrading all signed ARM64 drivers via pnputil..."
     $allInfs = @(Get-ChildItem -LiteralPath 'C:\WinSheng\drivers' -Recurse -Filter '*.inf' -File | Sort-Object FullName)
+    if (-not $allInfs.Count) { throw 'No staged driver INFs found after copying the package.' }
     $gpuInfs = @($allInfs | Where-Object { $_.Name -ieq 'Adreno740.inf' })
     $otherInfs = @($allInfs | Where-Object { $_.Name -ine 'Adreno740.inf' })
+    if ($gpuInfs.Count -gt 1) { throw "Ambiguous Adreno740 driver package" }
     $deferredGpuInf = $null
 
     foreach ($inf in $otherInfs) {
@@ -550,7 +552,7 @@ try {
         } catch {}
         $boundVer = $null
         try {
-            $gpuDev = Get-CimInstance Win32_PnPSignedDriver -ErrorAction SilentlyContinue | Where-Object { $_.DeviceName -eq 'Adreno 740' } | Select-Object -First 1
+            $gpuDev = Get-CimInstance Win32_PnPSignedDriver -ErrorAction SilentlyContinue | Where-Object { $_.DeviceID -match '^ACPI\\(?:QCOM|SHENG)0740\\' } | Select-Object -First 1
             if ($gpuDev -and $gpuDev.DriverVersion) { $boundVer = ([string]$gpuDev.DriverVersion).Trim() }
         } catch {}
         $prevEap = $ErrorActionPreference
@@ -562,6 +564,7 @@ try {
             $ErrorActionPreference = $prevEap
         }
         if ($rc -eq 0 -or $rc -eq 259 -or $rc -eq 3010) {
+            if ($rc -eq 3010) { $needsReboot = $true }
             if ($infVer -and $boundVer -and ($infVer -eq $boundVer)) {
                 $drvUpToDate++
                 Write-Host ("[OK]     {0} (already up to date: {1})" -f $rel, $boundVer)
@@ -578,7 +581,12 @@ try {
     }
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
-    try { & pnputil /scan-devices 2>&1 | Out-Null } finally { $ErrorActionPreference = $prevEap }
+    try {
+        & pnputil /scan-devices 2>&1 | Out-Null
+        $scanRc = $LASTEXITCODE
+        if ($scanRc -eq 3010) { $needsReboot = $true }
+        elseif ($scanRc -ne 0) { $drvFailed += "pnputil /scan-devices (rc=$scanRc)" }
+    } finally { $ErrorActionPreference = $prevEap }
     Write-Host ("[DRV] Summary: installed={0}, upToDate={1}, pendingReboot={2}, failed={3}" -f $drvInstalled, $drvUpToDate, $drvReboot, $drvFailed.Count)
 
     # 5. Hand off Global\WinShengInitMutex and run WinShengInit.ps1 -NoReboot synchronously
@@ -874,6 +882,8 @@ try {
             Write-Warning ("WinShengInit.ps1 reported rc=$initRc; automatic reboot suppressed so you can inspect C:\WinSheng\logs.")
         }
         $exitCode = 2
+    } elseif ($deferredGpuInf) {
+        Write-Host "[GPU] Staging complete. Display driver installation is still pending."
     } else {
         Write-Host ""
         Write-Host "[SUCCESS] SharkyWoA-sheng on-tablet update completed cleanly!" -ForegroundColor Green
@@ -900,6 +910,7 @@ try {
 if ($exitCode -eq 0 -and $deferredGpuInf) {
     $gpuLog = Join-Path $LogDir 'gpu_final_install.log'
     $doAutoReboot = (-not $NoReboot)
+    $cmdLine = ('cmd.exe /d /v:on /c pnputil.exe /add-driver "{0}" /install > "{1}" 2>&1' -f $deferredGpuInf, $gpuLog)
     if ($doAutoReboot) {
         Write-Host ""
         Write-Host "[GPU] All steps complete! Applying Adreno740 driver in a detached process and rebooting (Ctrl+C within 5s to cancel)..." -ForegroundColor Cyan
@@ -907,11 +918,12 @@ if ($exitCode -eq 0 -and $deferredGpuInf) {
             Write-Host ("  Applying GPU driver & rebooting in {0}s..." -f $s)
             Start-Sleep -Seconds 1
         }
-        $cmdLine = ('cmd.exe /c pnputil.exe /add-driver "{0}" /install > "{1}" 2>&1 & shutdown.exe /r /t 2 /f /c "SharkyWoA-sheng on-tablet update complete"' -f $deferredGpuInf, $gpuLog)
+        # Gate the detached reboot on the same PnP success codes used in step 3.
+        $cmdLine += ' & set "rc=!errorlevel!" & (if not "!rc!"=="0" if not "!rc!"=="259" if not "!rc!"=="3010" exit /b 1)'
+        $cmdLine += ' & shutdown.exe /r /t 2 /f /c "SharkyWoA-sheng on-tablet update complete"'
     } else {
         Write-Host ""
         Write-Host "[GPU] Applying Adreno740 driver in a detached process (screen may flash; Terminal/Explorer may restart)..." -ForegroundColor Cyan
-        $cmdLine = ('cmd.exe /c pnputil.exe /add-driver "{0}" /install > "{1}" 2>&1' -f $deferredGpuInf, $gpuLog)
     }
     try {
         $si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 } -ErrorAction SilentlyContinue
@@ -926,7 +938,10 @@ if ($exitCode -eq 0 -and $deferredGpuInf) {
     } catch {
         Write-Warning ("[WARN] Could not launch detached GPU installer ({0}); falling back to direct pnputil /install." -f $_.Exception.Message)
         & pnputil.exe /add-driver $deferredGpuInf /install
-        if ($doAutoReboot) {
+        if ($LASTEXITCODE -notin 0, 259, 3010) {
+            Write-Warning "[GPU] Installation failed (rc=$LASTEXITCODE). Automatic reboot suppressed."
+            $exitCode = 2
+        } elseif ($doAutoReboot) {
             & shutdown.exe /r /t 2 /f /c "SharkyWoA-sheng on-tablet update complete" | Out-Null
             exit 0
         }
