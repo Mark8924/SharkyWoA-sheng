@@ -1348,7 +1348,8 @@ function Set-ShengPnpResult([string]$Operation, $Code) {
         $script:CriticalErrors++
         Write-Warning "[ERROR] pnputil $Operation failed (rc=$Code)"
     }
-}Write-Ckpt "STEP5_PNPCHECK"
+}
+Write-Ckpt "STEP5_PNPCHECK"
 $probDevs = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object {
     ($_.Status -eq 'Error') -or ($null -ne $_.Problem -and ([string]$_.Problem -ne 'CM_PROB_NONE') -and ([string]$_.Problem -ne '0'))
 })
