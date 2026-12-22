@@ -1340,24 +1340,42 @@ if (Test-Path 'C:\WinSheng\umd_x86') {
 Remove-Item 'C:\Users\Public\umd.log.enable' -Force -ErrorAction SilentlyContinue
 Remove-Item 'C:\ProgramData\topaz\umd.log.enable' -Force -ErrorAction SilentlyContinue
 
-# 4. Only run pnputil /add-driver /install if any present PnP device actually has a problem (WinPE already injected all 13 drivers)
+function Set-ShengPnpResult([string]$Operation, $Code) {
+    if ($Code -eq 3010) {
+        $script:PendingFileReboot = $true
+    } elseif ($Code -ne 0 -and -not ($Operation -eq '/add-driver' -and $Code -eq 259)) {
+        $script:CriticalErrors++
+        Write-Warning "[ERROR] pnputil $Operation failed (rc=$Code)"
+    }
+}
 Write-Ckpt "STEP5_PNPCHECK"
-$probDevs = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object {
-    ($_.Status -eq 'Error') -or ($null -ne $_.Problem -and ([string]$_.Problem -ne 'CM_PROB_NONE') -and ([string]$_.Problem -ne '0'))
-})
-if ($script:CertTrustFailed) {
-    Write-Ckpt "STEP5B_PNPUTIL_BLOCKED_CERT"
-    Write-Warning "[ERROR][DRV] Skipping pnputil driver install because canonical certificate verification failed."
-} elseif (($probDevs.Count -gt 0) -and (Test-Path 'C:\WinSheng\drivers')) {
-    Write-Ckpt "STEP5B_PNPUTIL_RUN prob=$($probDevs.Count)"
-    Write-Host "[DRV] Found $($probDevs.Count) problem device(s); running pnputil /add-driver C:\WinSheng\drivers\*.inf /subdirs /install..."
-    pnputil /add-driver "C:\WinSheng\drivers\*.inf" /subdirs /install
-    Write-Host "[DRV] pnputil exit code = $LASTEXITCODE"
-    pnputil /scan-devices | Out-Null
-    Start-Sleep -Seconds 5
-} else {
-    Write-Ckpt "STEP5B_PNPUTIL_SKIP prob=0"
-    Write-Host "[DRV] All PnP devices already healthy (0 problem devices); skipped redundant pnputil reinstall."
+try {
+    $probDevs = @(Get-PnpDevice -PresentOnly -ErrorAction Stop | Where-Object {
+        ($_.Status -eq 'Error') -or ($null -ne $_.Problem -and ([string]$_.Problem -ne 'CM_PROB_NONE') -and ([string]$_.Problem -ne '0'))
+    })
+    if ($script:CertTrustFailed) {
+        Write-Ckpt "STEP5B_PNPUTIL_BLOCKED_CERT"
+        Write-Warning "[ERROR][DRV] Skipping pnputil driver install because canonical certificate verification failed."
+    } elseif ($CallerHoldsUpdateMutex) {
+        # Update-OnTablet already handled the other drivers. A wildcard install
+        # here would rebind Adreno before the updater finishes staging UEFI.
+        Write-Ckpt "STEP5B_PNPUTIL_SKIP updater=1 prob=$($probDevs.Count)"
+    } elseif ($probDevs.Count -gt 0) {
+        if (-not (Test-Path -LiteralPath 'C:\WinSheng\drivers' -PathType Container)) { throw 'Missing staged drivers' }
+        Write-Ckpt "STEP5B_PNPUTIL_RUN prob=$($probDevs.Count)"
+        Write-Host "[DRV] Found $($probDevs.Count) problem device(s). Installing staged drivers..."
+        pnputil /add-driver "C:\WinSheng\drivers\*.inf" /subdirs /install
+        Set-ShengPnpResult '/add-driver' $LASTEXITCODE
+        pnputil /scan-devices | Out-Null
+        Set-ShengPnpResult '/scan-devices' $LASTEXITCODE
+        Start-Sleep -Seconds 5
+    } else {
+        Write-Ckpt "STEP5B_PNPUTIL_SKIP prob=0"
+        Write-Host "[DRV] No PnP problems found. Skipping driver reinstall."
+    }
+} catch {
+    $script:CriticalErrors++
+    Write-Warning "[ERROR] PnP check or driver installation failed: $($_.Exception.Message)"
 }
 
 # 4b. Hard-disable WCN7850 PCIe ASPM, D3Cold, Directed Power Transition, NDIS Idle Power Down,
