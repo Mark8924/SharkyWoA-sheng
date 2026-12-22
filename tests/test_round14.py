@@ -172,13 +172,16 @@ class WinPE(unittest.TestCase):
 
     def test_binary_contract_and_batch_encoding(self):
         tokens = (b"--verify-part", b"--verify-vol", b"--verify-single-boot",
-                  b"SINGLE_BOOT_OK=", b"VERIFY_VOL_OK=", b"--find-vol", b"--fix-disk")
+                  b"SINGLE_BOOT_OK=", b"VERIFY_VOL_OK=", b"--find-vol", b"--fix-disk",
+                  b"--install-filter")
+        release_tokens = tokens[:-1]
         bat = (ROOT / "installer/install.bat").read_bytes()
         self.assertNotRegex(bat, rb"(?<!\r)\n|\r(?!\n)")
         host = bat.decode("ascii").split("#===WINSHENG_HOST_HELPER_PY===\r\n")[1]
         compile(host, "install.bat", "exec")
-        for src in (bat, Path(payload.__file__).read_bytes(), Path(release.__file__).read_bytes()):
+        for src in (bat, Path(payload.__file__).read_bytes()):
             self.assertIn(repr(tokens).replace("'", '"').encode(), src)
+        self.assertIn(repr(release_tokens).replace("'", '"').encode(), Path(release.__file__).read_bytes())
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "WinShengGptFix.exe"
             for missing in tokens:

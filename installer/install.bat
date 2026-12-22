@@ -2375,7 +2375,7 @@ def cmd_inject_pe() -> int:
     gptfix_raw = gptfix.read_bytes()
     missing_gpt_toks = [
         t.decode("ascii")
-        for t in (b"--verify-part", b"--verify-vol", b"--verify-single-boot", b"SINGLE_BOOT_OK=", b"VERIFY_VOL_OK=", b"--find-vol", b"--fix-disk")
+        for t in (b"--verify-part", b"--verify-vol", b"--verify-single-boot", b"SINGLE_BOOT_OK=", b"VERIFY_VOL_OK=", b"--find-vol", b"--fix-disk", b"--install-filter")
         if t not in gptfix_raw
     ]
     if missing_gpt_toks:
