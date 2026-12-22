@@ -5,6 +5,31 @@ $tokens = $null
 $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
+
+# Exercise only the return-code check. No driver install or reboot runs in this test.
+$gate = $ast.Find({param($node)
+    $node -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+    $node.Value.StartsWith(' & set "rc=!errorlevel!"')
+}, $true).Value
+if (-not $gate -or $gate -match 'pnputil|shutdown') { throw 'Missing detached GPU result check' }
+foreach ($rc in 0, 259, 3010, 1, 5, 87) {
+    $cmd = "cmd.exe /d /c exit $rc" + $gate + ' & echo OK'
+    # Keep expected nonzero cmd exit codes out of the Actions PowerShell wrapper.
+    $start = [System.Diagnostics.ProcessStartInfo]::new($env:ComSpec, "/d /v:on /c $cmd")
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $proc = [System.Diagnostics.Process]::Start($start)
+    try {
+        $out = $proc.StandardOutput.ReadToEnd().Trim()
+        $proc.WaitForExit()
+        $success = $rc -in 0, 259, 3010
+        if (($out -eq 'OK') -xor $success) { throw "Unexpected GPU reboot decision for rc=$rc" }
+        if ($proc.ExitCode -ne [int](-not $success)) { throw "Unexpected GPU gate exit for rc=$rc" }
+    } finally { $proc.Dispose() }
+}
+Write-Host 'PASS deferred GPU install result handling'
+
 foreach ($name in 'Get-ShengRamProfile', 'Assert-ShengUpdateSource') {
     $fn = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name}, $true)
     . ([scriptblock]::Create($fn.Extent.Text))
