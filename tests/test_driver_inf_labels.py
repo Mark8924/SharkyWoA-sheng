@@ -4,10 +4,28 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from scripts.driver_inf_labels import stage_inf
+from scripts.driver_inf_labels import DEVICE_KEYS, DEVICE_LABELS, stage_inf
 
 
 class DriverInfLabels(unittest.TestCase):
+    def test_all_mapped_driver_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for package, key in DEVICE_KEYS.items():
+                source = root / f'{package}.inf'
+                destination = root / 'staged' / source.name
+                source.write_text(
+                    '[Version]\nProvider = %Provider%\nDriverVer = 01/01/2020,1.0.0.0\n'
+                    f'[Strings]\nProvider = "Original"\n{key} = "Original device"\n',
+                    encoding='ascii',
+                )
+                destination.parent.mkdir(exist_ok=True)
+                stage_inf(source, destination)
+                text = destination.read_text(encoding='ascii')
+                self.assertIn(f'{key} = "{DEVICE_LABELS[package]}"', text)
+                self.assertIn('Provider = %Provider%', text)
+                self.assertIn('DriverVer = 01/01/2020,1.0.0.0', text)
+
     def test_device_label_changes_without_provider_or_version_changes(self) -> None:
         source_text = (
             '[Version]\r\n'
